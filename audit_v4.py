@@ -1,10 +1,10 @@
 """Recheck the archived records without any accelerator or third party dependencies."""
 from pathlib import Path
 import json,hashlib,sys
-from rsi_sites import HOST,KEYS,SITES
-from topology import verify
+from vllm_ascend_hotreload.rsi_sites import HOST,KEYS,SITES
+from vllm_ascend_hotreload.topology import verify
 if not __debug__:raise SystemExit("assertions required, run without -O")
-root=Path(__file__).parent/"evidence4"
+root=Path(__file__).resolve().parent/"benchmarks"/"evidence4"
 hashes={}
 def read(name):
     data=(root/name).read_bytes()

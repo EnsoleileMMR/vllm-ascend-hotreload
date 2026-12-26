@@ -19,4 +19,4 @@ export PYTHONPATH="$PWD:${PYTHONPATH:-}" LD_PRELOAD=/usr/lib/liburma_common.so.0
 export VLLM_CACHE_ROOT=$root/cache TRITON_CACHE_DIR=$root/triton ASCEND_CACHE_PATH=$root/cann
 export VLLM_HOST_IP=127.0.0.1 RSI_STORE="$root/approved" OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1
 export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=${VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS:-30}
-exec python -m rsi_api.supervisor "$root" "${3:?pinned Ed25519 public key}"
+exec python -m vllm_ascend_hotreload.api.supervisor "$root" "${3:?pinned Ed25519 public key}"

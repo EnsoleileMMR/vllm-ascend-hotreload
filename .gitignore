@@ -18,4 +18,12 @@ dist/
 *.tgz
 *.zip
 *.log
-!evidence4/*.log
+!benchmarks/evidence4/*.log
+*.egg-info/
+*.sha256
+.runs/
+*.pub
+.venv-*/
+.pytest_cache/
+.ruff_cache/
+*.whl

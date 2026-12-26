@@ -1,48 +1,55 @@
-# vLLM-Ascend Hot Reload (RSI V4)
+# vLLM-Ascend Hot Reload
 
-[总体架构设计稿](ARCHITECTURE.md) 描述后续规划。当前实现以本文和实测记录为准。
+在常驻昇腾推理引擎上试验代码与配置变更，检查新实现是否参与计算，并在验收失败时尝试恢复旧版本。项目面向团队共建，目标是将验证成熟的设备侧能力分批贡献到 vllm-ascend。
 
-独立运行的昇腾推理引擎热更新框架。通过私有 HTTP 接口切换已批准的 Python、Triton 和原生算子实现，按需重新捕获 ACLGraph，验证候选并支持回滚。
+[参与共建](CONTRIBUTING.md) · [认领任务](ROADMAP.md) · [上游文件落位](docs/UPSTREAM.md) · [架构提案](docs/ARCHITECTURE.md) · [使用管理 API](docs/HTTP.md)
 
-[最终结论](V4-SUMMARY.md)　·　[多卡复测](QUEUE.md)　·　[实测汇总](V4-results.json)
+> **适用范围**　当前为独立的 V4 实验实现，需要专门启动同步独占实例。请仅在隔离环境使用经过审查的候选。当前不能接管已启动的 `vllm serve`，也未验证生产流式并发。双卡连续重捕曾阻塞，详见[故障与复测](docs/QUEUE.md)。
 
-**推荐先读 [L0～L6 源码与能力边界](L0-L6.md)，再看 [验证记录](VALIDATION.md) 和 [双卡异常](failure-notes.md)。** V4 适用于隔离环境中的 Qwen3-8B BF16，仍有阻止生产上线的风险。未经验证的变更不应接入用户流量。
+## 哪些能力已经验证
 
-- [bindings.csv](bindings.csv) 列出 265 个有名称的代码站点，以及配置和独立生命周期入口。可按下方命令在本地生成源码检索页。
-- [V4-results.json](V4-results.json) 由 [audit_v4.py](audit_v4.py) 离线复算，证据来自 evidence4 目录的分阶段记录。保留了失败试验。
-- [HTTP.md](HTTP.md) 给出私有服务的签名、启动及调用示例。V4 增加了主机钩子、多层绑定、批量请求和长预填充门禁。原先的单站点请求格式继续使用。
-- L5 由 [warm.py](warm.py) 负责，L6 由 [topology.py](topology.py) 负责。这两个入口的生命周期和 HTTP 主服务相互独立。
-- 管理接口没有“给任意 Python 文件打补丁”的权限。每个候选要经过代码审查、签名、部署、批准和实测。签名证明来自可信发布者，无法消除代码逻辑错误。
+实机记录来自目录调整前的 Qwen3-8B BF16 单机场景。下表的数量表示模型调用位置。各场景分开验证，不能按入口数推算全仓覆盖率。
 
-## 目录指引
+| 层级 | 已验证范围 | 关键边界 |
+|---|---|---|
+| L0 | 8 个主机包装入口和 2 个采样方法 | 不能任意迁移队列或替换所有缓存引用 |
+| L1 | 36 层同一激活算子及显式 Helper 依赖 | 不自动发现任意内联调用者 |
+| L2 | 182 个前向入口，指定 ACLGraph 模式 | 部分只测试绑定与恢复，未支持 torch.compile 内联重编译 |
+| L3 | 37 个位置加载同一种 Ascend C 算子接口 | 不支持任意动态库和在线卸载 |
+| L4 | 并发、每步预算、长预填充分块与 KV 容量 | 受启动容量和精度约束 |
+| L5 / L6 | 单卡权重复用与单机 TP、PP 切换原型 | 独立生命周期实验，尚未接入常驻管理事务 |
 
-```text
-rsi_sites.py             所有代码入口、层号、实际对象路径
-inspect_change.py        离线 AST 差异审查
-source_map.py + map.html 桌面快照的目录、文件、方法索引
-registry_export.py       导出 bindings.csv
-rsi_api/
-  protocol.py            HTTP 请求体和可用站点
-  release.py             签名制品与精度批准
-  serving.py             规划、应用、撤销和恢复
-  journal.py             事务意图、回执、检查点
-  supervisor.py          超时、隔离和有限重启
-host_sites.py            主机 L0 方法和 L4 长预填充
-runtime.py + worker.py   多 rank 事务、版本和图重捕
-native/                  Ascend C、C++、离线构建缓存
-physical.py + budget.py  KV 物理容量、准入及 token 预算
-warm.py + topology.py    L5 驻卡重挂和 L6 并行布局变更
-evidence4/               验收记录，包含未完成试验
-```
+详见[能力边界](docs/L0-L6.md)、[入口清单](docs/bindings.csv)、[验收记录](docs/VALIDATION.md)和[历史结果](docs/V4-SUMMARY.md)。
 
-## 快速复核
+## 第一次运行
+
+从仓库根目录使用 Python 3.12。只复核历史记录无需安装设备库或下载模型。
 
 ```bash
 python -B audit_v4.py
-python -B registry_export.py
-python -B source_map.py "/path/to/vllm源码-1214" ../rsi-map
+python -B -m unittest tests.test_repository
 ```
 
-服务使用独立新目录。默认图模式 FULL_DECODE_ONLY。可以在启动前显式设置 RSI_GRAPH_MODE 为 EAGER、FULL 或 PIECEWISE；PIECEWISE 启动脚本会启用运行时分段。默认不启用 torch.compile。不同模式下的证据请按试验表分别核对，不能把单卡结果推广到任意 TP。带任务队列的 TP2 连续重捕曾复现多次等待，多设备私有启动脚本默认覆盖镜像的 TASK_QUEUE_ENABLE=1，显式设置为 0。
+在独立 Linux CPU 测试环境运行完整单测。已有昇腾环境请保留匹配的 torch、torch_npu、CANN、vLLM 和插件，勿在其中安装 CPU 版 torch。
 
-早期源码快照可从 Git 提交历史查看。当前版本的实验操作及适用范围见 [验证记录](VALIDATION.md)。
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[test]'
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -B -m unittest discover
+```
+
+在受控 NPU 环境使用源码检出目录，按 [HTTP 指南](docs/HTTP.md)准备制品、公钥与独立运行目录。`serve_local.sh` 启动私有服务，`run.sh` 执行隔离实验。脚本与原生构建依赖仓库中的示例、测试数据和源码，单独的 Python 包不包含这些内容。
+
+## 代码导航
+
+| 位置 | 从哪里开始 |
+|---|---|
+| [运行时](vllm_ascend_hotreload/) | `runtime.py` 协调事务，`worker.py` 处理实例绑定和计算图，`rsi_sites.py` 定义已注册入口 |
+| [管理 API](vllm_ascend_hotreload/api/) | `protocol.py` 定义请求，`serving.py` 规划与执行，`journal.py` 管理持久状态 |
+| [候选](candidates/) 与 [原生算子](native/) | 可审查的示例、负例、Ascend C 源码及构建脚本 |
+| [单测](tests/) 与 [Benchmark](benchmarks/) | CPU 回归、实机用例、历史记录和验收方法 |
+| [开发工具](tools/) | `python -m tools.registry_export`、`python -m tools.inspect_change`、`python -m tools.source_map` |
+
+目录调整前的源码可从 [V4 快照](https://github.com/EnsoleileMMR/vllm-ascend-hotreload/tree/99eabecc4b76323401da39502324889a5b0d4942) 复核。现有脚本的模块路径迁移见[贡献指南](CONTRIBUTING.md)。

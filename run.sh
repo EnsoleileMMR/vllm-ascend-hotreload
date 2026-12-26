@@ -33,8 +33,8 @@ if [[ $job == lab ]];then
    done
   ) &
   driver=$!
-  python -u lab.py "$name" "$tp" >"$name/server.log" 2>&1
+  python -u -m benchmarks.lab "$name" "$tp" >"$name/server.log" 2>&1
   wait "$driver"
 else
-  python -u "$job.py" "$name" "$tp" >"$name/server.log" 2>&1
+  python -u -m "benchmarks.$job" "$name" "$tp" >"$name/server.log" 2>&1
 fi
