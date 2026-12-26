@@ -15,6 +15,7 @@ def test(llm,out):
     rt.initial=rt.rpc("status")
     rt.version=rt.initial[0]["epoch"]
     rt.spec=BASE
+    rt.active_key="base"
     rt.core=llm.llm_engine.engine_core.engine_core
     rt.s=rt.core.scheduler
     rt.capacity=rt.limit=rt.s.max_num_active_reqs

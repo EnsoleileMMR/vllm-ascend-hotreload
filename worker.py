@@ -27,6 +27,7 @@ class Slot:
         self.pending=None
         self.dirty=False
         self.tx=None
+        self.stage="clean"
         self.rebuilds=0
         old=m.run_fullgraph
         def observe(desc,*a,**kw):
@@ -86,7 +87,7 @@ class Slot:
         def sig(ts):
             a=[(t.data_ptr(),tuple(t.shape),str(t.dtype)) for t in ts if torch.is_tensor(t)]
             return [len(a),hashlib.sha256(str(a).encode()).hexdigest()]
-        return dict(pid=os.getpid(),epoch=self.epoch,active=self.active,key=self.key,
+        return dict(pending=self.tx is not None,pid=os.getpid(),epoch=self.epoch,active=self.active,key=self.key,
             weights=sig(self.r.get_model().parameters()),kv=sig(self.r.kv_caches),
             group=id(get_tp_group().device_group),calls=self.calls,replays=dict(self.replays),
             graphs=sorted(k.num_tokens for k in self.m.graphs),pool=str(self.m.pool),
@@ -129,6 +130,10 @@ class Slot:
             candidate=tuple(d["spec"])
             if candidate==BASE:key,func="base",None
             else:key,func=build(*candidate)
+            if isinstance(candidate[1],str):
+                import inspect
+                signature=inspect.signature(func)
+                signature.bind(None,None,*([None,None] if candidate[0]=="L0" else []))
             if candidate[0]=="L1" and isinstance(candidate[1],str):
                 # Prime both prefill and decode shapes before any graph release.
                 act=self.original[2][3]
@@ -141,14 +146,18 @@ class Slot:
                     if (not initial.equal(x) or actual.shape!=expected.shape or actual.dtype!=expected.dtype
                         or not actual.equal(expected)):raise ValueError("activation reference mismatch")
             self.pending=(candidate,key,func)
-            self.tx=d['tx']
+            self.tx=d["tx"]
+            self.stage="prepared"
             self.before=(self.active,self.key,self.epoch)
             self.changes_graph=bool(self.plan and candidate!=self.active and
                 any(s[0] in ('L1','L2','L3') for s in (candidate,self.active)))
             return {"key":key}
         if action=="abort" and not self.tx:return {}
         if not self.tx or d['tx']!=self.tx:raise RuntimeError("wrong transaction")
+        if action!="abort" and {"install":"prepared","rebuild":"bound","commit":"built"}.get(action)!=self.stage:
+            raise RuntimeError("wrong transaction stage")
         if action=="install":
+            self.stage="bound"
             if d.get('reject_install')==self.w.rank:raise RuntimeError("injected install rejection")
             self.dirty=True
             self.active,self.key,func=self.pending
@@ -156,6 +165,7 @@ class Slot:
             return {}
         if action=="rebuild":
             if self.changes_graph:self.recapture()
+            self.stage="built"
             return self.status()
         if action=="commit":
             self.epoch+=1
@@ -169,6 +179,7 @@ class Slot:
             self.dirty=False
         else:raise ValueError(action)
         self.tx=self.pending=None
+        self.stage="clean"
         return self.status()
 
 @torch.inference_mode()

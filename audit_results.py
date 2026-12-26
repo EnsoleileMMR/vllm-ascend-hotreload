@@ -35,6 +35,9 @@ def inspect(path):
         base=samples[0]
         require(base['name']=='base' and base['logits'] and any(base['logits']),"baseline")
         for row in samples:
+            label=row["name"]
+            if label in ("L0","L1","L2","L3"):
+                require(all(s["active"]==[label,1] and s["calls"]>0 for s in row["stats"]),"wrong or inactive candidate")
             if row["n"]==1:
                 require(all(row[k]==base[k] for k in ('logits','tokens','top')),row["name"])
         for level in ('L0','L1','L2','L3'):
@@ -61,11 +64,17 @@ def inspect(path):
             require({r["name"] for r in group}>={"baseline","L0","L1","L2","L3"},"missing matrix cells")
             require(all(r["tokens"]==group[0]["tokens"] and r["logits"]==group[0]["logits"] and any(r["logits"]) for r in group),"precision drift")
             for row in group:
+                label=row["name"]
+                target=label if label in ("L0","L1","L2","L3") else "base"
+                require(all(s["active"]==[target,1] and (target=="base" or s["calls"]>0) for s in row["stats"]),"wrong site or no calls")
                 require(all(s["replays"].get(str(n),0)>0 for s in row["stats"]),"missed graph")
         require(len(get("latency"))==6,"latency coverage")
         details["matrix"]=len(matrix)
         details["warm_ms"]=[(r["name"],round(statistics.median(r["seconds"][1:])*1000,2)) for r in get("latency")]
     if path.name=="dynamic.jsonl":
+        for row in get("candidate"):
+            target={"sampler":"L0","mlp":"L2","triton":"L1","fused":"L1"}[row["name"]]
+            require(all(s["active"]==[target,s["key"]] and s["calls"]>0 for s in row["stats"]),"inactive package")
         details['accepted']=[r["name"] for r in get("candidate")]
         details['rejected']=[r["name"] for r in get("reject")]
         require({'sampler','triton','mlp','fused'}<=set(details['accepted']),"dynamic")
@@ -74,6 +83,7 @@ def inspect(path):
     snapshots=[r["stats"] for r in rows if "stats" in r]
     require(bool(snapshots),"missing observations")
     for row in snapshots:
+        require([s["rank"] for s in row]==list(range(len(row))) and len({(s["key"],tuple(s["active"])) for s in row})==1,"inconsistent ranks")
         require(len(row)==len(snapshots[0]) and len({s["epoch"] for s in row})==1,"rank divergence")
         for x,y in zip(snapshots[0],row):
             require(y["ready"] and not y["dirty"] and all(x[k]==y[k] for k in ["pid","rank","weights","kv","group","graphs"]),"resource drift")

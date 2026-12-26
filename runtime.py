@@ -41,6 +41,8 @@ class Runtime:
             raise ValueError("disable LoRA, speculation and async scheduling")
         self.limit=self.capacity=self.s.max_num_active_reqs
         self.initial=self.rpc("status")
+        self.active_key="base"
+        self._health()
         if not all(v["epoch"]==0 and v["ready"] and not v["dirty"] and v["weights"][0] and v["kv"][0] for v in self.initial):
             raise Rejected("requires clean engine")
     def ensure(self):
@@ -58,27 +60,48 @@ class Runtime:
         except BaseException as e:self.poison(e)
         if any(not x["ok"] for x in results):raise Rejected(str(results))
         return results
+    def _health(self):
+        try:
+            snap=self.rpc("status")
+            if not same_state(self.initial,snap) or self.s.max_num_active_reqs!=self.limit:
+                raise Rejected("resource drift")
+            if any(s["dirty"] or s.get("pending") or s["epoch"]!=self.version or
+                   s["key"]!=self.active_key or tuple(s["active"])!=self.spec for s in snap):
+                raise Rejected("worker divergence")
+            return snap
+        except BaseException as e:self.poison(e)
     def generate(self,*a,**kw):
         with self.lock:
             self.ensure()
+            self._health()
             try:return self._llm.generate(*a,**kw)
+            except ValueError as e:
+                if self._llm.llm_engine.has_unfinished_requests():self.poison(e)
+                self._health()
+                raise
             except BaseException as e:self.poison(e)
     def status(self):
-        with self.lock:return self.rpc("status")
+        with self.lock:return self._health()
     def _canary(self):
+        sizes=sorted(set([1]+list(self.initial[0]["graphs"])))
+        # When a reduced admission budget precludes a shape, do not claim that coverage.
+        return tuple((n,self._probe(n)) for n in reversed(sizes) if n<=min(self.limit,getattr(self,"probe_limit",self.limit)))
+    def _probe(self,n):
         from vllm import SamplingParams
         self.rpc("clear")
         try:self.rpc("begin_logits")
         except BaseException as e:self.poison(e)
         try:
-            results=self._llm.generate([{"prompt_token_ids":[101,201,301,401,501,601,701,801,901,1001,1101]}],
+            results=self._llm.generate([{"prompt_token_ids":[101,201,301,401,501,601,701,801,901,1001,1101+i]} for i in range(n)],
                 SamplingParams(max_tokens=5,temperature=0,ignore_eos=True,logprobs=3),use_tqdm=False)
         except BaseException as e:self.poison(e)
         try:digests=tuple(tuple(s["digests"]) for s in self.rpc("end_logits"))
         except BaseException as e:self.poison(e)
-        out=results[0].outputs[0]
-        if len(out.token_ids)!=5:raise Rejected("incomplete canary")
-        return digests,tuple((t,tuple(sorted((k,v.logprob) for k,v in lp.items()))) for t,lp in zip(out.token_ids,out.logprobs))
+        stats=self.rpc("status")
+        if any(s["graphs"] and not s["replays"].get(n) for s in stats):raise Rejected("missing replay")
+        if any(tuple(s["active"])!=BASE and not s["calls"] for s in stats):raise Rejected("site not executed")
+        if len(results)!=n or any(len(r.outputs[0].token_ids)!=5 for r in results):raise Rejected("incomplete canary")
+        return digests,tuple(tuple((t,tuple(sorted((k,v.logprob) for k,v in lp.items()))) for t,lp in zip(o.token_ids,o.logprobs)) for o in (r.outputs[0] for r in results))
     def _check(self,snap,spec,epoch,dirty):
         if not same_state(self.initial,snap) or self.s.max_num_active_reqs!=self.limit:raise Rejected("resource drift")
         if len({r['key'] for r in snap})!=1:raise Rejected("mixed code")
@@ -90,7 +113,7 @@ class Runtime:
         return self._tx(expected,spec,active_limit,wait)
     def undo(self,*,expected,wait=30):
         return self._tx(expected,None,None,wait,undo=True)
-    def _tx(self,expected,spec,limit,wait,undo=False,inject=None,oracle=None):
+    def _tx(self,expected,spec,limit,wait,undo=False,inject=None,oracle=None,pin=None):
         if (inject or oracle) and not self.lab:raise ValueError("test only")
         start=time.monotonic()
         if not self.lock.acquire(timeout=wait):raise TimeoutError("busy, no mutation")
@@ -100,16 +123,23 @@ class Runtime:
             if undo:
                 if not self.history:raise Rejected("no prior revision")
                 spec,limit,oracle=self.history[-1]
+                oracle=None
             if spec is None:spec=self.spec
             if limit is None:limit=self.limit
             validate(spec,limit,self.capacity)
             if spec!=BASE and isinstance(spec[1],int) and spec[1]!=1 and not self.lab:raise Rejected("unapproved non-equivalent gain")
-            if self.s.max_num_active_reqs!=self.limit or self._llm.llm_engine.has_unfinished_requests():
+            if self._llm.llm_engine.has_unfinished_requests():
                 raise Rejected("external mutation or active work")
+            self._health()
+            self.probe_limit=min(self.limit,limit)
+            if spec!=self.spec and self.initial[0]["graphs"] and self.probe_limit<max(self.initial[0]["graphs"]):
+                raise Rejected("restore admission capacity before changing graph code")
             old=self.spec,self.limit
             self.state="CHECKPOINT"
-            baseline=self._canary()
-            self._check(self.rpc("status"),self.spec,self.version,False)
+            try:
+                baseline=self._canary()
+                self._check(self.rpc("status"),self.spec,self.version,False)
+            except BaseException as e:self.poison(e)
             data=dict(tx=uuid.uuid4().hex,epoch=self.version,spec=spec,**(inject or {}))
             ev=dict(tx=data["tx"],old=old,new=(spec,limit),epoch=self.version,stages={})
             self.trace.append(ev)
@@ -122,19 +152,25 @@ class Runtime:
             try:
                 prepared=phase("prepare")
                 if len({v["key"] for v in prepared})!=1:raise Rejected("different artifact hashes")
+                proposed=prepared[0]["key"]
+                if isinstance(spec[1],str) and proposed!=spec[1]:raise Rejected("digest mismatch")
+                if pin and pin!=proposed:raise Rejected("different native artifact")
                 phase("install")
                 data["rebuilding"]=True
                 phase("rebuild")
                 self.limit=self.s.max_num_active_reqs=limit
                 self.state="VALIDATE"
                 candidate=self._canary()
-                self._check(self.rpc("status"),spec,self.version,True)
+                snapshot=self.rpc("status")
+                self._check(snapshot,spec,self.version,True)
+                if any(x["key"]!=proposed for x in snapshot):raise Rejected("unexpected binding")
                 if candidate!=(baseline if oracle is None else oracle):raise Rejected("canary mismatch")
             except Quarantined:raise
             except BaseException as e:
                 self.limit=self.s.max_num_active_reqs=old[1]
                 try:
                     phase("abort")
+                    self._health()
                     restored=self._canary()
                     self._check(self.rpc("status"),old[0],self.version,False)
                     if restored!=baseline:raise Rejected("rollback precision mismatch")
@@ -142,7 +178,10 @@ class Runtime:
                 ev.update(result="rolled_back",reason=str(e),elapsed=time.monotonic()-start)
                 raise Rejected(str(e)) from e
             try:
-                self._check(phase("commit"),spec,self.version+1,False)
+                committed=phase("commit")
+                self._check(committed,spec,self.version+1,False)
+                if any(x["key"]!=proposed or x.get("pending") for x in committed):raise Rejected("commit divergence")
+                self.active_key=proposed
             except BaseException as e:self.poison(e)
             self.version+=1
             self.spec=spec
@@ -153,5 +192,6 @@ class Runtime:
             ev.update(result="committed",elapsed=time.monotonic()-start)
             return self.version
         finally:
+            self.__dict__.pop("probe_limit",None)
             if not self.quarantined:self.state="READY"
             self.lock.release()

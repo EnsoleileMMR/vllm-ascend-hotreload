@@ -6,7 +6,7 @@ name=${1:?fresh run directory}
 devices=${2:?logical device list}
 tp=${3:?TP}
 job=${4:-product}
-case "$job" in product|dynamic|lab) ;; integrity) test "$tp" = 1;; *) exit 2;;esac
+case "$job" in product|dynamic|lab|wire_test) ;; integrity) test "$tp" = 1;; *) exit 2;;esac
 mkdir "$name"
 export ASCEND_RT_VISIBLE_DEVICES=$devices
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_WORKER_MULTIPROC_METHOD=spawn

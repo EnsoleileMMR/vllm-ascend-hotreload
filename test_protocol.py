@@ -18,12 +18,14 @@ class Fake:
         if action in self.bad:
             if action=="commit":raise TimeoutError()
             return [dict(ok=False,rank=0)]
-        if action=="prepare":self.pending=self.spec
+        if action=="prepare":
+            self.pending=self.spec
+            return [dict(ok=True,rank=0,key="base" if d["spec"]==BASE else "key")]
         if action=="install":self.spec=d["spec"]
         if action=="abort":self.spec=self.pending or self.spec
         if action=="commit":self.gen+=1
         if action in ("commit","abort"):self.pending=None
-        return [dict(ok=True,rank=0,key="key",pid=1,weights=[1],kv=[1],group=1,graphs=[],
+        return [dict(ok=True,rank=0,key=("base" if self.spec==BASE else "key"),pid=1,weights=[1],kv=[1],group=1,graphs=[],
             ready=True,dirty=bool(self.pending),active=self.spec,epoch=self.gen,calls=1)]
 class Protocol(unittest.TestCase):
     def setUp(self):
