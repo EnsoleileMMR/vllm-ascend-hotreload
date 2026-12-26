@@ -10,7 +10,7 @@ import tempfile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-SITES={"runner.sample":"L0","layer0.activation":"L1","layer0.mlp":"L2","output.native_gain":"L3"}
+from rsi_sites import SITES
 CONTRACT="ascend-rsi/1:qwen3-8b-bf16:dav-3510:gain-fp32-4096-v1"
 DOMAIN=b"ascend-rsi/release/1\x00"
 
@@ -62,7 +62,7 @@ def limit(site):
 
 
 def validate(doc):
-    if set(doc)-{"precision"}!={"contract","model","tp","revision","approved"} or doc["contract"]!=CONTRACT:
+    if set(doc)-{"precision","prefill"}!={"contract","model","tp","revision","approved"} or doc["contract"]!=CONTRACT:
         raise ValueError("release contract")
     if doc["model"]!="Qwen3-8B" or type(doc["tp"])!=int or doc["tp"] not in (1,2):
         raise ValueError("unvalidated profile")
@@ -73,24 +73,29 @@ def validate(doc):
         if (not isinstance(profile,dict) or set(profile)!={"bf16","e4m3"} or
             not all(re.fullmatch("[0-9a-f]{64}",x) for x in profile.values())):
             raise ValueError("precision profile")
+    prefill=doc.get("prefill",{})
+    if not isinstance(prefill,dict) or any(not isinstance(k,str) or k!=str(int(k)) or
+        not 0<=int(k)<=1024 or not isinstance(v,str) or not re.fullmatch("[0-9a-f]{64}",v)
+        for k,v in prefill.items()):raise ValueError("prefill reference")
     entries=doc["approved"]
-    if not isinstance(entries,list) or len(entries)>24:raise ValueError("release size")
-    native=0
+    if not isinstance(entries,list) or len(entries)>384:raise ValueError("release size")
+    native=set()
+    python=set()
     seen=set()
     for item in entries:
         if type(item)!=list or len(item)!=2:raise ValueError("malformed approval")
         site,sha=item
         if site not in SITES or not re.fullmatch("[0-9a-f]{64}",sha) or (site,sha) in seen:
             raise ValueError("invalid approval")
-        native+=int(SITES[site]=="L3")
+        (native if SITES[site]=="L3" else python).add(sha)
         seen.add((site,sha))
-    if native>8 or len(entries)-native>16:raise ValueError("version limit")
+    if len(native)>8 or len(python)>16:raise ValueError("version limit")
 
 
-def publish(root, revision, tp, files, signer, precision=None):
+def publish(root, revision, tp, files, signer, precision=None, prefill=None):
     approved=[]
     for site,file in files:
-        if site=="layer0.activation" and Path(file).is_dir():
+        if SITES[site]=="L1" and Path(file).is_dir():
             from .link_triton import bundle
             data=bundle(file)
         else:
@@ -100,6 +105,7 @@ def publish(root, revision, tp, files, signer, precision=None):
         approved.append([site,key])
     doc=dict(contract=CONTRACT,model="Qwen3-8B",revision=revision,tp=tp,approved=approved)
     if precision is not None:doc["precision"]=precision
+    if prefill is not None:doc["prefill"]=prefill
     validate(doc)
     sig=signer.sign(DOMAIN+canonical(doc))
     atomic(root/"release.json",canonical({"manifest":doc,"signature":sig.hex()}))
@@ -114,6 +120,7 @@ class Release:
     approved:frozenset
     digest:str
     precision:dict|None=None
+    prefill:dict|None=None
 
 
 class Source:
@@ -134,7 +141,7 @@ class Source:
             if package_id(site,bounded(path,limit(site)))!=key:
                 raise ValueError("artifact digest")
         return Release(doc["revision"],doc["model"],doc["tp"],
-                       frozenset(map(tuple,doc["approved"])),hashlib.sha256(data).hexdigest(),doc.get("precision"))
+                       frozenset(map(tuple,doc["approved"])),hashlib.sha256(data).hexdigest(),doc.get("precision"),doc.get("prefill"))
 
 
 if __name__=="__main__":
@@ -146,9 +153,11 @@ if __name__=="__main__":
     cli.add_argument("--tp",type=int,required=True)
     cli.add_argument("--file",nargs=2,action="append",default=[],metavar=("SITE","PATH"))
     cli.add_argument("--precision",type=Path,help="Reviewed BF16 and E4M3 canary hashes, for this deployment only")
+    cli.add_argument("--prefill",type=Path,help="Reviewed threshold to long-probe hash map")
     args=cli.parse_args()
     if args.signing_key.resolve().is_relative_to(args.root.resolve()):
         cli.error("keep signing key outside release")
     signer=Ed25519PrivateKey.from_private_bytes(bounded(args.signing_key,32))
     print(json.dumps(publish(args.root,args.revision,args.tp,args.file,signer,
-             json.loads(args.precision.read_text()) if args.precision else None)))
+             json.loads(args.precision.read_text()) if args.precision else None,
+             json.loads(args.prefill.read_text()) if args.prefill else None)))

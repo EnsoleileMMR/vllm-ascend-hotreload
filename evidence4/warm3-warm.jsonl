@@ -1,0 +1,8 @@
+{"weights": {"bytes": 16381470720, "count": 291, "hash": "08e27883e841cb7b61171c263b4693edfdf73bd28347777be54d205471c655da"}}
+{"rejected": [1, 512]}
+{"rejected": [0, 4096]}
+{"generation": 1, "length": 512, "pid": 10, "reattached": 291, "bytes": 16381470720, "released_objects": 75, "seconds": 11.540274440078065}
+{"weights": {"bytes": 16381470720, "count": 291, "hash": "08e27883e841cb7b61171c263b4693edfdf73bd28347777be54d205471c655da"}}
+{"generation": 2, "length": 1024, "pid": 10, "reattached": 291, "bytes": 16381470720, "released_objects": 75, "seconds": 8.291401199996471}
+{"weights": {"bytes": 16381470720, "count": 291, "hash": "08e27883e841cb7b61171c263b4693edfdf73bd28347777be54d205471c655da"}}
+{"passed": true}

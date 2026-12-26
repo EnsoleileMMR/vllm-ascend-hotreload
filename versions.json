@@ -1,0 +1,74 @@
+[
+  {
+    "path": "vllm/v1/core/sched/scheduler.py",
+    "image": "8a16b4f3f01c341efb5944aaf35dc62a7d97eb7394fa81e28cb52ddb69ef548b",
+    "desktop": "71173cbe1726e63cae8aa7e8ac8f3dbb5a666db929bbccacb36069e34ce38cb2",
+    "identical": false
+  },
+  {
+    "path": "vllm/v1/engine/llm_engine.py",
+    "image": "8cd5690f2aefba67b0ca7524a90a933f38bcf690524e82ba5a45cb9314217a95",
+    "desktop": "9f6b45792259a3387bb8a8520599800e92088d5b8a359291d09aef355b3730be",
+    "identical": false
+  },
+  {
+    "path": "vllm/v1/engine/input_processor.py",
+    "image": "3bf754464ab63ee714071759bf9fcedda865e6a87c5a531063bfbea3e9383fa9",
+    "desktop": "ae70e672a4b835441d0b64677edaef617ae98d5aabe7b7b62930fe9f66a698d2",
+    "identical": false
+  },
+  {
+    "path": "vllm/v1/engine/output_processor.py",
+    "image": "a36ad2f1521750fc3a99f6b6f7308c07f7a8aae5c610fb69572508857b399cef",
+    "desktop": "e0a587aed8c1dd0563fa8ec23f131859359eea1a3d319e3fb86295492cadbb94",
+    "identical": false
+  },
+  {
+    "path": "vllm/model_executor/models/qwen3.py",
+    "image": "fe910d0a73f71cf1f8c71977d0cf550e2a82b8d45dcab6a1b6676df751b429d1",
+    "desktop": "5d87d3d39f3c536f297cf7c28afdce0ee4e7a9d21ed0bacd20fd36e10077a10b",
+    "identical": false
+  },
+  {
+    "path": "vllm_ascend/worker/v2/model_runner.py",
+    "image": "9116e9251d6cab195ed787bac9052cc88678e5c54790923411881ccd8fc65e31",
+    "desktop": "1251b41306ce754389182f22b6e20bf6c3edd6c11344148a6acea441ed4e4810",
+    "identical": false
+  },
+  {
+    "path": "vllm_ascend/ops/activation.py",
+    "image": "ade25ace4722c1ae01c684fc914135c2ef6bbd901958afa5e83614d86e30271d",
+    "desktop": "ade25ace4722c1ae01c684fc914135c2ef6bbd901958afa5e83614d86e30271d",
+    "identical": true
+  },
+  {
+    "path": "vllm_ascend/ops/layernorm.py",
+    "image": "09221138bd32441c177b65f62fb5440da5098de11cfba818fd5f74e6264b2354",
+    "desktop": "9e4ec2c9700a269e176439046c32a5234edb2d0324ef0dd31a34a77b3709db65",
+    "identical": false
+  },
+  {
+    "path": "vllm_ascend/worker/sentinel/graph_recovery.py",
+    "image": "03cbbe4ce1491d047b3454ae3a46c3d44466594c8d82e71a971a03cedc240e7d",
+    "desktop": "95eeb90fdc8126dc18a73c873a204727d4fb313e6d9289803962a0acb4793d16",
+    "identical": false
+  },
+  {
+    "path": "vllm/v1/worker/gpu/model_runner.py",
+    "image": "8ee0bbf9fbb00e62274df713bab8a926cbf7af42a0081e81d5c02e05e1a49692",
+    "desktop": "38d2349b2a6a632e8a129e0e20ddb9d29c659216e1edcc33a858a650364469eb",
+    "identical": false
+  },
+  {
+    "path": "vllm_ascend/worker/worker.py",
+    "image": "4eb2ffe46d09f9166a73712d58adaa3514a2d191cd57d0aa06bce506d71da3a4",
+    "desktop": "e28cb99bfe314117a7246105121776aa4394ab9df841537bcc7e76f90db548ba",
+    "identical": false
+  },
+  {
+    "path": "vllm/config/scheduler.py",
+    "image": "02ce9d87637480e58250124dd2a3472fb68823d051c5a5083532926e5f416cd4",
+    "desktop": "53bd39bb4c0c66795ac296c2f2326c225b6e9a1a7fdf201b5b5a20b09fb00515",
+    "identical": false
+  }
+]

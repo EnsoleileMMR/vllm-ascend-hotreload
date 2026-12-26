@@ -1,0 +1,114 @@
+[
+  {
+    "run": "negfull",
+    "server_log_sha256": "462239703ab393a3e6bce451218183b87fee9bd18b3b42facb5784d0d40fa6dd",
+    "broadcast_waits": 10,
+    "first": "(MainProcess pid=10) INFO 12-26 04:44:44 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically",
+    "last_phases": {}
+  },
+  {
+    "run": "diagfull",
+    "server_log_sha256": "212575ed0229af0e4a991ff5ad32b57dbcd9aa5b332d484818eee0a067574bf3",
+    "broadcast_waits": 2,
+    "first": "Capturing CUDA graphs (FULL):  75%|███████▌  | 3/4 [00:00<00:00,  7.51it/s](MainProcess pid=10) INFO 12-26 04:49:26 [shm_broadcast.py:878] No ",
+    "last_phases": {
+      "trace-81.txt": [
+        "begin_logits",
+        "end_logits",
+        "status",
+        "status",
+        "prepare",
+        "install",
+        "rebuild"
+      ],
+      "trace-82.txt": [
+        "begin_logits",
+        "end_logits",
+        "status",
+        "status",
+        "prepare",
+        "install",
+        "rebuild"
+      ],
+      "trace-10.txt": [
+        "generate 1",
+        "end_logits",
+        "status",
+        "status",
+        "prepare",
+        "install",
+        "rebuild"
+      ]
+    }
+  },
+  {
+    "run": "fence",
+    "server_log_sha256": "ce37a5918df704f2001f015b780ec885c11ccacf3e993845c97c468ec1b2a541",
+    "broadcast_waits": 3,
+    "first": "(MainProcess pid=10) INFO 12-26 04:53:50 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically",
+    "last_phases": {
+      "trace-81.txt": [
+        "status",
+        "clear",
+        "begin_logits",
+        "end_logits",
+        "status",
+        "clear",
+        "begin_logits"
+      ],
+      "trace-82.txt": [
+        "status",
+        "clear",
+        "begin_logits",
+        "end_logits",
+        "status",
+        "clear",
+        "begin_logits"
+      ],
+      "trace-10.txt": [
+        "begin_logits",
+        "generate 8",
+        "end_logits",
+        "status",
+        "clear",
+        "begin_logits",
+        "generate 4"
+      ]
+    }
+  },
+  {
+    "run": "noqueue",
+    "server_log_sha256": "6357017040aaa2cfea7d4d250a906b736bf90358be5022b44c931add6dbd3afa",
+    "broadcast_waits": 0,
+    "first": null,
+    "last_phases": {
+      "trace-81.txt": [
+        "status",
+        "status",
+        "commit",
+        "status",
+        "kv_info",
+        "status",
+        "kv_info"
+      ],
+      "trace-82.txt": [
+        "status",
+        "status",
+        "commit",
+        "status",
+        "kv_info",
+        "status",
+        "kv_info"
+      ],
+      "trace-10.txt": [
+        "status",
+        "status",
+        "commit",
+        "status",
+        "kv_info",
+        "status",
+        "kv_info"
+      ]
+    }
+  }
+]

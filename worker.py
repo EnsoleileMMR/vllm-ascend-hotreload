@@ -3,6 +3,7 @@ import hashlib,os,gc,traceback
 from collections import Counter
 import torch
 from artifacts import build
+from rsi_sites import resolve_target
 from revision import decode,identity,affects_graph
 
 BASE=("base",1)
@@ -14,7 +15,9 @@ class Slot:
         if type(r.model).__name__!="Qwen3ForCausalLM" or int(r.vllm_config.compilation_config.mode.value)!=0:
             raise ValueError("unsupported architecture or compiled model")
         if r.vllm_config.cache_config.enable_prefix_caching:raise ValueError("disable prefix cache")
-        self.plan=frozenset(m.graphs)
+        self.piecewise=getattr(m,"breakable_cg_runner",None) if getattr(m,"use_breakable_cg",False) else None
+        if self.piecewise and m.graphs:raise ValueError("mixed graph modes")
+        self.plan=self.graph_keys()
         if m.needs_capture() and not self.plan:raise ValueError("missing initial graphs")
         self.targets=[(r,"sample"),(r.model,"forward")]
         mlp=r.get_model().model.layers[0].mlp
@@ -38,6 +41,17 @@ class Slot:
             self.replays[desc.num_tokens]+=1
             return out
         m.run_fullgraph=observe
+        if self.piecewise:
+            replay=self.piecewise._replay
+            def observe_segment(entry,*a,**kw):
+                value=replay(entry,*a,**kw)
+                self.replays[entry.batch_descriptor.num_tokens]+=1
+                return value
+            self.piecewise._replay=observe_segment
+    def graph_keys(self):
+        if not self.piecewise:return frozenset(self.m.graphs)
+        if self.m.breakable_cg_runner is not self.piecewise:raise RuntimeError("wrapper replaced")
+        return frozenset(v.batch_descriptor for v in self.piecewise.entries.values() if v.capture is not None)
     def clear(self):
         self.calls=0
         self.hits.clear()
@@ -49,11 +63,27 @@ class Slot:
     def bind(self,spec,project,fail=False):
         self.restore()
         if spec[0]=="set":
-            for entry,fn in project:self._bind(entry,fn,False)
+            for label,entry,fn in project:self._bind(entry,fn,False,label)
         else:self._bind(spec,project,fail)
-    def _bind(self,spec,project,fail):
+    def _target(self,label):
+        obj,name=resolve_target(self.r,label)
+        if not any(a is obj and b==name for a,b,_,_ in self.original):
+            self.original.append((obj,name,name in vars(obj),getattr(obj,name)))
+        return obj,name
+    def _bind(self,spec,project,fail,label=None):
         kind,gain=spec
         if kind=="base":return
+        if label is not None:
+            obj,name=self._target(label)
+            # L3 wraps an L2 body already installed at the same owner.
+            previous=getattr(obj,name)
+            def wrapped(*args,**kw):
+                self.calls+=1
+                self.hits[label]+=1
+                if kind=="L3":return project(previous(*args,**kw))
+                return project(previous,*args,**kw)
+            setattr(obj,name,wrapped)
+            return
         if isinstance(gain,str):
             obj,name,_,fn=self.original[{"L0":0,"L1":2,"L2":3}[kind]]
             def replacement(*args,**kw):
@@ -75,6 +105,17 @@ class Slot:
                 if fail and h.shape[0]==2:raise RuntimeError("injected capture failure")
                 return project(h)
         setattr(obj,name,changed)
+    def capture_fence(self,stage):
+        from vllm.distributed.parallel_state import get_tp_group
+        from datetime import timedelta
+        import torch.distributed as dist
+        if os.getenv("RSI_TRACE"):
+            from diagnostic import trace
+            trace("graph_"+stage)
+        group=get_tp_group()
+        if group.world_size==1:return
+        if dist.get_backend(group.cpu_group)!="gloo":raise RuntimeError("requires CPU rendezvous")
+        dist.monitored_barrier(group=group.cpu_group,timeout=timedelta(seconds=30),wait_all_ranks=True)
     def recapture(self):
         from vllm.config import set_current_vllm_config
         from vllm_ascend.worker.sentinel.graph_recovery import _renew_graph_pool,_recapture_model
@@ -82,18 +123,23 @@ class Slot:
         r,m=self.r,self.m
         with set_current_vllm_config(r.vllm_config):
             torch.npu.synchronize()
+            self.capture_fence("drained")
             AclGraphSleepWakeupManager(r.vllm_config,lambda:r).sleep()
+            if self.graph_keys():raise RuntimeError("graphs still active")
             m.hidden_states=None
             m.intermediate_tensors=None
             m.aux_hidden_states=[]
             gc.collect()
             _renew_graph_pool(r)
+            torch.npu.synchronize()
+            self.capture_fence("pool_ready")
             before=self.hits.copy()
             _recapture_model(r)
             torch.npu.synchronize()
+            self.capture_fence("captured")
             self.capture_hits=dict(self.hits-before)
             self.rebuilds+=1
-            if self.plan!=frozenset(m.graphs) or not m._graphs_captured:raise RuntimeError("graph plan mismatch")
+            if self.plan!=self.graph_keys() or not m._graphs_captured:raise RuntimeError("graph plan mismatch")
     def status(self):
         from vllm.distributed.parallel_state import get_tp_group
         def sig(ts):
@@ -102,20 +148,24 @@ class Slot:
         return dict(pending=self.tx is not None,pid=os.getpid(),epoch=self.epoch,active=self.active,key=self.key,
             weights=sig(self.r.get_model().parameters()),kv=sig(self.r.kv_caches),
             group=id(get_tp_group().device_group),calls=self.calls,hits=dict(self.hits),capture_hits=self.capture_hits,replays=dict(self.replays),
-            graphs=sorted(k.num_tokens for k in self.m.graphs),pool=str(self.m.pool),
-            ready=not self.plan or (self.m._graphs_captured and self.plan==frozenset(self.m.graphs)),
+            graphs=sorted(k.num_tokens for k in self.graph_keys()),
+            segments=[x.capture.num_graphs for x in self.piecewise.entries.values()] if self.piecewise else [],
+            pool=str(self.m.pool),
+            ready=not self.plan or (self.m._graphs_captured and self.plan==self.graph_keys()),
             alloc=torch.npu.memory_allocated(),reserved=torch.npu.memory_reserved(),
             peak=torch.npu.max_memory_allocated(),rebuilds=self.rebuilds,dirty=self.dirty,
             rss_kb=int(open('/proc/self/status').read().split('VmRSS:')[1].split()[0]),
             fds=len(os.listdir('/proc/self/fd')))
-    def _candidate(self,candidate,pin):
+    def _candidate(self,candidate,pin,label=None):
         if candidate[0]=="set":
             entries=[]
-            for level,sha in decode(candidate).items():
+            for label,sha in decode(candidate).items():
+                level=label.split(":")[0]
+                self._target(label)
                 entry=(level,1 if level=="L3" else sha)
-                key,fn=self._candidate(entry,sha)
+                key,fn=self._candidate(entry,sha,label)
                 if key!=sha:raise ValueError("manifest mismatch")
-                entries.append((entry,fn))
+                entries.append((label,entry,fn))
             return identity(candidate),entries
         if candidate[0]=="L3" and pin:
             from native_package import resolve
@@ -125,10 +175,17 @@ class Slot:
         if isinstance(candidate[1],str):
             import inspect
             signature=inspect.signature(func)
-            signature.bind(None,None,*([None,None] if candidate[0]=="L0" else []))
+            if label and ":" in label and candidate[0]!="L1":
+                obj,name=self._target(label)
+                orig=next(f for a,b,_,f in self.original if a is obj and b==name)
+                pos=[None for p in inspect.signature(orig).parameters.values()
+                     if p.kind in (p.POSITIONAL_ONLY,p.POSITIONAL_OR_KEYWORD) and p.default is p.empty]
+                signature.bind(None,*pos)
+            else:signature.bind(None,None,*([None,None] if candidate[0]=="L0" else []))
         if candidate[0]=="L1" and isinstance(candidate[1],str):
             # Prime both prefill and decode shapes before any graph release.
-            act=self.original[2][3]
+            obj,name=self._target(label or "L1")
+            act=next(f for a,b,_,f in self.original if a is obj and b==name)
             width=2*self.r.get_model().config.intermediate_size//self.r.vllm_config.parallel_config.tensor_parallel_size
             for n in (1,2,3,4,8,11):
                 x=torch.linspace(-4,4,n*width,dtype=torch.float32,device="npu").to(torch.bfloat16).view(n,width)

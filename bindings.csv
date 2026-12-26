@@ -1,0 +1,273 @@
+﻿级别,站点或方法,源码定位,函数或对象,绑定对象,状态键,适用范围,示例证据
+L0,engine.add_request,vllm/v1/engine/llm_engine.py,LLMEngine.add_request,engine.add_request,engine.add_request,同步只读包装，原调用执行一次,final2 / host_hits
+L0,engine.step,vllm/v1/engine/llm_engine.py,LLMEngine.step,engine.step,engine.step,同步只读包装，原调用执行一次,final2 / host_hits
+L0,input.process_inputs,vllm/v1/engine/input_processor.py,InputProcessor.process_inputs,input_processor.process_inputs,input.process_inputs,同步只读包装，原调用执行一次,final2 / host_hits
+L0,output.add_request,vllm/v1/engine/output_processor.py,OutputProcessor.add_request,output_processor.add_request,output.add_request,同步只读包装，原调用执行一次,final2 / host_hits
+L0,output.process_outputs,vllm/v1/engine/output_processor.py,OutputProcessor.process_outputs,output_processor.process_outputs,output.process_outputs,同步只读包装，原调用执行一次,final2 / host_hits
+L0,runner.sample,vllm_ascend/worker/v2/model_runner.py,NPUModelRunner.sample,runner.sample,L0,每个 Worker 独立采样绑定,piece1、all1、all2 / hits
+L0,runner.sample_tokens,vllm_ascend/worker/v2/model_runner.py,NPUModelRunner.sample_tokens,runner.sample_tokens,L0:runner.sample_tokens,每个 Worker 独立采样绑定,piece1、all1、all2 / hits
+L0,scheduler.add_request,vllm/v1/core/sched/scheduler.py,Scheduler.add_request,scheduler.add_request,scheduler.add_request,同步只读包装，原调用执行一次,final2 / host_hits
+L0,scheduler.schedule,vllm/v1/core/sched/scheduler.py,Scheduler.schedule,scheduler.schedule,scheduler.schedule,同步只读包装，原调用执行一次,final2 / host_hits
+L0,scheduler.update_from_output,vllm/v1/core/sched/scheduler.py,Scheduler.update_from_output,scheduler.update_from_output,scheduler.update_from_output,同步只读包装，原调用执行一次,final2 / host_hits
+L1,layer0.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[0].mlp.act_fn.forward,L1,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer1.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[1].mlp.act_fn.forward,L1:layer1.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer10.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[10].mlp.act_fn.forward,L1:layer10.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer11.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[11].mlp.act_fn.forward,L1:layer11.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer12.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[12].mlp.act_fn.forward,L1:layer12.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer13.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[13].mlp.act_fn.forward,L1:layer13.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer14.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[14].mlp.act_fn.forward,L1:layer14.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer15.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[15].mlp.act_fn.forward,L1:layer15.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer16.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[16].mlp.act_fn.forward,L1:layer16.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer17.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[17].mlp.act_fn.forward,L1:layer17.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer18.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[18].mlp.act_fn.forward,L1:layer18.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer19.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[19].mlp.act_fn.forward,L1:layer19.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer2.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[2].mlp.act_fn.forward,L1:layer2.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer20.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[20].mlp.act_fn.forward,L1:layer20.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer21.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[21].mlp.act_fn.forward,L1:layer21.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer22.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[22].mlp.act_fn.forward,L1:layer22.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer23.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[23].mlp.act_fn.forward,L1:layer23.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer24.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[24].mlp.act_fn.forward,L1:layer24.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer25.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[25].mlp.act_fn.forward,L1:layer25.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer26.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[26].mlp.act_fn.forward,L1:layer26.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer27.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[27].mlp.act_fn.forward,L1:layer27.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer28.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[28].mlp.act_fn.forward,L1:layer28.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer29.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[29].mlp.act_fn.forward,L1:layer29.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer3.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[3].mlp.act_fn.forward,L1:layer3.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer30.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[30].mlp.act_fn.forward,L1:layer30.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer31.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[31].mlp.act_fn.forward,L1:layer31.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer32.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[32].mlp.act_fn.forward,L1:layer32.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer33.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[33].mlp.act_fn.forward,L1:layer33.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer34.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[34].mlp.act_fn.forward,L1:layer34.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer35.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[35].mlp.act_fn.forward,L1:layer35.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer4.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[4].mlp.act_fn.forward,L1:layer4.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer5.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[5].mlp.act_fn.forward,L1:layer5.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer6.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[6].mlp.act_fn.forward,L1:layer6.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer7.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[7].mlp.act_fn.forward,L1:layer7.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer8.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[8].mlp.act_fn.forward,L1:layer8.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L1,layer9.activation,vllm_ascend/ops/activation.py,AscendSiluAndMul（实例分派，具体以运行时为准）,model.model.layers[9].mlp.act_fn.forward,L1:layer9.activation,替换激活为 JIT 包，图内重捕,piece1、all1、all2 / hits
+L2,backbone.forward,vllm/model_executor/models/qwen3.py,Qwen3Model.forward,model.model.forward,L2:backbone.forward,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer0.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[0].self_attn.forward,L2:layer0.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer0.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[0].forward,L2:layer0.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer0.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[0].input_layernorm.forward,L2:layer0.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer0.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[0].mlp.forward,L2,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer0.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[0].post_attention_layernorm.forward,L2:layer0.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer1.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[1].self_attn.forward,L2:layer1.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer1.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[1].forward,L2:layer1.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer1.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[1].input_layernorm.forward,L2:layer1.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer1.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[1].mlp.forward,L2:layer1.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer1.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[1].post_attention_layernorm.forward,L2:layer1.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer10.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[10].self_attn.forward,L2:layer10.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer10.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[10].forward,L2:layer10.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer10.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[10].input_layernorm.forward,L2:layer10.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer10.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[10].mlp.forward,L2:layer10.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer10.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[10].post_attention_layernorm.forward,L2:layer10.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer11.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[11].self_attn.forward,L2:layer11.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer11.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[11].forward,L2:layer11.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer11.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[11].input_layernorm.forward,L2:layer11.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer11.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[11].mlp.forward,L2:layer11.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer11.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[11].post_attention_layernorm.forward,L2:layer11.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer12.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[12].self_attn.forward,L2:layer12.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer12.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[12].forward,L2:layer12.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer12.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[12].input_layernorm.forward,L2:layer12.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer12.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[12].mlp.forward,L2:layer12.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer12.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[12].post_attention_layernorm.forward,L2:layer12.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer13.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[13].self_attn.forward,L2:layer13.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer13.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[13].forward,L2:layer13.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer13.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[13].input_layernorm.forward,L2:layer13.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer13.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[13].mlp.forward,L2:layer13.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer13.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[13].post_attention_layernorm.forward,L2:layer13.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer14.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[14].self_attn.forward,L2:layer14.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer14.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[14].forward,L2:layer14.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer14.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[14].input_layernorm.forward,L2:layer14.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer14.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[14].mlp.forward,L2:layer14.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer14.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[14].post_attention_layernorm.forward,L2:layer14.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer15.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[15].self_attn.forward,L2:layer15.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer15.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[15].forward,L2:layer15.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer15.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[15].input_layernorm.forward,L2:layer15.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer15.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[15].mlp.forward,L2:layer15.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer15.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[15].post_attention_layernorm.forward,L2:layer15.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer16.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[16].self_attn.forward,L2:layer16.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer16.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[16].forward,L2:layer16.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer16.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[16].input_layernorm.forward,L2:layer16.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer16.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[16].mlp.forward,L2:layer16.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer16.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[16].post_attention_layernorm.forward,L2:layer16.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer17.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[17].self_attn.forward,L2:layer17.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer17.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[17].forward,L2:layer17.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer17.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[17].input_layernorm.forward,L2:layer17.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer17.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[17].mlp.forward,L2:layer17.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer17.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[17].post_attention_layernorm.forward,L2:layer17.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer18.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[18].self_attn.forward,L2:layer18.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer18.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[18].forward,L2:layer18.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer18.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[18].input_layernorm.forward,L2:layer18.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer18.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[18].mlp.forward,L2:layer18.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer18.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[18].post_attention_layernorm.forward,L2:layer18.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer19.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[19].self_attn.forward,L2:layer19.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer19.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[19].forward,L2:layer19.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer19.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[19].input_layernorm.forward,L2:layer19.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer19.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[19].mlp.forward,L2:layer19.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer19.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[19].post_attention_layernorm.forward,L2:layer19.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer2.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[2].self_attn.forward,L2:layer2.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer2.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[2].forward,L2:layer2.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer2.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[2].input_layernorm.forward,L2:layer2.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer2.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[2].mlp.forward,L2:layer2.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer2.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[2].post_attention_layernorm.forward,L2:layer2.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer20.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[20].self_attn.forward,L2:layer20.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer20.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[20].forward,L2:layer20.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer20.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[20].input_layernorm.forward,L2:layer20.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer20.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[20].mlp.forward,L2:layer20.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer20.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[20].post_attention_layernorm.forward,L2:layer20.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer21.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[21].self_attn.forward,L2:layer21.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer21.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[21].forward,L2:layer21.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer21.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[21].input_layernorm.forward,L2:layer21.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer21.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[21].mlp.forward,L2:layer21.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer21.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[21].post_attention_layernorm.forward,L2:layer21.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer22.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[22].self_attn.forward,L2:layer22.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer22.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[22].forward,L2:layer22.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer22.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[22].input_layernorm.forward,L2:layer22.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer22.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[22].mlp.forward,L2:layer22.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer22.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[22].post_attention_layernorm.forward,L2:layer22.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer23.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[23].self_attn.forward,L2:layer23.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer23.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[23].forward,L2:layer23.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer23.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[23].input_layernorm.forward,L2:layer23.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer23.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[23].mlp.forward,L2:layer23.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer23.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[23].post_attention_layernorm.forward,L2:layer23.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer24.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[24].self_attn.forward,L2:layer24.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer24.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[24].forward,L2:layer24.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer24.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[24].input_layernorm.forward,L2:layer24.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer24.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[24].mlp.forward,L2:layer24.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer24.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[24].post_attention_layernorm.forward,L2:layer24.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer25.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[25].self_attn.forward,L2:layer25.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer25.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[25].forward,L2:layer25.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer25.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[25].input_layernorm.forward,L2:layer25.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer25.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[25].mlp.forward,L2:layer25.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer25.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[25].post_attention_layernorm.forward,L2:layer25.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer26.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[26].self_attn.forward,L2:layer26.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer26.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[26].forward,L2:layer26.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer26.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[26].input_layernorm.forward,L2:layer26.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer26.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[26].mlp.forward,L2:layer26.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer26.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[26].post_attention_layernorm.forward,L2:layer26.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer27.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[27].self_attn.forward,L2:layer27.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer27.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[27].forward,L2:layer27.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer27.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[27].input_layernorm.forward,L2:layer27.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer27.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[27].mlp.forward,L2:layer27.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer27.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[27].post_attention_layernorm.forward,L2:layer27.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer28.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[28].self_attn.forward,L2:layer28.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer28.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[28].forward,L2:layer28.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer28.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[28].input_layernorm.forward,L2:layer28.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer28.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[28].mlp.forward,L2:layer28.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer28.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[28].post_attention_layernorm.forward,L2:layer28.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer29.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[29].self_attn.forward,L2:layer29.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer29.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[29].forward,L2:layer29.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer29.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[29].input_layernorm.forward,L2:layer29.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer29.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[29].mlp.forward,L2:layer29.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer29.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[29].post_attention_layernorm.forward,L2:layer29.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer3.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[3].self_attn.forward,L2:layer3.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer3.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[3].forward,L2:layer3.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer3.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[3].input_layernorm.forward,L2:layer3.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer3.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[3].mlp.forward,L2:layer3.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer3.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[3].post_attention_layernorm.forward,L2:layer3.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer30.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[30].self_attn.forward,L2:layer30.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer30.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[30].forward,L2:layer30.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer30.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[30].input_layernorm.forward,L2:layer30.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer30.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[30].mlp.forward,L2:layer30.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer30.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[30].post_attention_layernorm.forward,L2:layer30.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer31.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[31].self_attn.forward,L2:layer31.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer31.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[31].forward,L2:layer31.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer31.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[31].input_layernorm.forward,L2:layer31.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer31.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[31].mlp.forward,L2:layer31.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer31.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[31].post_attention_layernorm.forward,L2:layer31.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer32.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[32].self_attn.forward,L2:layer32.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer32.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[32].forward,L2:layer32.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer32.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[32].input_layernorm.forward,L2:layer32.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer32.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[32].mlp.forward,L2:layer32.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer32.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[32].post_attention_layernorm.forward,L2:layer32.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer33.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[33].self_attn.forward,L2:layer33.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer33.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[33].forward,L2:layer33.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer33.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[33].input_layernorm.forward,L2:layer33.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer33.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[33].mlp.forward,L2:layer33.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer33.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[33].post_attention_layernorm.forward,L2:layer33.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer34.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[34].self_attn.forward,L2:layer34.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer34.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[34].forward,L2:layer34.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer34.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[34].input_layernorm.forward,L2:layer34.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer34.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[34].mlp.forward,L2:layer34.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer34.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[34].post_attention_layernorm.forward,L2:layer34.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer35.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[35].self_attn.forward,L2:layer35.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer35.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[35].forward,L2:layer35.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer35.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[35].input_layernorm.forward,L2:layer35.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer35.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[35].mlp.forward,L2:layer35.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer35.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[35].post_attention_layernorm.forward,L2:layer35.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer4.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[4].self_attn.forward,L2:layer4.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer4.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[4].forward,L2:layer4.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer4.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[4].input_layernorm.forward,L2:layer4.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer4.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[4].mlp.forward,L2:layer4.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer4.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[4].post_attention_layernorm.forward,L2:layer4.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer5.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[5].self_attn.forward,L2:layer5.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer5.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[5].forward,L2:layer5.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer5.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[5].input_layernorm.forward,L2:layer5.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer5.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[5].mlp.forward,L2:layer5.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer5.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[5].post_attention_layernorm.forward,L2:layer5.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer6.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[6].self_attn.forward,L2:layer6.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer6.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[6].forward,L2:layer6.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer6.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[6].input_layernorm.forward,L2:layer6.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer6.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[6].mlp.forward,L2:layer6.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer6.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[6].post_attention_layernorm.forward,L2:layer6.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer7.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[7].self_attn.forward,L2:layer7.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer7.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[7].forward,L2:layer7.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer7.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[7].input_layernorm.forward,L2:layer7.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer7.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[7].mlp.forward,L2:layer7.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer7.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[7].post_attention_layernorm.forward,L2:layer7.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer8.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[8].self_attn.forward,L2:layer8.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer8.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[8].forward,L2:layer8.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer8.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[8].input_layernorm.forward,L2:layer8.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer8.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[8].mlp.forward,L2:layer8.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer8.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[8].post_attention_layernorm.forward,L2:layer8.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer9.attention,vllm/model_executor/models/qwen3.py,Qwen3Attention.forward,model.model.layers[9].self_attn.forward,L2:layer9.attention,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer9.decoder,vllm/model_executor/models/qwen3.py,Qwen3DecoderLayer.forward,model.model.layers[9].forward,L2:layer9.decoder,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer9.input_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[9].input_layernorm.forward,L2:layer9.input_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer9.mlp,vllm/model_executor/models/qwen3.py,Qwen3MLP.forward,model.model.layers[9].mlp.forward,L2:layer9.mlp,forward 替换或包装,piece1、all1、all2 / hits
+L2,layer9.post_norm,vllm_ascend/ops/layernorm.py,AscendRMSNorm（实例分派，具体以运行时为准）,model.model.layers[9].post_attention_layernorm.forward,L2:layer9.post_norm,forward 替换或包装,piece1、all1、all2 / hits
+L2,model.forward,vllm/model_executor/models/qwen3.py,Qwen3ForCausalLM.forward,model.forward,L2:model.forward,forward 替换或包装,piece1、all1、all2 / hits
+L3,layer0.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[0].mlp.forward → output,L3:layer0.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer1.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[1].mlp.forward → output,L3:layer1.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer10.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[10].mlp.forward → output,L3:layer10.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer11.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[11].mlp.forward → output,L3:layer11.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer12.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[12].mlp.forward → output,L3:layer12.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer13.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[13].mlp.forward → output,L3:layer13.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer14.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[14].mlp.forward → output,L3:layer14.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer15.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[15].mlp.forward → output,L3:layer15.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer16.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[16].mlp.forward → output,L3:layer16.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer17.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[17].mlp.forward → output,L3:layer17.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer18.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[18].mlp.forward → output,L3:layer18.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer19.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[19].mlp.forward → output,L3:layer19.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer2.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[2].mlp.forward → output,L3:layer2.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer20.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[20].mlp.forward → output,L3:layer20.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer21.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[21].mlp.forward → output,L3:layer21.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer22.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[22].mlp.forward → output,L3:layer22.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer23.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[23].mlp.forward → output,L3:layer23.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer24.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[24].mlp.forward → output,L3:layer24.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer25.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[25].mlp.forward → output,L3:layer25.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer26.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[26].mlp.forward → output,L3:layer26.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer27.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[27].mlp.forward → output,L3:layer27.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer28.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[28].mlp.forward → output,L3:layer28.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer29.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[29].mlp.forward → output,L3:layer29.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer3.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[3].mlp.forward → output,L3:layer3.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer30.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[30].mlp.forward → output,L3:layer30.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer31.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[31].mlp.forward → output,L3:layer31.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer32.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[32].mlp.forward → output,L3:layer32.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer33.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[33].mlp.forward → output,L3:layer33.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer34.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[34].mlp.forward → output,L3:layer34.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer35.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[35].mlp.forward → output,L3:layer35.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer4.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[4].mlp.forward → output,L3:layer4.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer5.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[5].mlp.forward → output,L3:layer5.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer6.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[6].mlp.forward → output,L3:layer6.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer7.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[7].mlp.forward → output,L3:layer7.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer8.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[8].mlp.forward → output,L3:layer8.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,layer9.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.model.layers[9].mlp.forward → output,L3:layer9.native_gain,同一原生投影 ABI,piece1、all1、all2 / hits
+L3,output.native_gain,native/module.cpp + native/scale.asc,apply → enqueue_gain,model.forward → output,L3,同一原生投影 ABI,piece1、all1、all2 / hits
+L4,scheduler.admission,vllm/v1/core/sched/scheduler.py,max_num_active_reqs,Scheduler,scheduler.admission,1～8,api1
+L4,scheduler.budget,vllm/v1/core/sched/scheduler.py,max_num_scheduled_tokens,Scheduler,scheduler.budget,8～2048，含可选逻辑块预留,api1
+L4,scheduler.prefill,vllm/v1/core/sched/scheduler.py,long_prefill_token_threshold,Scheduler,scheduler.prefill,0 或 16～1024，分块精度门禁,final2
+L4,kv.resize,physical.py,num_blocks,Scheduler / Worker,kv.resize,私有 BF16 物理块池，启动上限内,final2
+L4,kv.storage,storage.py,change,Worker,kv.storage,保留实验，默认关闭,本轮不验收
+L5,ResidentEngine.restart,warm.py,restart,独立引擎,无 HTTP 绑定,TP1 同进程驻卡重挂,warm3
+L6,Topology.change,topology.py,change,独立进程管理器,无 HTTP 绑定,单机 TP 或 PP 冷切换,tp6、ppchange

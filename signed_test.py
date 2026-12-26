@@ -151,6 +151,27 @@ def main(out,tp):
                     req("rollback",body("undo_stack"+str(i),17+i,target_request_id="stack"+str(4-i)))
                     assert chat()==base
                 verify(22,None)
+                if os.getenv("RSI_EXTENDED")=="1":
+                    extra=publish(root,7,tp,[("scheduler.schedule","candidates/host.py"),
+                         ("layer35.activation","candidates/linked"),("layer17.mlp","candidates/mlp.py"),
+                         ("layer17.native_gain","native/rsi_gain1_alt.so")],signer)
+                    refresh(7)
+                    req("apply",body("host",22,site=extra[0][0],sha256=extra[0][1]))
+                    changes=[dict(site=k,sha256=v) for k,v in extra[1:]]
+                    batch=body("multi",23,site="bindings.apply",changes=changes)
+                    assert req("plan",batch)["graph_rebuild_possible"]
+                    req("apply",batch)
+                    assert req("apply",batch)["replayed"]
+                    assert chat()==base
+                    current=req("status")
+                    assert current["host_hits"]["scheduler.schedule"] and len(current["bindings"])==3
+                    publish(root,8,tp,[("scheduler.schedule","candidates/host.py")],signer)
+                    assert refresh(8,409)["error"]["code"]=="REQUIRED_FOR_ROLLBACK"
+                    assert req("apply",body("precision",24,site="scheduler.prefill",threshold=64),409)["code"]=="REJECTED"
+                    req("rollback",body("undo_multi",24,target_request_id="multi"))
+                    req("rollback",body("undo_host",25,target_request_id="host"))
+                    verify(26,None)
+                    assert req("status")["host"]=={}
                 assert req("status")["storage"]=="bf16"
     finally:
         if p.poll() is None:p.terminate()

@@ -1,0 +1,32 @@
+In file included from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/InferenceMode.h:4,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/TensorImpl.h:9,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/GeneratorImpl.h:9,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/Generator.h:19,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/CPUGeneratorImpl.h:4,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/Context.h:5,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/ATen.h:8,
+                 from module.cpp:1:
+/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/AutogradState.h:89:33: warning: default member initializers for bit-fields only available with ‘-std=c++20’ or ‘-std=gnu++20’
+   89 |   bool view_replay_enabled_ : 1 = false;
+      |                                 ^
+/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/AutogradState.h:90:45: warning: default member initializers for bit-fields only available with ‘-std=c++20’ or ‘-std=gnu++20’
+   90 |   bool grad_layout_enforcement_enabled_ : 1 = true;
+      |                                             ^
+{"hit": false, "file": "build4/ccf1a9e42fec4c9a77112359755abab50f4a242884b921015cd7c2040f617328/rsi_gain1.so", "sha": "1d72c83ab672a054052cc4ecc4d24f75813eeb5500e6e0a38484fcc41c2e2d9f", "build": "ccf1a9e42fec4c9a77112359755abab50f4a242884b921015cd7c2040f617328"}
+{"hit": true, "file": "build4/ccf1a9e42fec4c9a77112359755abab50f4a242884b921015cd7c2040f617328/rsi_gain1.so", "sha": "1d72c83ab672a054052cc4ecc4d24f75813eeb5500e6e0a38484fcc41c2e2d9f", "build": "ccf1a9e42fec4c9a77112359755abab50f4a242884b921015cd7c2040f617328"}
+In file included from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/InferenceMode.h:4,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/TensorImpl.h:9,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/GeneratorImpl.h:9,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/core/Generator.h:19,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/CPUGeneratorImpl.h:4,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/Context.h:5,
+                 from /usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/ATen/ATen.h:8,
+                 from module.cpp:1:
+/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/AutogradState.h:89:33: warning: default member initializers for bit-fields only available with ‘-std=c++20’ or ‘-std=gnu++20’
+   89 |   bool view_replay_enabled_ : 1 = false;
+      |                                 ^
+/usr/local/python3.12.13/lib/python3.12/site-packages/torch/include/c10/core/AutogradState.h:90:45: warning: default member initializers for bit-fields only available with ‘-std=c++20’ or ‘-std=gnu++20’
+   90 |   bool grad_layout_enforcement_enabled_ : 1 = true;
+      |                                             ^
+{"hit": false, "file": "build4/d637038cbc1f959eafa5381409e6b2eb7b14cc613117ad6563225100fcf6a093/rsi_gain1_alt.so", "sha": "9fda7b6226b9e3a0fabee340ff68dbc738e9342fc4dcecd6c05b81ffd6fa6a3a", "build": "d637038cbc1f959eafa5381409e6b2eb7b14cc613117ad6563225100fcf6a093"}
+{"hit": true, "file": "build4/d637038cbc1f959eafa5381409e6b2eb7b14cc613117ad6563225100fcf6a093/rsi_gain1_alt.so", "sha": "9fda7b6226b9e3a0fabee340ff68dbc738e9342fc4dcecd6c05b81ffd6fa6a3a", "build": "d637038cbc1f959eafa5381409e6b2eb7b14cc613117ad6563225100fcf6a093"}

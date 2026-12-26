@@ -1,0 +1,10 @@
+...................................RSI timeout phase=mutate attempt=0
+RSI restarting from durable checkpoint
+RSI timeout phase=mutate attempt=1
+.RSI timeout phase=mutate attempt=0
+RSI restarting from durable checkpoint
+..........
+----------------------------------------------------------------------
+Ran 46 tests in 3.554s
+
+OK

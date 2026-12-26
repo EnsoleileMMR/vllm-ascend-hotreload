@@ -1,0 +1,14 @@
+{
+  "vllm/v1/core/sched/scheduler.py": "8a16b4f3f01c341efb5944aaf35dc62a7d97eb7394fa81e28cb52ddb69ef548b",
+  "vllm/v1/engine/llm_engine.py": "8cd5690f2aefba67b0ca7524a90a933f38bcf690524e82ba5a45cb9314217a95",
+  "vllm/v1/engine/input_processor.py": "3bf754464ab63ee714071759bf9fcedda865e6a87c5a531063bfbea3e9383fa9",
+  "vllm/v1/engine/output_processor.py": "a36ad2f1521750fc3a99f6b6f7308c07f7a8aae5c610fb69572508857b399cef",
+  "vllm/model_executor/models/qwen3.py": "fe910d0a73f71cf1f8c71977d0cf550e2a82b8d45dcab6a1b6676df751b429d1",
+  "vllm_ascend/worker/v2/model_runner.py": "9116e9251d6cab195ed787bac9052cc88678e5c54790923411881ccd8fc65e31",
+  "vllm_ascend/ops/activation.py": "ade25ace4722c1ae01c684fc914135c2ef6bbd901958afa5e83614d86e30271d",
+  "vllm_ascend/ops/layernorm.py": "09221138bd32441c177b65f62fb5440da5098de11cfba818fd5f74e6264b2354",
+  "vllm_ascend/worker/sentinel/graph_recovery.py": "03cbbe4ce1491d047b3454ae3a46c3d44466594c8d82e71a971a03cedc240e7d",
+  "vllm/v1/worker/gpu/model_runner.py": "8ee0bbf9fbb00e62274df713bab8a926cbf7af42a0081e81d5c02e05e1a49692",
+  "vllm_ascend/worker/worker.py": "4eb2ffe46d09f9166a73712d58adaa3514a2d191cd57d0aa06bce506d71da3a4",
+  "vllm/config/scheduler.py": "02ce9d87637480e58250124dd2a3472fb68823d051c5a5083532926e5f416cd4"
+}

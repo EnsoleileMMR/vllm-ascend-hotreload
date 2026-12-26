@@ -12,5 +12,17 @@ def trace(phase):
     if not root:return
     if _handle is None:
         _handle=open(Path(root)/f"trace-{os.getpid()}.txt","a",buffering=1)
-        faulthandler.dump_traceback_later(25,repeat=True,file=_handle)
+        import threading,sys,traceback
+        # faulthandler caps dumps at 100 threads. Large NPU thread pools can
+        # hide the dispatch thread, so sample that thread explicitly.
+        origin=threading.get_ident()
+        def sample():
+            while True:
+                time.sleep(12)
+                f=sys._current_frames().get(origin)
+                if f is None:return
+                print("dispatch stack",time.monotonic(),file=_handle)
+                traceback.print_stack(f,file=_handle)
+                del f
+        threading.Thread(target=sample,daemon=True).start()
     print(time.monotonic(),phase,file=_handle)

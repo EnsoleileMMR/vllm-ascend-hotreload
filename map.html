@@ -1,0 +1,22 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>RSI · 源码定位</title>
+<style>*{box-sizing:border-box}body{background:#f1f5f6;color:#15323d;font:15px/1.6 system-ui;margin:0}header{background:#103144;color:white;padding:20px 4%}h1{font-size:26px;margin:0}p{margin:6px 0}main{padding:0 4%}section{position:sticky;top:0;background:#f1f5f6;padding:12px 0}input,select,button{padding:8px;border:1px solid #a7b6bf;border-radius:6px;font:inherit;margin:3px 5px 3px 0}input{width:min(460px,95%)}button{background:#14685e;color:white;cursor:pointer}button:disabled{opacity:.45}#count{margin-left:14px}article{padding:13px 22px;background:white;border-bottom:1px solid #d6dfe3;overflow-wrap:anywhere}strong{display:inline-block;margin-right:8px;color:#037766}code{font-size:14px;color:#4f5269}a{color:#184d76}small{font-size:13px;color:#586e72}b{color:#a04720}</style>
+<header><h1>vLLM × Ascend　源码定位</h1><p>12 月 14 日快照　·　静态分类提示排查方向，实际层级取决于改动内容和运行时调用路径。绑定名只代表候选入口，验收结果另见实测表。</p></header>
+<main><section><input id="query" placeholder="按空格组合检索，如 qwen3 forward"><select id="lv"><option value="">全部层级</option></select><select id="ty"><option value="">全部类型</option></select><select id="repo"><option value="">两个仓库</option></select>
+<label><input id="bound" type="checkbox" style="width:auto">有绑定映射</label><br><button id="prev">上一页</button><button id="next">下一页</button><span id="count"></span></section><div id="list"></div></main>
+<script>const [roots,rows]=/*INDEX*/;
+const el=id=>document.getElementById(id),index=rows.map(r=>r.join(" ").toLowerCase());
+for(const [id,items] of [["lv",["L0","L1","L2","L3","L4","L5","L6","—"]],["ty",["目录","文件","方法","函数"]],["repo",Object.keys(roots)]])for(const v of items)el(id).add(new Option(v,v));
+let page=0,timer;
+function draw(){
+ const q=el("query").value.trim().toLowerCase().split(/\s+/),f=[["lv",5],["ty",2],["repo",0]].map(([id,k])=>[el(id).value,k]),only=el("bound").checked;
+ const found=rows.filter((r,i)=>(!only||r[6])&&f.every(([v,k])=>!v||r[k]===v)&&q.every(v=>index[i].includes(v)));
+ el("count").textContent="共 "+found.length+" 项　·　第 "+(page+1)+" / "+Math.max(1,Math.ceil(found.length/80))+" 页";el("prev").disabled=!page;el("next").disabled=(page+1)*80>=found.length;
+ el("list").replaceChildren();
+ for(const [r,p,t,line,n,l,s,args,d,risk,msg] of found.slice(page*80,page*80+80)){
+  const row=document.createElement("article");
+  function add(tag,txt){const item=document.createElement(tag);item.textContent=txt;row.append(item);return item}
+  add("strong",l+"　"+t);add("a",p).href=roots[r]+"/"+p.split("/").map(encodeURIComponent).join("/");add("small","　"+line+"　"+r);if(n)add("p",n+"("+args+")");
+  if(s)add("b","绑定　"+s+"　");add("code",d+" "+risk);add("small","　"+msg);el("list").append(row)
+ }window.scrollTo(0,0)}
+el("prev").onclick=()=>{page--;draw()};el("next").onclick=()=>{page++;draw()};
+document.querySelector("section").oninput=()=>{page=0;clearTimeout(timer);timer=setTimeout(draw,120)};draw()</script></html>

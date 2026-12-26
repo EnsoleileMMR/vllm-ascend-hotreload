@@ -3,16 +3,22 @@ from .journal import Journal, canonical
 from pathlib import Path
 from budget import Budget
 from runtime import Quarantined,Rejected
-from .protocol import Code,Admission,BudgetChange,Rollback,Receipt,Resize,Remove
+from .protocol import Code,Batch,Admission,BudgetChange,Rollback,Receipt,Resize,Remove
 from revision import encode,decode,affects_graph
 from physical import change
 import storage
 
-LEVEL={"runner.sample":"L0","layer0.activation":"L1","layer0.mlp":"L2",
-       "output.native_gain":"L3","scheduler.budget":"L4","scheduler.admission":"L4","kv.resize":"L4","kv.storage":"L4"}
+from rsi_sites import SITES,HOST,key_for
+from host_sites import Host,prefill
+LEVEL={**SITES,"scheduler.prefill":"L4","scheduler.budget":"L4","scheduler.admission":"L4","kv.resize":"L4","kv.storage":"L4"}
 
 def available_sites():
     return {k:v for k,v in LEVEL.items() if k!="kv.storage" or os.getenv("RSI_EXPERIMENTAL_STORAGE")=="1"}
+
+def pairs(d):
+    if isinstance(d,Code):return [(d.site,d.sha256)]
+    if isinstance(d,Batch):return [(b.site,b.sha256) for b in d.changes]
+    return []
 
 class Problem(Exception):
     def __init__(self,http,code):
@@ -24,6 +30,8 @@ class Service:
     def __init__(self,rt,model,approved,journal,source=None):
         self.rt=rt
         self.budget=Budget(rt)
+        self.host=Host(rt)
+        self.threshold=rt.s.scheduler_config.long_prefill_token_threshold
         self.model=model
         self.instance=uuid.uuid4().hex
         self.epoch=0
@@ -32,7 +40,8 @@ class Service:
         self.allowed=frozenset(approved)
         self.source=source
         self.release=None
-        profile=dict(model=model,tp=rt.tp,graphs=list(rt.initial[0]["graphs"]),
+        self.graph_mode=rt.core.vllm_config.compilation_config.cudagraph_mode.name
+        profile=dict(model=model,tp=rt.tp,graph_mode=self.graph_mode,graphs=list(rt.initial[0]["graphs"]),
                      blocks=self.budget.ceiling,tokens=self.budget.max_tokens,
                      max_len=rt.core.vllm_config.model_config.max_model_len,
                      block_size=rt.core.vllm_config.cache_config.block_size,
@@ -54,7 +63,12 @@ class Service:
             raise ValueError("wrong profile")
         for instance,rid,_ in self.journal.refs:
             op=json.loads(self.journal.get(rid,instance)[0])
+            if op.get("site")=="scheduler.prefill" and op.get("profile") and (
+                    not release.prefill or release.prefill.get(str(op["threshold"]))!=op["profile"]):
+                raise Problem(409,"REQUIRED_FOR_ROLLBACK")
             if op.get("storage")=="e4m3" and (not release.precision or op.get("profile")!=release.precision["e4m3"]):
+                raise Problem(409,"REQUIRED_FOR_ROLLBACK")
+            if any((e["site"],e["sha256"]) not in release.approved for e in op.get("changes",[])):
                 raise Problem(409,"REQUIRED_FOR_ROLLBACK")
             if "sha256" in op and (op["site"],op["sha256"]) not in release.approved:
                 raise Problem(409,"REQUIRED_FOR_ROLLBACK")
@@ -76,7 +90,7 @@ class Service:
         return dict(revision=release.revision,approved=len(self.allowed),epoch=self.epoch)
 
     def durable_state(self):
-        return dict(storage=self.storage,bindings=decode(self.rt.spec),active_limit=self.rt.limit,
+        return dict(storage=self.storage,host=dict(self.host.active),threshold=self.threshold,bindings=decode(self.rt.spec),active_limit=self.rt.limit,
                     tokens=self.budget.current[0],reserved_blocks=self.budget.current[1],
                     blocks=self.budget.s.kv_cache_config.num_blocks)
 
@@ -86,7 +100,7 @@ class Service:
         if self.rt.version or self.rt.spec!=("base",1):
             raise RuntimeError("recovery requires a fresh engine")
         for d in j.active:
-            if isinstance(d,Code) and (d.site,d.sha256) not in self.allowed:
+            if any(item not in self.allowed for item in pairs(d)):
                 raise RuntimeError("required approval missing")
         for d in j.active:
             restored=d.model_copy(update={"instance":self.instance,"expected_epoch":self.epoch})
@@ -101,17 +115,20 @@ class Service:
     def status(self):
         workers=[]
         if not self.rt.quarantined:
-            workers=[{k:v[k] for k in ("rank","epoch","key","calls","replays","graphs","rebuilds","ready","hits","capture_hits")}
+            self.host.check()
+            if self.threshold!=self.rt.s.scheduler_config.long_prefill_token_threshold:self.rt.poison("prefill drift")
+        if not self.rt.quarantined:
+            workers=[{k:v[k] for k in ("rank","epoch","key","calls","replays","graphs","rebuilds","ready","hits","capture_hits","segments")}
                      for v in self.rt.status()]
             try:self.budget._verify()
             except Exception as e:self.rt.poison(e)
         kv=[] if self.rt.quarantined else self.rt.rpc("kv_info")
         if any(x["storage"]!=self.storage for x in kv):self.rt.poison("storage drift")
-        return dict(model=self.model,instance=self.instance,epoch=self.epoch,state=self.rt.state,
+        return dict(model=self.model,instance=self.instance,epoch=self.epoch,state=self.rt.state,graph_mode=self.graph_mode,
             storage=self.storage,e4m3_profile=self.release.precision["e4m3"] if "kv.storage" in available_sites() and self.release and self.release.precision else None,
             approval_revision=self.release.revision if self.release else None,
             restored_depth=len(self.journal.active),interrupted=self.journal.interrupted,
-            workers=workers,bindings=decode(self.rt.spec),active=self.rt.spec,
+            workers=workers,host=dict(self.host.active),host_hits=dict(self.host.hits),threshold=self.threshold,bindings=decode(self.rt.spec),active=self.rt.spec,
             blocks=self.budget.s.kv_cache_config.num_blocks,max_blocks=self.budget.ceiling,
             kv=kv,active_limit=self.rt.limit,tokens=self.budget.current[0],
             reserved_blocks=self.budget.current[1],rollback_target=self.stack[-1][0] if self.stack else None)
@@ -130,14 +147,23 @@ class Service:
         elif isinstance(d,Remove):site=d.binding
         else:site=d.site
         if not isinstance(d,Rollback) and len(self.stack)>=32:raise Problem(409,"HISTORY_FULL")
-        if isinstance(d,Code) and (site,d.sha256) not in self.allowed:raise Problem(403,"NOT_APPROVED")
+        if any(item not in self.allowed for item in pairs(d)):raise Problem(403,"NOT_APPROVED")
+        if isinstance(d,Batch) and len({v.site for v in d.changes})!=len(d.changes):
+            raise Problem(422,"DUPLICATE_BINDING")
+        if site=="bindings.apply":
+            desired=self.next_spec(d,site)
+            a,b=decode(self.rt.spec),decode(desired)
+            changed={k.split(":")[0] for k in a.keys()|b.keys() if a.get(k)!=b.get(k)}
+            if not changed and not isinstance(d,Rollback):raise Problem(409,"UNCHANGED")
+            level=max(changed,default="L0")
+        else:level=LEVEL[site]
         if isinstance(d,BudgetChange):
             b=self.budget
             low= self.rt.capacity if b.s.scheduler_config.enable_chunked_prefill else self.rt.core.vllm_config.model_config.max_model_len
             if d.reserved_blocks>min(b.free-b.minimum,b.free//2) or not low<=d.tokens<=b.max_tokens:
                 raise Problem(422,"CAPACITY")
         graphs=self.rt.initial[0]["graphs"]
-        if LEVEL[site]!="L4" and graphs and self.rt.limit<max(graphs):
+        if level!="L4" and graphs and self.rt.limit<max(graphs):
             raise Problem(409,"RESTORE_ADMISSION")
         if site=="kv.storage":
             if site not in available_sites():raise Problem(403,"EXPERIMENT_DISABLED")
@@ -158,15 +184,26 @@ class Service:
             if b.held or self.rt.limit!=self.rt.capacity:raise Problem(409,"RESTORE_BUDGET")
             if not b.minimum+1<=n<=b.ceiling or n==b.s.kv_cache_config.num_blocks:
                 raise Problem(422,"CAPACITY")
-        graph=bool(graphs and (site in ("kv.resize","kv.storage") or (LEVEL[site]!="L4" and
+        if site in HOST and isinstance(d,Remove) and site not in self.host.active:
+            raise Problem(409,"NOT_ACTIVE")
+        if site not in HOST and isinstance(d,Remove):self.next_spec(d,site)
+        if site=="scheduler.prefill" and not isinstance(d,Rollback):
+            if d.profile and (not self.release or not self.release.prefill or self.release.prefill.get(str(d.threshold))!=d.profile):
+                raise Problem(403,"PRECISION_APPROVAL_REQUIRED")
+            if d.threshold and not 16<=d.threshold<=self.rt.core.vllm_config.model_config.max_model_len:
+                raise Problem(422,"CAPACITY")
+        graph=bool(site not in HOST and graphs and (site in ("kv.resize","kv.storage") or (level!="L4" and
             affects_graph(self.rt.spec,self.next_spec(d,site)))))
-        effective="L2" if graph and LEVEL[site]=="L1" else LEVEL[site]
-        return dict(site=site,level=LEVEL[site],effective_level=effective,
+        effective="L2" if graph and level=="L1" else level
+        return dict(site=site,level=level,effective_level=effective,
                     graph_rebuild_possible=graph,epoch=self.epoch)
     def next_spec(self,d,site):
         if isinstance(d,Rollback):return self.stack[-1][2]
         items=decode(self.rt.spec)
-        kind=LEVEL[site]
+        if isinstance(d,Batch):
+            items.update({key_for(x.site):x.sha256 for x in d.changes})
+            return encode(items)
+        kind=key_for(site)
         if isinstance(d,Remove):
             if kind not in items:raise Problem(409,"NOT_ACTIVE")
             del items[kind]
@@ -179,6 +216,8 @@ class Service:
         prior_limit=rt.limit
         prior_storage=self.storage
         prior_signature=None
+        prior_host=self.host.active.get(site)
+        prior_threshold=self.threshold
         if site=="kv.storage":
             target=self.stack[-1][5] if isinstance(d,Rollback) else d.storage
             golden=source_hash=None
@@ -189,6 +228,13 @@ class Service:
             if isinstance(d,Rollback):golden=self.stack[-1][6]
             prior_signature,_=storage.change(rt,self.budget,target,golden=golden,source_hash=source_hash)
             self.storage=target
+        elif site in HOST:
+            target=self.stack[-1][7] if isinstance(d,Rollback) else None if isinstance(d,Remove) else d.sha256
+            self.host.change(site,target)
+        elif site=="scheduler.prefill":
+            target=self.stack[-1][8] if isinstance(d,Rollback) else d.threshold
+            prior_signature=prefill(rt,target,self.stack[-1][6] if isinstance(d,Rollback) else d.profile)
+            self.threshold=target
         elif site=="kv.resize":
             change(rt,self.budget,self.stack[-1][3] if isinstance(d,Rollback) else d.blocks)
         elif site=="scheduler.budget":
@@ -200,7 +246,7 @@ class Service:
         else:
             rt.update(expected=rt.version,spec=self.next_spec(d,site))
         if isinstance(d,Rollback):self.stack.pop()
-        else:self.stack=(self.stack+[(d.request_id,site,before,blocks,prior_limit,prior_storage,prior_signature)])[-32:]
+        else:self.stack=(self.stack+[(d.request_id,site,before,blocks,prior_limit,prior_storage,prior_signature,prior_host,prior_threshold)])[-32:]
         self.epoch+=1
 
     def mutate(self,d):
@@ -240,13 +286,14 @@ class Service:
             [m.model_dump() for m in d.messages],tokenize=True,add_generation_prompt=True,
             enable_thinking=False,return_dict=False)
         if hasattr(ids,"input_ids"):ids=ids.input_ids
-        if len(ids)+d.max_tokens>1024:raise Problem(422,"CONTEXT_LENGTH")
+        if len(ids)+d.max_tokens>rt.core.vllm_config.model_config.max_model_len:raise Problem(422,"CONTEXT_LENGTH")
         p=SamplingParams(max_tokens=d.max_tokens,temperature=d.temperature)
         try:self.budget._verify()
         except Exception as e:rt.poison(e)
         ans=rt.generate([{"prompt_token_ids":ids}],p,use_tqdm=False)[0].outputs[0]
         try:self.budget._verify()
         except Exception as e:rt.poison(e)
+        self.host.check()
         return dict(id="chatcmpl-"+uuid.uuid4().hex,object="chat.completion",model=self.model,
             created=int(time.time()),rsi_epoch=self.epoch,
             choices=[dict(index=0,message=dict(role="assistant",content=ans.text),finish_reason=ans.finish_reason)],

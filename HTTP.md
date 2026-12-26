@@ -1,4 +1,7 @@
-# RSI V3 服务与调用指南
+# RSI V4 服务与调用指南
+
+[V4](README.md) | [L0-L6](L0-L6.md) | [Validation](VALIDATION.md)
+
 
 主线用于推理代码和调度配置的热更新。模型、权重和 KV 存储格式保持原状。单机独占同步 EngineCore，通过 FastAPI 和 HTTP/1.1 暴露本机私有 Unix socket。无公网监听。需要专门启动此实例，不能接管已在运行的 vllm serve。
 

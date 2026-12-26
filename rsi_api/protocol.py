@@ -1,3 +1,4 @@
+from rsi_sites import SITES,HOST
 from typing import Annotated,Literal,Union
 from pydantic import BaseModel,Field,ConfigDict
 class Body(BaseModel):
@@ -8,8 +9,14 @@ class Mutation(Body):
     instance: str=Field(pattern=r"^[a-f0-9]{32}$")
     expected_epoch: int=Field(ge=0)
 class Code(Mutation):
-    site: Literal["runner.sample","layer0.activation","layer0.mlp","output.native_gain"]
+    site: Literal[tuple(SITES)]
     sha256: str=Field(pattern=r"^[a-f0-9]{64}$")
+class Binding(Body):
+    site: Literal[tuple(k for k in SITES if k not in HOST)]
+    sha256: str=Field(pattern=r"^[a-f0-9]{64}$")
+class Batch(Mutation):
+    site: Literal["bindings.apply"]
+    changes: list[Binding]=Field(min_length=1,max_length=96)
 class Admission(Mutation):
     site: Literal["scheduler.admission"]
     active_limit: int=Field(ge=1,le=8)
@@ -17,17 +24,21 @@ class BudgetChange(Mutation):
     site: Literal["scheduler.budget"]
     tokens: int=Field(ge=8,le=2048)
     reserved_blocks: int=Field(ge=0)
+class Prefill(Mutation):
+    site: Literal["scheduler.prefill"]
+    profile: str|None=Field(default=None,pattern=r"^[a-f0-9]{64}$")
+    threshold: int=Field(ge=0,le=1024)
 class Resize(Mutation):
     site: Literal["kv.resize"]
     blocks: int=Field(ge=1,le=100000)
 class Remove(Mutation):
     site: Literal["bindings.remove"]
-    binding: Literal["runner.sample","layer0.activation","layer0.mlp","output.native_gain"]
+    binding: Literal[tuple(SITES)]
 class Storage(Mutation):
     site: Literal["kv.storage"]
     storage: Literal["bf16","fp32","e4m3"]
     profile: str|None=Field(default=None,pattern=r"^[a-f0-9]{64}$")
-Apply=Annotated[Union[Code,Admission,BudgetChange,Resize,Remove,Storage],Field(discriminator="site")]
+Apply=Annotated[Union[Code,Batch,Admission,BudgetChange,Prefill,Resize,Remove,Storage],Field(discriminator="site")]
 class Rollback(Mutation):
     target_request_id: str=Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
 class Message(Body):

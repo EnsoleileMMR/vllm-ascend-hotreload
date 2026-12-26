@@ -91,7 +91,7 @@ class Runtime:
     def status(self):
         with self.lock:return self._health()
     def _canary(self):
-        sizes=sorted(set([1]+list(self.initial[0]["graphs"])))
+        sizes=sorted(set([1,2,4,8]+list(self.initial[0]["graphs"])))
         # When a reduced admission budget precludes a shape, do not claim that coverage.
         return tuple((n,self._probe(n)) for n in reversed(sizes) if n<=min(self.limit,getattr(self,"probe_limit",self.limit)))
     def _probe(self,n):
@@ -115,7 +115,7 @@ class Runtime:
             if s["active"][0]=="set" and any(not s["hits"].get(k) for k in decode(s["active"])):
                 raise Rejected("a binding did not execute")
             if s["graphs"] and s["active"][0]=="set" and any(
-                    k!="L0" and not s["capture_hits"].get(k) for k in decode(s["active"])):
+                    k.split(":")[0]!="L0" and not s["capture_hits"].get(k) for k in decode(s["active"])):
                 raise Rejected("a graph binding did not run during recapture")
         if len(results)!=n or any(len(r.outputs[0].token_ids)!=5 for r in results):raise Rejected("incomplete canary")
         return digests,tuple(tuple((t,tuple(sorted((k,v.logprob) for k,v in lp.items()))) for t,lp in zip(o.token_ids,o.logprobs)) for o in (r.outputs[0] for r in results))
