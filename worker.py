@@ -3,6 +3,7 @@ import hashlib,os,gc,traceback
 from collections import Counter
 import torch
 from artifacts import build
+from revision import decode,identity,affects_graph
 
 BASE=("base",1)
 class Slot:
@@ -29,6 +30,8 @@ class Slot:
         self.tx=None
         self.stage="clean"
         self.rebuilds=0
+        self.hits=Counter()
+        self.capture_hits={}
         old=m.run_fullgraph
         def observe(desc,*a,**kw):
             out=old(desc,*a,**kw)
@@ -37,6 +40,7 @@ class Slot:
         m.run_fullgraph=observe
     def clear(self):
         self.calls=0
+        self.hits.clear()
         self.replays.clear()
     def restore(self):
         for obj,name,has,orig in self.original:
@@ -44,12 +48,17 @@ class Slot:
             elif name in vars(obj):delattr(obj,name)
     def bind(self,spec,project,fail=False):
         self.restore()
+        if spec[0]=="set":
+            for entry,fn in project:self._bind(entry,fn,False)
+        else:self._bind(spec,project,fail)
+    def _bind(self,spec,project,fail):
         kind,gain=spec
         if kind=="base":return
         if isinstance(gain,str):
             obj,name,_,fn=self.original[{"L0":0,"L1":2,"L2":3}[kind]]
             def replacement(*args,**kw):
                 self.calls+=1
+                self.hits[kind]+=1
                 return project(fn,*args,**kw)
             setattr(obj,name,replacement)
             return
@@ -62,6 +71,7 @@ class Slot:
             def changed(*args,**kw):
                 h=fn(*args,**kw)
                 self.calls+=1
+                self.hits[kind]+=1
                 if fail and h.shape[0]==2:raise RuntimeError("injected capture failure")
                 return project(h)
         setattr(obj,name,changed)
@@ -78,8 +88,10 @@ class Slot:
             m.aux_hidden_states=[]
             gc.collect()
             _renew_graph_pool(r)
+            before=self.hits.copy()
             _recapture_model(r)
             torch.npu.synchronize()
+            self.capture_hits=dict(self.hits-before)
             self.rebuilds+=1
             if self.plan!=frozenset(m.graphs) or not m._graphs_captured:raise RuntimeError("graph plan mismatch")
     def status(self):
@@ -89,14 +101,50 @@ class Slot:
             return [len(a),hashlib.sha256(str(a).encode()).hexdigest()]
         return dict(pending=self.tx is not None,pid=os.getpid(),epoch=self.epoch,active=self.active,key=self.key,
             weights=sig(self.r.get_model().parameters()),kv=sig(self.r.kv_caches),
-            group=id(get_tp_group().device_group),calls=self.calls,replays=dict(self.replays),
+            group=id(get_tp_group().device_group),calls=self.calls,hits=dict(self.hits),capture_hits=self.capture_hits,replays=dict(self.replays),
             graphs=sorted(k.num_tokens for k in self.m.graphs),pool=str(self.m.pool),
             ready=not self.plan or (self.m._graphs_captured and self.plan==frozenset(self.m.graphs)),
             alloc=torch.npu.memory_allocated(),reserved=torch.npu.memory_reserved(),
             peak=torch.npu.max_memory_allocated(),rebuilds=self.rebuilds,dirty=self.dirty,
             rss_kb=int(open('/proc/self/status').read().split('VmRSS:')[1].split()[0]),
             fds=len(os.listdir('/proc/self/fd')))
+    def _candidate(self,candidate,pin):
+        if candidate[0]=="set":
+            entries=[]
+            for level,sha in decode(candidate).items():
+                entry=(level,1 if level=="L3" else sha)
+                key,fn=self._candidate(entry,sha)
+                if key!=sha:raise ValueError("manifest mismatch")
+                entries.append((entry,fn))
+            return identity(candidate),entries
+        if candidate[0]=="L3" and pin:
+            from native_package import resolve
+            return resolve(pin)
+        if candidate==BASE:key,func="base",None
+        else:key,func=build(*candidate)
+        if isinstance(candidate[1],str):
+            import inspect
+            signature=inspect.signature(func)
+            signature.bind(None,None,*([None,None] if candidate[0]=="L0" else []))
+        if candidate[0]=="L1" and isinstance(candidate[1],str):
+            # Prime both prefill and decode shapes before any graph release.
+            act=self.original[2][3]
+            width=2*self.r.get_model().config.intermediate_size//self.r.vllm_config.parallel_config.tensor_parallel_size
+            for n in (1,2,3,4,8,11):
+                x=torch.linspace(-4,4,n*width,dtype=torch.float32,device="npu").to(torch.bfloat16).view(n,width)
+                initial=x.clone()
+                expected=act(x)
+                actual=func(act,x)
+                if (not initial.equal(x) or actual.shape!=expected.shape or actual.dtype!=expected.dtype
+                    or not actual.equal(expected)):raise ValueError("activation reference mismatch")
+        return key,func
     def run(self,action,d):
+        if os.environ.get('RSI_TRACE'):
+            from diagnostic import trace
+            trace(action)
+        if action.startswith('kv_'):
+            from physical import act
+            return act(self,action,d)
         torch.npu.synchronize()
         if action=="status":return self.status()
         if action=="begin_logits":
@@ -128,29 +176,12 @@ class Slot:
             if self.tx or d['epoch']!=self.epoch:raise RuntimeError("stale or busy")
             if d.get("reject")==self.w.rank:raise RuntimeError("injected prepare rejection")
             candidate=tuple(d["spec"])
-            if candidate==BASE:key,func="base",None
-            else:key,func=build(*candidate)
-            if isinstance(candidate[1],str):
-                import inspect
-                signature=inspect.signature(func)
-                signature.bind(None,None,*([None,None] if candidate[0]=="L0" else []))
-            if candidate[0]=="L1" and isinstance(candidate[1],str):
-                # Prime both prefill and decode shapes before any graph release.
-                act=self.original[2][3]
-                width=2*self.r.get_model().config.intermediate_size//self.r.vllm_config.parallel_config.tensor_parallel_size
-                for n in (1,2,3,4,8,11):
-                    x=torch.linspace(-4,4,n*width,dtype=torch.float32,device="npu").to(torch.bfloat16).view(n,width)
-                    initial=x.clone()
-                    expected=act(x)
-                    actual=func(act,x)
-                    if (not initial.equal(x) or actual.shape!=expected.shape or actual.dtype!=expected.dtype
-                        or not actual.equal(expected)):raise ValueError("activation reference mismatch")
+            key,func=self._candidate(candidate,d.get("pin"))
             self.pending=(candidate,key,func)
             self.tx=d["tx"]
             self.stage="prepared"
             self.before=(self.active,self.key,self.epoch)
-            self.changes_graph=bool(self.plan and candidate!=self.active and
-                any(s[0] in ('L1','L2','L3') for s in (candidate,self.active)))
+            self.changes_graph=bool(self.plan and affects_graph(self.active,candidate))
             return {"key":key}
         if action=="abort" and not self.tx:return {}
         if not self.tx or d['tx']!=self.tx:raise RuntimeError("wrong transaction")
@@ -173,7 +204,7 @@ class Slot:
         elif action=="abort":
             if self.dirty:
                 self.active,self.key,self.epoch=self.before
-                func=None if self.active==BASE else build(*self.active)[1]
+                func=self._candidate(self.active,None)[1]
                 self.bind(self.active,func)
                 if d.get("rebuilding") and self.changes_graph:self.recapture()
             self.dirty=False

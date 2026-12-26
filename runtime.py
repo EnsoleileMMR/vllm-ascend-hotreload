@@ -1,11 +1,16 @@
 """Embedded vLLM coordinator. Own the LLM exclusively. No source-code RPC."""
 import threading,time,uuid
+from revision import decode,identity
 
 BASE=("base",1)
 class Rejected(RuntimeError):pass
 class Quarantined(RuntimeError):pass
 
 def validate(spec,limit,capacity):
+    if type(spec)==tuple and len(spec)==2 and spec[0]=="set":
+        identity(spec)
+        if type(limit)!=int or not 1<=limit<=capacity:raise ValueError("capacity")
+        return
     if not (type(spec) is tuple and len(spec)==2 and type(spec[0])==str and
         ((spec[0] in ("L0","L1","L2") and isinstance(spec[1],str) and
           len(spec[1])==64 and all(c in "0123456789abcdef" for c in spec[1])) or
@@ -53,6 +58,9 @@ class Runtime:
         raise Quarantined(str(reason))
     def rpc(self,action,d=None):
         self.ensure()
+        if __import__('os').environ.get('RSI_TRACE'):
+            from diagnostic import trace
+            trace(action)
         cmd,args=("lab_action",("worker",action,d or {})) if self.lab else ("rsi_action",(action,d or {}))
         try:
             results=sorted(self._llm.collective_rpc(cmd,timeout=self.timeout,args=args),key=lambda x:x["rank"])
@@ -92,6 +100,9 @@ class Runtime:
         try:self.rpc("begin_logits")
         except BaseException as e:self.poison(e)
         try:
+            if __import__('os').environ.get('RSI_TRACE'):
+                from diagnostic import trace
+                trace(f'generate {n}')
             results=self._llm.generate([{"prompt_token_ids":[101,201,301,401,501,601,701,801,901,1001,1101+i]} for i in range(n)],
                 SamplingParams(max_tokens=5,temperature=0,ignore_eos=True,logprobs=3),use_tqdm=False)
         except BaseException as e:self.poison(e)
@@ -100,6 +111,12 @@ class Runtime:
         stats=self.rpc("status")
         if any(s["graphs"] and not s["replays"].get(n) for s in stats):raise Rejected("missing replay")
         if any(tuple(s["active"])!=BASE and not s["calls"] for s in stats):raise Rejected("site not executed")
+        for s in stats:
+            if s["active"][0]=="set" and any(not s["hits"].get(k) for k in decode(s["active"])):
+                raise Rejected("a binding did not execute")
+            if s["graphs"] and s["active"][0]=="set" and any(
+                    k!="L0" and not s["capture_hits"].get(k) for k in decode(s["active"])):
+                raise Rejected("a graph binding did not run during recapture")
         if len(results)!=n or any(len(r.outputs[0].token_ids)!=5 for r in results):raise Rejected("incomplete canary")
         return digests,tuple(tuple((t,tuple(sorted((k,v.logprob) for k,v in lp.items()))) for t,lp in zip(o.token_ids,o.logprobs)) for o in (r.outputs[0] for r in results))
     def _check(self,snap,spec,epoch,dirty):
@@ -140,7 +157,7 @@ class Runtime:
                 baseline=self._canary()
                 self._check(self.rpc("status"),self.spec,self.version,False)
             except BaseException as e:self.poison(e)
-            data=dict(tx=uuid.uuid4().hex,epoch=self.version,spec=spec,**(inject or {}))
+            data=dict(tx=uuid.uuid4().hex,epoch=self.version,spec=spec,pin=pin,**(inject or {}))
             ev=dict(tx=data["tx"],old=old,new=(spec,limit),epoch=self.version,stages={})
             self.trace.append(ev)
             del self.trace[:-256]
@@ -153,7 +170,7 @@ class Runtime:
                 prepared=phase("prepare")
                 if len({v["key"] for v in prepared})!=1:raise Rejected("different artifact hashes")
                 proposed=prepared[0]["key"]
-                if isinstance(spec[1],str) and proposed!=spec[1]:raise Rejected("digest mismatch")
+                if isinstance(spec[1],str) and proposed!=(identity(spec) if spec[0]=="set" else spec[1]):raise Rejected("digest mismatch")
                 if pin and pin!=proposed:raise Rejected("different native artifact")
                 phase("install")
                 data["rebuilding"]=True

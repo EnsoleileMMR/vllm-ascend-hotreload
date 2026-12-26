@@ -9,6 +9,7 @@ class Budget:
         self.rt=rt
         self.s=rt.s
         self.pool=self.s.kv_cache_manager.block_pool
+        self.ceiling=self.s.kv_cache_config.num_blocks
         self.max_tokens=self.s.max_num_scheduled_tokens
         self.free=self.pool.get_num_free_blocks()
         self.held=[]
@@ -71,3 +72,33 @@ class Budget:
             self.epoch+=1
             return self.epoch
         finally:rt.lock.release()
+
+    def admission(self, limit):
+        """Change only the owner-side scheduler; never rebind worker code for a limit."""
+        rt=self.rt
+        with rt.lock:
+            rt.ensure()
+            if (type(limit)!=int or not 1<=limit<=rt.capacity or
+                    rt._llm.llm_engine.has_unfinished_requests()):
+                raise Rejected("invalid admission or not drained")
+            rt._health()
+            self._verify()
+            old=rt.limit
+            rt.probe_limit=min(old,limit)
+            try:
+                before=rt._canary()
+                try:
+                    rt.limit=rt.s.max_num_active_reqs=limit
+                    if rt._canary()!=before:raise Rejected("admission precision")
+                    rt._health()
+                    self._verify()
+                except BaseException:
+                    rt.limit=rt.s.max_num_active_reqs=old
+                    try:
+                        rt._health()
+                        if rt._canary()!=before:raise Rejected("admission rollback")
+                        self._verify()
+                    except BaseException as e:rt.poison(e)
+                    raise
+            finally:
+                rt.__dict__.pop("probe_limit",None)

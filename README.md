@@ -1,6 +1,6 @@
 # Ascend RSI　热更新与独立测评
 
-本版新增本地管理消息，见 PROTOCOL.md 和 wire_test.py。先读复验报告确认已测范围。每次业务生成前都会同步查询 Worker 健康状态，需重新测量吞吐。
+**当前版请先读 [V3 评审与复验](V3.md) 和 [HTTP 操作说明](HTTP.md)。** 服务入口为 serve_local.sh，主回归入口为 signed_test.py。运行前准备可信发布清单和固定公钥。RELEASE.md、results.json、cold-results.json 为上一版记录。PROTOCOL.md、REVIEW.md、control.py 和 wire_test.py 对应早期原始 Socket 协议，不能与 HTTP 客户端混用。下文的直接调用均为独立实验用例，禁止绕过签名服务向线上实例写入。
 
 实现面向镜像 aa3c8b28c555 的外置 Python 集成。未修改已安装的 vLLM、vllm-ascend 或模型权重。运行前提是独占同步 LLM、V1 EngineCore 留在调用进程、V2 Runner、Qwen3-8B BF16、950DT、无前缀缓存、无投机、无 LoRA、关闭异步调度和编译。图测试为 FULL_DECODE_ONLY 1/2/4/8。TP1、TP2 的运行记录见证据包。为避免命名冲突，请在独立项目根目录运行，勿把本目录全局注入其他服务。
 
@@ -16,6 +16,9 @@
 | candidates/ | 示例与反例，仅由可信开发人员审核发布 |
 | native/ | Ascend C、C++ 绑定、镜像内构建脚本 |
 | budget.py | 物理容量内调度预算和逻辑 KV 块预留 |
+| physical.py | 实际 KV 新池分配、跨 rank 切换、重捕和旧视图释放检查 |
+| revision.py | 对四个站点的组合制品生成规范版本，判断图内变更 |
+| rsi_api/ | 请求协议、HTTP 路由、串行执行、事务审计 |
 | suite.py、stress.py、cert.py、dynamic.py | 分别检查端到端正确性、重复更新与竞争、多规格和成本、真实文件发布 |
 | lab.py、probe.py、smoke.py | 仅限隔离实验。不要向外部用户开放控制文件、RPC 或 Python callable |
 | audit_results.py、test_protocol.py | CPU 离线证据复核及事务故障模拟，只有前者使用实际设备记录 |
@@ -65,8 +68,8 @@ if __name__ == "__main__":
 - L0 文件按 candidates/sampler.py 编写，作用域为当前 Runner 实例的 sample。L2 文件按 candidates/mlp.py 编写，替换第一层 MLP。L1 文件按 candidates/fused.py 编写，替换第一层激活。invoke(previous, ...) 接收原绑定方法。只接受单文件、自包含的可信实现，禁止改动模型、权重、全局注册表、通信顺序或共享状态。
 - 相同摘要按不可变版本复用。更新自包含的 Triton 辅助函数时，调用者、JIT 与 AutoTuner 在新模块内一起创建。prepare 先做形状校验和试运行。没有遍历其他已导入模块来清空全局编译缓存。跨文件的外部 helper 不在依赖范围。已装入模块有进程级上限，成功装入的外部实现最多 16 个，超限需换实例。进程退出前保留模块和本地临时源码，避免在回放时卸载代码。坏文件执行过的 Python 副作用无法自动撤销。
 - 预置 spec=("L0",1)、("L1",1)、("L2",1)、("L3",1) 分别是采样前、模型输出处的等价操作。L3 在 native/ 下加载固定 ABI 的 Ascend C 投影样例，输入在包装层转为连续 float32，结果转回 BF16。只支持 4096 列、1 到 2048 行，不能拿它直接运行任意原生库。测试包还提供 0 和 2 倍系数用于反例及边界检查。普通控制器拒绝非等价的预置系数。
-- 每个实例一次只有一个代码版本槽。更换槽会恢复原绑定后启用新实现，不叠加补丁。undo 对代码和 active_limit 使用最近 32 个已提交版本。Budget 独立维护自己的版本及撤销记录，和 Runtime 共用准入锁。跨两种 API 的多个调用不能作为一笔事务。
-- L4 的 active_limit 改实际准入上限，保留原有模型槽位。tokens 修改每轮调度上限。reserved 借用闲置块并暂不归还，撤销归还，限制在空闲块的一半以内且为原最大并发预留空间。统计上这些块会表现为已占用。物理 KV 张量、dtype 和显存容量保持不变。
+- HTTP 层使用组合版本，每个站点有一个生效实现。使用 bindings.remove 可单独移除。底层旧式单项 spec 仅供独立测试，直接调用会覆盖整个版本。禁止混用管理入口。HTTP 对代码、准入、逻辑预算、物理池维护一条历史。多个 HTTP 调用各自提交，不具备跨请求原子性。
+- L4 的 active_limit 改实际准入上限，保留原有模型槽位。tokens 修改每轮调度上限。reserved 借用闲置块并暂不归还，撤销归还，限制在空闲块的一半以内且为原最大并发预留空间。逻辑预算不改变物理张量。物理重分配走独立的 kv.resize 路径，dtype 固定。
 
 ## 更新协议与安全边界
 
