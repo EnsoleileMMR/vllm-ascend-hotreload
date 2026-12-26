@@ -263,6 +263,7 @@ class Audit:
         self.index = 0
         self.seen = set()
         self.artifacts = {}
+        self.branches = {}
         self.levels = {}
         self.references = {}
         self.pool = BlockPool()
@@ -483,6 +484,37 @@ class Audit:
                 self.proof["per_bucket_recording_cycles"] += 1
         return r
 
+    def kernel_coverage(self, spec, a, b):
+        start, end = a["active"]["stats"], b["active"]["stats"]
+        if "launches" not in start:
+            require("launches" not in end, "missing preflight launch counters")
+            return
+        declared = set(start["probe_launches"])
+        require(declared and declared == set(end["probe_launches"])
+                and set(start["launches"]) <= set(end["launches"]) <= declared
+                and all(re.fullmatch(r"[A-Za-z_]\w{0,127}", k, re.ASCII) for k in declared),
+                "kernel branch definitions changed")
+        group = self.branches.setdefault(_canonical(spec), {})
+        for rank in group.values():
+            require(declared == set(rank), "kernel branches disagree")
+        counts = group.setdefault(str(a["rank"]), {})
+        for key in declared:
+            require(_count(start["probe_launches"][key], 1) == end["probe_launches"][key],
+                    "preflight kernel evidence changed")
+            pre = _count(start["launches"].get(key, 0))
+            post = _count(end["launches"].get(key, 0))
+            require(post >= pre, "kernel counters reset")
+            item = counts.setdefault(key, dict(cycles=0, observed=0, request_dispatch=0, recorded=0))
+            item["cycles"] += 1
+            item["observed"] += int(post > 0)
+            item["request_dispatch"] += int(post > pre)
+            if "recorded_launches" in start:
+                captured = _count(start["recorded_launches"].get(key, 0))
+                require(captured <= pre and start["recorded_launches"] == end["recorded_launches"]
+                        and sum(start["recorded_launches"].values()) == start["capture_calls"],
+                        "kernel recording drift")
+                item["recorded"] += int(captured > 0)
+
     def serving(self, state, applied, spec):
         self.phase = "serving"
         capture = applied["plan"]["recapture"]
@@ -510,6 +542,7 @@ class Audit:
                     "no new scheduler execution")
         else:
             for a, b in zip(applied["workers"], state["workers"]):
+                self.kernel_coverage(spec, a, b)
                 if capture:
                     before = _replays(a["graph"]["replays"], self.shapes)
                     after = _replays(b["graph"]["replays"], self.shapes)
@@ -668,7 +701,8 @@ class Audit:
         for key, groupspec in groups.items():
             durations = self.timings[key]
             trends = {k: _timing(durations[k]) for k in ("apply_s", "rollback_s", "apply_wall_s", "rollback_wall_s")}
-            candidates.append(dict(spec=groupspec, levels=self.levels[key], **trends))
+            candidates.append(dict(spec=groupspec, levels=self.levels[key],
+                                   kernels_by_rank=self.branches.get(key, {}), **trends))
         failures = []
         for name, bound in thresholds.items():
             require(name in THRESHOLDS, "unknown threshold")
@@ -685,7 +719,7 @@ class Audit:
 
 
 def summarize(root, *, rounds=None, warmup=0, require_teacher=False, require_serving=False,
-              require_recordings=False, **thresholds):
+              require_recordings=False, require_branches=False, **thresholds):
     audit = Audit(root)
     try:
         report = audit.run(rounds, warmup, require_teacher, require_serving, thresholds)
@@ -693,6 +727,15 @@ def summarize(root, *, rounds=None, warmup=0, require_teacher=False, require_ser
             p = report["proof"]
             require(p["graph_cycles"] == p["stream_capture_cycles"] == p["per_bucket_recording_cycles"],
                     "not every graph change has per-bucket recording evidence")
+        if require_branches:
+            require(report["proof"]["serving_snapshots"] == report["rounds"], "missing serving evidence")
+            for item in report["candidates"]:
+                spec = item["spec"]
+                branches = item["kernels_by_rank"]
+                if spec["kind"] == "triton":
+                    require(len(branches) == audit.tp, "missing Triton launcher evidence")
+                require(all(t["observed"] == t["cycles"] for per_rank in branches.values()
+                            for t in per_rank.values()), "preflight-only kernel branch")
         _canonical(report)  # Reject nonfinite derived trends before publishing.
         return report
     except (Invalid, OSError, KeyError, ValueError, TypeError, AttributeError,
@@ -709,6 +752,7 @@ def main(argv=None):
     parser.add_argument("--require-teacher", action="store_true")
     parser.add_argument("--require-serving", action="store_true")
     parser.add_argument("--require-recordings", action="store_true")
+    parser.add_argument("--require-branches", action="store_true")
     parser.add_argument("--output", type=Path)
     for key in THRESHOLDS:
         parser.add_argument("--" + key.replace("_", "-"), type=float, default=argparse.SUPPRESS)

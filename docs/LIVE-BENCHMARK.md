@@ -42,6 +42,12 @@ python -m benchmarks.live_summary run-a --rounds 60 --warmup 6 \
 
 完整权重审计在服务空闲时使用 `ascend-hotreload ... audit`。分别在整组实验前后运行，比对同一 rank 的 `content`。耗时独立计量，不混入每次在线更新。
 
+### 同一算子的不同分支
+
+有些调用点会按形状选择多个内核。单次候选的 `active.stats.probe_launches` 是离线或合成预检次数，`launches` 是绑定后的调用次数，`recorded_launches` 只计实际流内录制。没有命中的声明分支列入 `not_observed`。单条内部探针会尝试 64 token 预填充和短解码，长度受上下文限制。另用边界长度和不同批量的真实请求检查其他分支。
+
+汇总的 `kernels_by_rank` 分列每个分支有实际调用的轮数、录制过的轮数和外部请求产生额外 Python 分发的轮数。回放已录入的图不会再次触发 Python，图执行仍由桶级回放计数另行核对。加 `--require-branches` 会拒绝包含只做过合成预检分支的试验。某些设备策略不会选择全部分支，报告需明确未覆盖的符号。早期日志未细分录制符号时，符号级录制计数为零，只能按原有证据说明覆盖。
+
 ### 聊天接口与流式输出
 
 ```bash
@@ -93,6 +99,17 @@ python -m benchmarks.live_load run --base-url http://127.0.0.1:8000 --model demo
 故障注入仅限专用试验。服务启动前设置 `RSI_LIVE_TESTING=1` 并给 `live_faults` 加 `--test-faults`，需要至少两个 rank。测试观察 BUSY、断开管理连接、核对并发写被拒绝、确认实际流仍在发送、查回执并验证恢复。普通部署不要打开测试开关。
 
 默认每个 Worker 的完整图重建预算为 256，申请新试验时为撤销预留一次重捕。额外故障恢复也会消耗预算，已生效版本的撤销不受预算阻挡。用 `RSI_LIVE_MAX_REBUILDS` 调节，`RSI_LIVE_MAX_RSS_MIB` 可以为每个 Worker 设置绝对 RSS 上限，默认为 0 即不额外设限。监控超限要先恢复、下线和更换实例，不能用提高上限掩盖持续增长。
+
+### 由独立进程监测整条服务链
+
+在 `live_cycle` 已产生 `initial.json` 和 `cycles.jsonl` 后，从与服务相同的 Linux PID 命名空间另开终端。将 `API_PID` 设为实际 API 服务进程号。
+
+```bash
+python -m benchmarks.live_processes run-a --api-pid "$API_PID" \
+  --interval 60 --timeout 14400 --output memory.jsonl > memory-summary.json
+```
+
+脚本从实验记录读取 Worker PID，用启动时间和进程父子关系核验归属。它只读 `/proc`，每次独立记录 API、EngineCore、Worker 的 RSS、PSS、匿名页、私有脏页、映射数量、线程和文件句柄。单卡 EngineCore 和 Worker 在同一进程时合并计数。异常退出、更换进程、超时、试验结束仍有活动候选都会令汇总失败。进程级样本可能落在更新中间，不能替代每轮回滚后的稳定状态采样。跨进程相加 RSS 会重复计算共享页。
 
 ## 5. 参考实现与本项目的选择
 

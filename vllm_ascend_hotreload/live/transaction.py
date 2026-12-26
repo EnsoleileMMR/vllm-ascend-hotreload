@@ -187,8 +187,15 @@ async def verify(c, shapes, *, long_prefill=False):
     await resume(c)
     answers = []
     for n in sorted(set(shapes) | {1}):
-        prompts = [[101, 103, 109, 117, 131, 146, 158, 167, 188, 190, 212, 195+i]
-                   for i in range(n)]
+        # Single-sequence Eager also needs to exercise a larger prefill.
+        # A tiny prompt + decode alone can miss the large-row kernel path.
+        base = [101, 103, 109, 117, 131, 146, 158, 167, 188, 190, 212]
+        if n == 1:
+            length = min(64, c.client.vllm_config.model_config.max_model_len - 3)
+            if length < 1:
+                raise Uncertain("context too short for probe")
+            base = (base * 6)[:length - 1]
+        prompts = [base + [195 + i] for i in range(n)]
         answers.append(await asyncio.wait_for(_batch(c, prompts, 3), timeout=180))
     if long_prefill:
         rng = random.Random(1729)

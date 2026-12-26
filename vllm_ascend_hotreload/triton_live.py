@@ -278,6 +278,8 @@ class KernelPatch:
             "calls": self.calls,
             "capture_calls": sum(self._captures.values()),
             "launches": dict(self._calls),
+            "recorded_launches": dict(self._captures),
+            "not_observed": sorted(set(self._launchers) - set(self._calls)),
             "probe_launches": dict(self._probes),
             "shapes": dict(self._shapes),
             "jit": dict(self._binaries),

@@ -64,6 +64,8 @@ class LiveTritonTest(TestCase):
         stats = json.loads(json.dumps(item.stats()))
         self.assertEqual(stats["calls"], 2)
         self.assertEqual(stats["capture_calls"], 1)
+        self.assertEqual(stats["recorded_launches"], {"kernel": 1})
+        self.assertEqual(stats["not_observed"], [])
         self.assertEqual(stats["jit"], {"new": 2})
         self.assertEqual(stats["shapes"], {"3x13": 2})
         self.assertEqual(self.events[-1], ((2,), self.tensor, {"TILE": 256}))

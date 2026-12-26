@@ -232,6 +232,26 @@ class Summary(unittest.TestCase):
         self.assertNotIn("private", out.getvalue())
         self.assertNotIn("token_id", out.getvalue())
 
+    def test_synthetic_launch_is_not_live_branch_execution(self):
+        self.generate(1, (GRAPH,), False)
+        for reply in (self.events[0]["receipt"], self.events[2]["serving"]):
+            for w in reply["workers"]:
+                w["active"]["stats"].update(launches={"small": 3}, probe_launches={"small": 1, "big": 1},
+                                              recorded_launches={"small": 2}, intact=True, bindings=["example"])
+        self.write(self.events)
+        coverage = summary.summarize(self.root)["candidates"][0]["kernels_by_rank"]
+        self.assertEqual(coverage["0"]["big"]["observed"], 0)
+        self.assertEqual(coverage["1"]["small"]["recorded"], 1)
+        self.assertFalse(summary.summarize(self.root, require_branches=True)["ok"])
+        for w in self.events[2]["serving"]["workers"]:
+            w["active"]["stats"]["launches"]["big"] = 1
+            w["active"]["stats"]["calls"] += 1
+        self.write(self.events)
+        self.assertTrue(summary.summarize(self.root, require_branches=True)["ok"])
+        w["active"]["stats"]["recorded_launches"]["small"] = 1
+        self.write(self.events)
+        self.assertFalse(summary.summarize(self.root)["ok"])
+
     def test_engine_schedule_proof_requires_single_original_call_and_unrelated_state(self):
         self.generate(3, (CORE, OUTSIDE, GRAPH), False)
         report = summary.summarize(self.root)
