@@ -1,10 +1,18 @@
 # vLLM-Ascend Hot Reload
 
-在常驻昇腾推理引擎上试验代码与配置变更，检查新实现是否参与计算，并在验收失败时尝试恢复旧版本。项目面向团队共建，目标是将验证成熟的设备侧能力分批贡献到 vllm-ascend。
+在昇腾 NPU 上保持模型权重驻留，替换指定位置的推理代码或调整调度参数。适合在隔离实例中反复测试候选实现，核对各个 Worker 的执行结果，并在验证失败时尝试恢复旧版本。
 
-[参与共建](CONTRIBUTING.md) · [认领任务](ROADMAP.md) · [上游文件落位](docs/UPSTREAM.md) · [架构提案](docs/ARCHITECTURE.md) · [使用管理 API](docs/HTTP.md)
+[运行示例与管理 API](docs/HTTP.md) · [支持范围](docs/L0-L6.md) · [测评方法](docs/BENCHMARK.md) · [实机记录](docs/VALIDATION.md)
 
-> **适用范围**　当前为独立的 V4 实验实现，需要专门启动同步独占实例。请仅在隔离环境使用经过审查的候选。当前不能接管已启动的 `vllm serve`，也未验证生产流式并发。双卡连续重捕曾阻塞，详见[故障与复测](docs/QUEUE.md)。
+> **运行限制**　当前版本需要单独启动同步独占实例，仅支持非流式聊天。无法接管已启动的 `vllm serve`。双卡连续重捕曾阻塞，详见[故障与复测](docs/QUEUE.md)。
+
+## 一次热更新如何验证
+
+以替换第 0 层的激活算子 `layer0.activation` 为例。服务只加载已签名清单批准的制品，管理请求使用入口名和制品摘要。
+
+1. 调用 `POST /v1/rsi/plan` 预览改动。如果 Triton 算子位于已捕获的 ACLGraph 内，还要重新捕获计算图。
+2. 调用 `POST /v1/rsi/apply` 执行更新。用相同输入发起推理，通过 `GET /v1/rsi/status` 核对版本、绑定和各 Worker 的命中记录。图模式下还要核对重捕和回放记录。
+3. 调用 `POST /v1/rsi/rollback` 撤销最近一次更新，再用相同输入核对旧实现的输出。撤销成功会产生新版本号。
 
 ## 哪些能力已经验证
 
@@ -19,7 +27,7 @@
 | L4 | 并发、每步预算、长预填充分块与 KV 容量 | 受启动容量和精度约束 |
 | L5 / L6 | 单卡权重复用与单机 TP、PP 切换原型 | 独立生命周期实验，尚未接入常驻管理事务 |
 
-详见[能力边界](docs/L0-L6.md)、[入口清单](docs/bindings.csv)、[验收记录](docs/VALIDATION.md)和[历史结果](docs/V4-SUMMARY.md)。
+完整列表见[入口清单](docs/bindings.csv)，各场景的结果和限制见[实验汇总](docs/V4-SUMMARY.md)。
 
 ## 第一次运行
 
@@ -52,4 +60,4 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -B -m unittest discover
 | [单测](tests/) 与 [Benchmark](benchmarks/) | CPU 回归、实机用例、历史记录和验收方法 |
 | [开发工具](tools/) | `python -m tools.registry_export`、`python -m tools.inspect_change`、`python -m tools.source_map` |
 
-目录调整前的源码可从 [V4 快照](https://github.com/EnsoleileMMR/vllm-ascend-hotreload/tree/99eabecc4b76323401da39502324889a5b0d4942) 复核。现有脚本的模块路径迁移见[贡献指南](CONTRIBUTING.md)。
+目录调整前的源码可从 [V4 快照](https://github.com/EnsoleileMMR/vllm-ascend-hotreload/tree/99eabecc4b76323401da39502324889a5b0d4942) 复核。
