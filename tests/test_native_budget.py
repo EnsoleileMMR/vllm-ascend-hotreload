@@ -1,0 +1,83 @@
+"""Check native residency accounting with an in-process loader double."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from hashlib import sha256
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from vllm_ascend_hotreload.live import native
+
+
+class NativeBudgetTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.module = SimpleNamespace(abi=2, kind=1, tile=1024, apply_into=Mock())
+        self.loader = Mock(return_value=self.module)
+        stack.enter_context(patch.dict(sys.modules, {
+            "vllm_ascend_hotreload.artifacts": SimpleNamespace(load=self.loader),
+        }))
+        self.probe = stack.enter_context(patch.object(native, "_probe"))
+        stack.enter_context(patch.object(native, "_resident", {}))
+        stack.enter_context(patch.object(native, "_MAX_IMAGES", 2))
+        self.data = b"\x7fELFtest"
+        self.key = sha256(self.data).hexdigest()
+
+    def load(self, data=None, abi="copy"):
+        payload = self.data if data is None else data
+        return native.materialize(abi, sha256(payload).hexdigest(), payload)
+
+    def test_unknown_abi_or_bad_bytes_do_not_spend_slots(self):
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            self.load(abi="unknown")
+        for data in (b"mismatch", bytearray(self.data), None):
+            with self.assertRaisesRegex(ValueError, "digest"):
+                native.materialize("copy", self.key, data)
+        self.assertFalse(native._resident)
+        self.loader.assert_not_called()
+
+    def test_reserves_before_loading_and_keeps_failed_imports_in_budget(self):
+        def fail(name, path):
+            digest = sha256(path.read_bytes()).hexdigest()
+            self.assertIsNone(native._resident[digest])
+            self.assertEqual(name, "live_" + digest + ".rsi_tensor")
+            raise ImportError("test load failed")
+
+        self.loader.side_effect = fail
+        for payload in (b"first", b"second"):
+            with self.assertRaisesRegex(ImportError, "load failed"):
+                self.load(payload)
+            with self.assertRaisesRegex(ValueError, "failed"):
+                self.load(payload)
+        with self.assertRaisesRegex(ValueError, "residency"):
+            self.load(b"third")
+        self.assertEqual(self.loader.call_count, 2)
+        self.probe.assert_not_called()
+
+    def test_abi_and_arithmetic_failures_never_return_a_module(self):
+        self.loader.side_effect = [SimpleNamespace(abi=3), self.module]
+        with self.assertRaisesRegex(ValueError, "unexpected native ABI"):
+            self.load(b"bad ABI")
+        self.probe.side_effect = RuntimeError("test arithmetic failure")
+        with self.assertRaisesRegex(RuntimeError, "arithmetic"):
+            self.load(b"bad arithmetic")
+        for data in (b"bad ABI", b"bad arithmetic"):
+            with self.assertRaisesRegex(ValueError, "failed"):
+                self.load(data)
+        self.probe.assert_called_once_with(self.module)
+        self.assertEqual(self.loader.call_count, 2)
+        self.assertEqual(list(native._resident.values()), [None, None])
+
+    def test_concurrent_valid_image_once_and_wrong_abi_cannot_reuse_it(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            images = list(pool.map(self.load, [self.data] * 8))
+        self.assertTrue(all(m is self.module for m in images))
+        with self.assertRaisesRegex(ValueError, "unexpected native ABI"):
+            self.load(abi="copy_small")
+        self.assertIs(self.load(), self.module)
+        self.assertEqual(native._resident, {self.key: self.module})
+        self.loader.assert_called_once()
+        self.probe.assert_called_once_with(self.module)

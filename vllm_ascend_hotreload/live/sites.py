@@ -1,0 +1,139 @@
+"""Discover actual call owners. No model class, depth, tensor width or layer prefix is assumed."""
+
+from collections import Counter
+from dataclasses import dataclass
+from functools import wraps
+import hashlib
+import inspect
+import re
+
+
+@dataclass(frozen=True)
+class Target:
+    owner: object
+    name: str
+    in_model: bool
+
+    @property
+    def method(self):
+        return getattr(self.owner, self.name)
+
+    def describe(self):
+        return {"type": type(self.owner).__qualname__, "method": self.name,
+                "in_model": self.in_model}
+
+
+def discover(runner):
+    """A shared module is not a unique call site. Do not silently change all its aliases."""
+    sites = {}
+    for name in ("sample", "sample_tokens"):
+        if callable(getattr(runner, name, None)):
+            sites["runner." + name] = Target(runner, name, False)
+    model = runner.get_model()
+    paths = list(model.named_modules(remove_duplicate=False))
+    counts = Counter(id(module) for _, module in paths)
+    for path, module in paths:
+        if counts[id(module)] > 1:
+            continue
+        if path and not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", path):
+            continue
+        if callable(getattr(module, "forward", None)):
+            site = "model." + (path + "." if path else "") + "forward"
+            sites[site] = Target(module, "forward", True)
+    return sites
+
+
+class Binding:
+    """Keep the exact old instance attribute or fall back to its original class descriptor."""
+
+    def __init__(self, target, site, variant, transform=None, digest=None, *, replace=None):
+        self.target = target
+        self.site = site
+        self.variant = variant
+        self.old = target.method
+        self.had_attr = target.name in vars(target.owner)
+        self.old_attr = vars(target.owner).get(target.name)
+        import torch
+        capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        self.calls = self.errors = self.capture_calls = 0
+        self.capture_supported = callable(capture)
+        self.installed = False
+        self.digest = digest or hashlib.sha256(
+            (site + ":" + variant + ":" + inspect.getsource(Binding)).encode()
+        ).hexdigest()
+
+        @wraps(self.old)
+        def replacement(*args, **kwargs):
+            # A callback retained during a trial must not keep executing
+            # retired code after an undo (including temporary logits probes).
+            if not self.installed:
+                return self.old(*args, **kwargs)
+            self.calls += 1
+            if self.capture_supported and self.target.in_model and capture():
+                self.capture_calls += 1
+            if replace is not None:
+                return replace(self.old, *args, **kwargs)
+            out = self.old(*args, **kwargs)
+            if transform is None:
+                return out
+            try:
+                return transform(out)
+            except (TypeError, ValueError):
+                # Unsupported builtin output. Keep the rank in lockstep through
+                # the canary so that the coordinator can reject and restore it.
+                self.errors += 1
+                return out
+
+        self.fn = replacement
+
+    def install(self):
+        t = self.target
+        current = t.method
+        # A fresh bound-method object is returned by __get__ on every class lookup.
+        if self.installed or not (current is self.old or (
+            inspect.ismethod(current) and inspect.ismethod(self.old)
+            and current.__self__ is self.old.__self__ and current.__func__ is self.old.__func__
+        )):
+            raise RuntimeError("call target drifted before install")
+        setattr(t.owner, t.name, self.fn)
+        self.installed = True
+        if t.method is not self.fn:
+            raise RuntimeError("instance method is not writable")
+
+    def restore(self):
+        if not self.installed:
+            return
+        t = self.target
+        if t.method is not self.fn:
+            raise RuntimeError("another writer changed our binding")
+        if self.had_attr:
+            setattr(t.owner, t.name, self.old_attr)
+        else:
+            delattr(t.owner, t.name)
+        self.installed = False
+
+    def stats(self):
+        return {"calls": self.calls, "installed": self.installed, "errors": self.errors,
+                "capture_calls": self.capture_calls if self.capture_supported else None,
+                "current": self.installed and self.target.method is self.fn}
+
+
+def python_binding(target, site, variant, *, testing=False):
+    if variant == "observe":
+        return Binding(target, site, variant)
+    if not target.in_model:
+        raise ValueError("only observation is permitted on runner output")
+    if variant not in ("clone", "zero_test") or (variant == "zero_test" and not testing):
+        raise ValueError("unknown or disabled Python variant")
+
+    def materialize(out):
+        import torch
+        if torch.is_tensor(out):
+            return torch.zeros_like(out) if variant == "zero_test" else out.clone()
+        if type(out) is tuple:
+            return tuple(materialize(t) for t in out)
+        if out is None:
+            return None
+        raise TypeError("clone expects a tensor or tuple of tensors")
+
+    return Binding(target, site, variant, materialize)

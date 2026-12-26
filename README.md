@@ -1,44 +1,80 @@
 # vLLM-Ascend Hot Reload
 
-在昇腾 NPU 上保持模型权重驻留，替换指定位置的推理代码或调整调度参数。适合在隔离实例中反复测试候选实现，核对各个 Worker 的执行结果，并在验证失败时尝试恢复旧版本。
+让已经加载到昇腾 NPU 的模型继续驻留，在运行中的 `vllm serve` 实例上测试一项变更，再恢复原实现。普通推理使用原有 OpenAI 接口，管理操作走同一个服务的本地 `/v1/rsi/*` 路由。
 
-[运行示例与管理 API](docs/HTTP.md) · [支持范围](docs/L0-L6.md) · [测评方法](docs/BENCHMARK.md) · [实机记录](docs/VALIDATION.md)
+[运行与 HTTP 接口](docs/LIVE.md) · [测评方法](docs/LIVE-BENCHMARK.md) · [实机结果与失败记录](docs/LIVE-RESULTS.md)
 
-> **运行限制**　当前版本需要单独启动同步独占实例，仅支持非流式聊天。无法接管已启动的 `vllm serve`。双卡连续重捕曾阻塞，详见[故障与复测](docs/QUEUE.md)。
+> **当前适合隔离验证。** 更新时会暂时停止接单。已验证的是指定版本和模型上的具体路径，尚不具备生产流量下无中断更新的保证。分段图曾在恢复时出现精度偏差，默认关闭。连续重捕的主机内存增长仍需监控。
 
-## 一次热更新如何验证
+## 快速体验
 
-以替换第 0 层的激活算子 `layer0.activation` 为例。服务只加载已签名清单批准的制品，管理请求使用入口名和制品摘要。
-
-1. 调用 `POST /v1/rsi/plan` 预览改动。如果 Triton 算子位于已捕获的 ACLGraph 内，还要重新捕获计算图。
-2. 调用 `POST /v1/rsi/apply` 执行更新。用相同输入发起推理，通过 `GET /v1/rsi/status` 核对版本、绑定和各 Worker 的命中记录。图模式下还要核对重捕和回放记录。
-3. 调用 `POST /v1/rsi/rollback` 撤销最近一次更新，再用相同输入核对旧实现的输出。撤销成功会产生新版本号。
-
-## 哪些能力已经验证
-
-实机记录来自目录调整前的 Qwen3-8B BF16 单机场景。下表的数量表示模型调用位置。各场景分开验证，不能按入口数推算全仓覆盖率。
-
-| 层级 | 已验证范围 | 关键边界 |
-|---|---|---|
-| L0 | 8 个主机包装入口和 2 个采样方法 | 不能任意迁移队列或替换所有缓存引用 |
-| L1 | 36 层同一激活算子及显式 Helper 依赖 | 不自动发现任意内联调用者 |
-| L2 | 182 个前向入口，指定 ACLGraph 模式 | 部分只测试绑定与恢复，未支持 torch.compile 内联重编译 |
-| L3 | 37 个位置加载同一种 Ascend C 算子接口 | 不支持任意动态库和在线卸载 |
-| L4 | 并发、每步预算、长预填充分块与 KV 容量 | 受启动容量和精度约束 |
-| L5 / L6 | 单卡权重复用与单机 TP、PP 切换原型 | 独立生命周期实验，尚未接入常驻管理事务 |
-
-完整列表见[入口清单](docs/bindings.csv)，各场景的结果和限制见[实验汇总](docs/V4-SUMMARY.md)。
-
-## 第一次运行
-
-从仓库根目录使用 Python 3.12。只复核历史记录无需安装设备库或下载模型。
+使用已有匹配版本的 Ascend 推理镜像。在仓库根目录安装插件，设置模型目录和 TP 数量后启动。需要模型特定参数时附加到启动命令。首次启动会输出仅当前用户可读的令牌文件路径。
 
 ```bash
-python -B audit_v4.py
-python -B -m unittest tests.test_repository
+python -m pip install -e . --no-build-isolation --no-deps
+bash serve_live.sh "$MODEL" --tensor-parallel-size "$TP" --port 8000
 ```
 
-在独立 Linux CPU 测试环境运行完整单测。已有昇腾环境请保留匹配的 torch、torch_npu、CANN、vLLM 和插件，勿在其中安装 CPU 版 torch。
+另开终端，把 `RSI_LIVE_TOKEN_FILE` 指向启动时输出的文件。
+
+```bash
+rsi=(ascend-hotreload --url http://127.0.0.1:8000 --token-file "$RSI_LIVE_TOKEN_FILE")
+"${rsi[@]}" status
+"${rsi[@]}" sites --prefix runner.
+"${rsi[@]}" apply --kind python --site runner.sample --variant observe --request-id demo-1
+"${rsi[@]}" rollback --target-request-id demo-1
+```
+
+`observe` 用于确认真实调用与恢复。替换算法时先在可信环境审核、签发新实现，再向服务发送站点和制品摘要。可从 [Python](examples/live/scale.py)、[Triton 排名算子](examples/live/rank_kernel.py)、[带内联依赖的 Triton 算子](examples/live/gdn_linked.py) 和 [Ascend C](native/hc_kernel.asc) 开始。
+
+## 改动如何生效
+
+参考 [RFC #73184](https://github.com/vllm-project/vllm/issues/73184) 的成本分层。变更类型和需要失效的运行状态共同决定执行计划。例如修改图内 Triton 内核需要 L1 和 L2。文件扩展名不能单独决定等级。
+
+| 等级 | 在常驻服务中可以做什么 | 关键边界 |
+|---|---|---|
+| L0 | 更新 API 输入输出处理器、调度步骤的检查逻辑、Worker 采样和 Eager 下的模块方法 | 运行时发现唯一对象。无法追踪任意外部闭包和提前保存的绑定方法 |
+| L1 | 预编译候选、隔离 JIT 特化、重绑调用点与已声明别名 | 实测 token 排名、GDN、HC 等站点。外部依赖需随包声明或内联，不扫描任意 Python 工程 |
+| L2 | 排空实例、退役旧图、重新捕获并逐桶验证解码图 | `FULL_DECODE_ONLY`。未实现通用 `torch.compile` 失效与重编译 |
+| L3 | 装载已批准的 Ascend C 动态库，替换 HC 合并运算或挂接张量结果变换 | 只接受声明的 ABI，库在进程中有限常驻。HC 需对应模型使用该算子 |
+| L4 | 调并发、每步 token 预算、竞争时长预填充阈值和可分配 KV 块数 | 不超过启动能力。KV 配额不会释放物理显存。调度改变输出时默认拒绝 |
+
+`sites` 返回当前实例实际加载的模块和适配器。受支持的调用位置随模型变化。首次应用前必须已启用插件，不能给未装插件的服务事后注入代码。一次只保留一个活动候选。管理请求与正常推理需要由同一个 API 进程统一控制。
+
+```mermaid
+flowchart TD
+    A["本地管理请求"] --> B["检查站点、签名、实例和版本"]
+    B --> C["暂停准入并等待在途请求和流式输出结束"]
+    C --> D["基线探针与所有者检查"]
+    D --> E["API 处理器 / 调度器 / 全部 Worker 安装变更"]
+    E --> F{"影响已捕获的图？"}
+    F -->|是| G["同步、释放、重捕、逐桶确认"]
+    F -->|否| H["核对命中、输出、参数和 KV 存储"]
+    G --> H
+    H -->|通过| I["确认提交后恢复接单"]
+    H -->|未通过| J["恢复旧实现并复测"]
+    J -->|一致| K["拒绝本次变更并恢复接单"]
+    J -->|状态不明| L["隔离实例并保留证据"]
+```
+
+## 代码入口
+
+| 位置 | 作用 |
+|---|---|
+| [入口与准入](vllm_ascend_hotreload/live/plugin.py) · [命令行](vllm_ascend_hotreload/live_cli.py) | 使用 endpoint 插件挂载管理路由，跟踪普通请求和 SSE 生命周期 |
+| [事务](vllm_ascend_hotreload/live/transaction.py) · [决策日志](vllm_ascend_hotreload/live/journal.py) | 版本、探针、提交、回滚和隔离 |
+| [API 进程](vllm_ascend_hotreload/live/host.py) · [Worker](vllm_ascend_hotreload/live/worker.py) · [ACLGraph](vllm_ascend_hotreload/live/graph.py) | 在真正持有对象的进程执行和验证 |
+| [调度器](vllm_ascend_hotreload/live_scheduler.py) · [KV 配额](vllm_ascend_hotreload/live/kv_quota.py) | 在 EngineCore 内部修改活跃预算或预留块 |
+| [内核绑定](vllm_ascend_hotreload/triton_live.py) · [Ascend C 适配](vllm_ascend_hotreload/live/hc_native.py) | 处理已声明调用者、参数布局、预热和探针 |
+| [在线循环](benchmarks/live_cycle.py) · [聊天](benchmarks/live_chat.py) · [冷启动对照](benchmarks/live_cold.py) · [离线复核](benchmarks/live_summary.py) | 核对应用和恢复、精度、资源及时间 |
+
+实现用到了该版本 vLLM 的扩展接口，也包装了 EngineCore 的暂停方法并调用 Ascend 内部恢复接口。未修改上游仓库文件，升级推理镜像后需要重新验证这些依赖。
+
+仓库还保留[独占执行器的实验方法](docs/HTTP.md)和[已完成的分层实验](docs/L0-L6.md)。其中物理 KV 池切换、L5 驻留权重重建与 L6 并行布局切换是独立实验，不属于上述在线事务。
+
+## 本地复核
+
+在隔离的 CPU 环境中运行完整单测，保留推理环境已有的设备版依赖。
 
 ```bash
 python -m venv .venv
@@ -47,17 +83,3 @@ python -m pip install -e '.[test]'
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -B -m unittest discover
 ```
-
-在受控 NPU 环境使用源码检出目录，按 [HTTP 指南](docs/HTTP.md)准备制品、公钥与独立运行目录。`serve_local.sh` 启动私有服务，`run.sh` 执行隔离实验。脚本与原生构建依赖仓库中的示例、测试数据和源码，单独的 Python 包不包含这些内容。
-
-## 代码导航
-
-| 位置 | 从哪里开始 |
-|---|---|
-| [运行时](vllm_ascend_hotreload/) | `runtime.py` 协调事务，`worker.py` 处理实例绑定和计算图，`rsi_sites.py` 定义已注册入口 |
-| [管理 API](vllm_ascend_hotreload/api/) | `protocol.py` 定义请求，`serving.py` 规划与执行，`journal.py` 管理持久状态 |
-| [候选](candidates/) 与 [原生算子](native/) | 可审查的示例、负例、Ascend C 源码及构建脚本 |
-| [单测](tests/) 与 [Benchmark](benchmarks/) | CPU 回归、实机用例、历史记录和验收方法 |
-| [开发工具](tools/) | `python -m tools.registry_export`、`python -m tools.inspect_change`、`python -m tools.source_map` |
-
-目录调整前的源码可从 [V4 快照](https://github.com/EnsoleileMMR/vllm-ascend-hotreload/tree/99eabecc4b76323401da39502324889a5b0d4942) 复核。
