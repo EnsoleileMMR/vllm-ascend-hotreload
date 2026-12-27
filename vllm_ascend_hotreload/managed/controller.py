@@ -1,0 +1,377 @@
+"""Single writer for one deployment. No business requests traverse this process."""
+
+import asyncio
+from collections import OrderedDict, deque
+import re
+
+from .ipc import MAX_IN, call, encode, private
+from .frontends import FrontendGroup
+from .desired import SettingsBlocked, diff, view
+from .planner import Plan, Rejected, digest, level
+from .receipts import Records, valid_id
+
+WRITES = ("trial", "apply", "rollback", "limits-reference")
+_VERSION = {"max_level", "expected_revision"}
+_PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref"}
+_WRITE = {"request_id", "on_busy"}
+_ALLOWED = {
+    "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
+    "plan": _PLAN,
+    "trial": _PLAN | _WRITE | {"plan_id", "benchmark"},
+    "apply": _PLAN | _WRITE | {"plan_id", "trial_id", "require_gain"},
+    "rollback": _VERSION | _WRITE | {"to"},
+    "limits-reference": _WRITE | {"prior"},
+}
+
+
+def _validate(msg):
+    action = msg.get("action")
+    if not isinstance(action, str) or action not in _ALLOWED:
+        return "INVALID_ACTION"
+    if msg.keys() - {"action"} - _ALLOWED[action] or ("site" in msg and "worktree" not in msg):
+        return "INVALID_FIELDS"
+    if "all_matches" in msg and (msg["all_matches"] is not True or "site" in msg or "worktree" not in msg):
+        return "INVALID_FIELDS"
+    if "file" in msg and ("worktree" not in msg or not isinstance(msg["file"], str)):
+        return "INVALID_FIELDS"
+    if "files" in msg:
+        files = msg["files"]
+        if ("worktree" not in msg or "file" in msg or "site" in msg or type(files) is not list
+                or not 2 <= len(files) <= 8 or any(type(f) is not str for f in files) or len(set(files)) != len(files)):
+            return "INVALID_FIELDS"
+    if "logprob_ref" in msg and ("plan_id" in msg or "trial_id" in msg):
+        return "INVALID_FIELDS"
+    if "selector" in msg:
+        sel = msg["selector"]
+        if (type(sel) is not dict or sel.keys() - {"after", "prefix"}
+                or any(not isinstance(x, str) or len(x) > 512 or not re.fullmatch(r"[\w.]*", x)
+                       for x in sel.values())):
+            return "INVALID_SELECTOR"
+    if "require_gain" in msg and type(msg["require_gain"]) is not bool:
+        return "INVALID_FIELDS"
+    if "to" in msg and (type(msg["to"]) is not int or msg["to"] < 0):
+        return "INVALID_FIELDS"
+    if any(key in msg and not isinstance(msg[key], str) for key in ("plan_id", "trial_id", "site")):
+        return "INVALID_FIELDS"
+    return None
+
+
+class Controller:
+    def __init__(self, folder, workspace=None, *, pd_peer=None):
+        self.folder = private(folder)
+        self.records = Records(folder)
+        self.plans = OrderedDict()
+        self.lock = asyncio.Lock()
+        self.uncertain = None
+        self.workspace = workspace
+        self.companion = None
+        if pd_peer:
+            from .pd_control import Companion
+            self.companion = Companion(self, pd_peer)
+        self.history = deque(maxlen=128)
+        self.transactions_started = 0
+
+    async def discover(self):
+        paths = sorted(self.folder.glob("api-*.sock"))
+        states = await asyncio.gather(*(call(p, {"action": "snapshot"}, timeout=5) for p in paths),
+                                      return_exceptions=True)
+        return [(p, s if isinstance(s, dict) else {"code": "UNAVAILABLE"})
+                for p, s in zip(paths, states)]
+
+    async def request(self, path, state, action, body):
+        if isinstance(path, FrontendGroup):
+            return await path.read(action, body)
+        return await call(path, {"action": action, "instance": state["instance"], "body": body}, timeout=1500)
+
+    async def handle(self, msg):
+        if "session" in msg:
+            if msg["session"] != self.folder.name:
+                return {"code": "STALE_SESSION", "reason": "deployment was relaunched, check status and re-plan"}
+            # The session is a precondition. It never changes the operation
+            # fingerprint or lets another launch inherit this receipt.
+            msg = {k: v for k, v in msg.items() if k != "session"}
+        if msg.get("action") == "pd_internal" and self.companion is not None:
+            return await self.companion.handle(msg)
+        problem = _validate(msg)
+        if problem:
+            return {"code": problem}
+        action = msg["action"]
+        rid = msg.get("request_id")
+        if action in WRITES or action == "receipt":
+            if not valid_id(rid):
+                return {"code": "INVALID_REQUEST_ID"}
+            entry = self.records.get(rid)
+            if entry:
+                receipt = entry["result"]
+                if receipt["code"] == "IN_PROGRESS" and not self.lock.locked():
+                    receipt = {**receipt, "code": "RECOVERY_REQUIRED", "last_confirmed": "IN_PROGRESS"}
+                if action == "receipt":
+                    return receipt
+                if entry["fingerprint"] != digest(msg):
+                    return {"code": "REQUEST_CONFLICT", "request_id": rid}
+                return {**receipt, "replayed": True}
+            if action == "receipt":
+                return {"code": "UNKNOWN_REQUEST"}
+        reserved = self.companion and self.companion.active
+        if action == "status":
+            registry = await self.discover()
+            members = [state for _, state in registry]
+            code = "STARTING" if not members else (members[0]["code"] if len(members) == 1 else "READ_ONLY")
+            revision = members[0].get("revision") if len(members) == 1 else None
+            if members and all(s["code"] == "API_ONLY" for s in members):
+                try:
+                    group = FrontendGroup(registry)
+                    revision = group.state["revision"]
+                    code = "GROUP_READY" if group.engines else "API_ONLY"
+                except Rejected:
+                    code, revision = "READ_ONLY", None
+            if self.uncertain:
+                code = "BUSY" if self.lock.locked() else "RECOVERY_REQUIRED"
+            if reserved:
+                code = "RECOVERY_REQUIRED" if self.companion.failed else "BUSY"
+            active = [s["operation"] for s in members if self.uncertain
+                      and isinstance(s.get("operation"), dict)
+                      and s["operation"].get("request_id") == self.uncertain]
+            return {"code": code, "frontends": members, "pending_recovery": self.uncertain,
+                    "operation": active[0] if len(active) == 1 else None,
+                    "transactions_started": self.transactions_started, "session": self.folder.name,
+                    "spec": view(members[0]) if revision is not None else None, "revision": revision}
+        if reserved:
+            return {"code": "RECOVERY_REQUIRED" if self.companion.failed else "BUSY"}
+        if self.uncertain:
+            return {"code": "RECOVERY_REQUIRED", "request_id": self.uncertain}
+        if self.lock.locked():
+            return {"code": "BUSY"}
+        async with self.lock:
+            try:
+                result = await self._dispatch(msg)
+                if action in WRITES and result.get("code") == "NOOP":
+                    # Never let retrying a no-op after another publication turn
+                    # that old request into a write against a different state.
+                    result["request_id"] = rid
+                    self.records.save(rid, digest(msg), result)
+                return result
+            except Rejected as exc:
+                if self.uncertain:
+                    return {"code": "RECOVERY_REQUIRED", "request_id": self.uncertain}
+                if isinstance(exc, SettingsBlocked):
+                    return {"code": exc.code, "reason": str(exc), "blocked_settings": exc.blocked}
+                return {"code": exc.code, "reason": str(exc)}
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                return {"code": "RECOVERY_REQUIRED" if self.uncertain else "UNAVAILABLE", "request_id": rid}
+
+    async def _dispatch(self, msg):
+        action = msg["action"]
+        members = await self.discover()
+        if not members:
+            return {"code": "STARTING"}
+        if action == "kv-format":
+            first = members[0][1]
+            if (len(members) != first.get("topology", {}).get("api")
+                    or any(s["code"] not in ("READY", "API_ONLY", "READ_ONLY")
+                           or any(s.get(key) != first.get(key) for key in ("connector", "topology", "features"))
+                           for _, s in members)):
+                return {"code": "UNAVAILABLE", "reason": "need a complete, consistent frontend inventory"}
+            return await self.request(members[0][0], first, action, {})
+        if all(s["code"] == "API_ONLY" for _, s in members):
+            path = FrontendGroup(members)
+            state = path.state
+        elif len(members) != 1:
+            return {"code": "UNSUPPORTED", "reason": "all frontend barriers required",
+                    "frontends": [s for _, s in members]}
+        else:
+            path, state = members[0]
+        if state["code"] != "READY":
+            return state
+        paired = state["features"].get("kv_transfer")
+        if paired and (not self.companion or not isinstance(path, FrontendGroup) or not path.engines):
+            raise Rejected("PAIR_UNAVAILABLE", "a supported all-core peer is required")
+        if action in ("sites", "kv"):
+            return await self.request(path, state, action, msg.get("selector", {}))
+
+        expected = msg.get("expected_revision", state["revision"])
+        if type(expected) is not int or expected != state["revision"]:
+            raise Rejected("STALE_REVISION", "compare against status and re-plan")
+        cap = msg.get("max_level", "L4")
+        level(cap)
+        on_busy = msg.get("on_busy", "refuse")
+        if on_busy not in ("refuse", "drain"):
+            raise Rejected("INVALID_BUSY_POLICY", "use refuse or drain")
+        if msg.get("require_gain") and (action != "apply" or "trial_id" not in msg):
+            raise Rejected("UNVERIFIED_TRIAL", "--require-gain requires --trial")
+        benchmark = msg.get("benchmark", 0)
+        if type(benchmark) is not int or (benchmark != 0 and (action != "trial" or not 3 <= benchmark <= 15)):
+            raise Rejected("INVALID_BENCHMARK", "use between 3 and 15 samples per trial phase")
+        plan = None
+        source = None
+        ref = msg.get("logprob_ref")
+        if "logprob_ref" in msg:
+            from .reference import validate
+            validate(ref)
+        if action == "limits-reference":
+            from ..live.reference import valid_prior
+            if isinstance(path, FrontendGroup) or paired:
+                raise Rejected("UNSUPPORTED", "scheduler reference requires one independent local engine")
+            if expected != 0 or self.transactions_started:
+                raise Rejected("COLD_START_REQUIRED", "use a fresh deployment launched with the desired limits")
+            if not valid_prior(msg.get("prior")):
+                raise Rejected("INVALID_PRIOR", "supply exact prior active request and scheduled token limits")
+            spec = {"prior": msg["prior"]}
+        elif action == "rollback":
+            target = state["rollback_target"]
+            if target is None:
+                raise Rejected("NO_HISTORY", "no active change to roll back")
+            prior = self.records.get(target)
+            if not prior or "plan" not in prior["result"]:
+                raise Rejected("UNKNOWN_REVISION", "missing publication record")
+            published = prior["result"]["plan"]
+            ref = published.get("logprob_ref")
+            if paired:
+                if await self.companion.plan(path) != published["runtime"].get("pair"):
+                    raise Rejected("STALE_PLAN", "P/D peer or KV format changed since publication")
+                engine = prior["result"]["evidence"]["engine"]
+                path.previous_pd = engine["pd"]["before"]["signature"]
+            if msg.get("to", published["base_revision"]) != published["base_revision"]:
+                raise Rejected("UNSUPPORTED_REVISION", "only the latest publication can be undone")
+            if max(map(level, published["runtime"]["levels"])) > level(cap):
+                raise Rejected("LEVEL_EXCEEDED", "rollback exceeds requested limit")
+            spec = {"target_request_id": target}
+        else:
+            if sum(k in msg for k in ("spec", "trial_id", "plan_id", "worktree", "desired")) != 1:
+                raise Rejected("INVALID_CANDIDATE", "provide exactly one candidate, plan, or trial")
+            if "desired" in msg:
+                spec = diff(msg["desired"], state)
+                if spec is None:
+                    return {"code": "NOOP", "revision": state["revision"], "spec": view(state)}
+            elif "worktree" in msg:
+                from .source_plan import resolve
+
+                async def lookup(identity):
+                    return await self.request(path, state, "source_targets", identity)
+
+                proposal = await resolve(self.workspace, msg, state["revision"], lookup)
+                if proposal["code"] != "OK":
+                    return proposal
+                spec, source = proposal["spec"], proposal["source"]
+            elif "trial_id" in msg:
+                record = self.records.get(msg["trial_id"])
+                if action != "apply" or not record or record["result"]["code"] != "TRIAL_RESTORED":
+                    raise Rejected("UNVERIFIED_TRIAL", "need a successfully restored trial")
+                if msg.get("require_gain") and record["result"].get("performance", {}).get("verdict") != "IMPROVEMENT":
+                    raise Rejected("GAIN_NOT_PROVEN", "no improvement established with this candidate")
+                proof = record["result"]["plan"].copy()
+                expected_id = proof.pop("plan_id")
+                if digest(proof) != expected_id:
+                    raise Rejected("PLAN_MISMATCH", "invalid trial evidence")
+                plan = Plan(encode(proof), expected_id)
+            elif "plan_id" in msg:
+                plan = self.plans.get(msg["plan_id"])
+                if not plan:
+                    raise Rejected("UNKNOWN_PLAN", "plan expired or belongs to another service")
+            if plan:
+                spec = plan.check(state, cap)
+                source = plan.as_dict()["source"]
+                ref = plan.as_dict().get("logprob_ref")
+            elif "worktree" not in msg and "desired" not in msg:
+                spec = msg["spec"]
+                if type(spec) is not dict:
+                    raise Rejected("INVALID_CANDIDATE", "expected a change spec")
+            if len(encode(spec)) > MAX_IN - 1024:
+                raise Rejected("REQUEST_TOO_LARGE", "reduce the number or size of selected edits")
+            runtime = await self.request(path, state, "plan", spec)
+            if runtime["code"] != "OK":
+                return runtime
+            if (benchmark and isinstance(path, FrontendGroup)
+                    and (paired or runtime["plan"].get("scope") != "engine_group")):
+                raise Rejected("UNSUPPORTED", "benchmark needs an isolated local engine group")
+            if paired:
+                if runtime["plan"].get("scope") != "engine_group":
+                    raise Rejected("UNSUPPORTED", "paired verification requires a Worker or scheduler plan")
+                runtime["plan"]["pair"] = await self.companion.plan(path)
+            fresh = Plan.create(state, spec, runtime["plan"], cap if plan is None else plan.as_dict()["max_level"],
+                                source=source, logprob_ref=ref)
+            if plan and plan.id != fresh.id:
+                raise Rejected("STALE_PLAN", "runtime dependencies changed")
+            plan = fresh
+            self.plans[plan.id] = plan
+            if len(self.plans) > 512:
+                self.plans.popitem(last=False)
+            if action == "plan":
+                return {"code": "PLANNED", **plan.as_dict()}
+
+        if on_busy == "refuse" and state["requests"]:
+            return {"code": "BUSY", "requests": state["requests"]}
+        rid = msg["request_id"]
+        body = {**spec, "request_id": rid, "instance": state["instance"], "expected_epoch": expected,
+                "max_level": cap, "on_busy": on_busy}
+        if benchmark:
+            body["benchmark"] = benchmark
+        if ref is not None:
+            body["logprob_ref"] = ref
+        if len(encode(body)) > MAX_IN - (2048 if paired else 1024):
+            raise Rejected("REQUEST_TOO_LARGE", "reduce the reference or candidate size before submitting")
+        fingerprint = digest(msg)
+        intent = {"code": "IN_PROGRESS", "request_id": rid, "base_revision": expected}
+        self.records.save(rid, fingerprint, intent)
+        self.transactions_started += 1
+        self.uncertain = rid
+        if isinstance(path, FrontendGroup):
+            def decide(decision):
+                intent["decision"] = decision
+                self.records.save(rid, fingerprint, {**intent, "plan": plan.as_dict() if plan else None})
+            try:
+                reply = await path.execute(action, body, decide)
+            except (Exception, asyncio.CancelledError):
+                if paired:
+                    await self.companion.isolate(path)
+                raise
+        else:
+            reply = await self.request(path, state, action, body)
+        code = reply["code"]
+        want = {"trial": "TRIAL_RESTORED", "apply": "COMMITTED", "rollback": "ROLLED_BACK",
+                "limits-reference": "REFERENCE"}[action]
+        if code == want and action == "limits-reference":
+            from ..live.reference import confirmed
+            if not confirmed(reply, msg["prior"]):
+                code = "RECOVERY_REQUIRED"
+        if code == want and paired:
+            from .pd_probe import confirmed
+            if not confirmed(reply.get("engine", {}).get("pd"), path.link, action,
+                             getattr(path, "previous_pd", None)):
+                code = "RECOVERY_REQUIRED"
+        if code == want and ref is not None:
+            from .reference import confirmed
+            if not confirmed(ref, reply.get("engine", reply).get("logprob", {}), action,
+                             state["topology"].get("dp", 1)):
+                code = "RECOVERY_REQUIRED"
+        if code == want and (
+            reply.get("instance") != state["instance"] or reply.get("request_id") != rid
+            or reply.get("epoch") != expected + int(action in ("apply", "rollback"))
+            or (action == "trial" and reply.get("baseline_restored") is not True)
+        ):
+            code = "RECOVERY_REQUIRED"
+        if code not in (want, "BUSY", "REJECTED", "STALE_INSTANCE"):
+            code = "RECOVERY_REQUIRED"
+        if code == "RECOVERY_REQUIRED" and paired:
+            await self.companion.isolate(path)
+        result = {"code": code, "request_id": rid, "base_revision": expected,
+                  "revision": reply.get("epoch"), "evidence": reply}
+        if "decision" in intent:
+            result["decision"] = intent["decision"]
+        if plan:
+            result["plan"] = plan.as_dict()
+        if code == "TRIAL_RESTORED":
+            result.update(trial_id=rid, baseline_restored=True)
+        if code == "REFERENCE":
+            result.update(pin=reply["pin"], profile=reply["evidence"]["deployment"])
+        measured = reply.get("engine", reply).get("benchmark")
+        if measured is not None:
+            result["performance"] = {k: v for k, v in measured.items()
+                                     if k not in ("before", "candidate", "restored")}
+        self.records.save(rid, fingerprint, result)
+        if code in ("COMMITTED", "ROLLED_BACK"):
+            self.history.append({"revision": result["revision"], "request_id": rid, "outcome": code,
+                                 "change": plan.as_dict()["spec"] if plan else spec})
+        if code != "RECOVERY_REQUIRED":
+            self.uncertain = None
+        return result

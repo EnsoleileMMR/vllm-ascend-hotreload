@@ -1,5 +1,6 @@
 """One transaction participant per NPU Worker. RPC actions are versioned and ordered."""
 
+from dataclasses import replace
 import hashlib
 import logging
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import time
 
 from .graph import Graphs
+from .family import FamilyBinding, validate_family
 from . import hc_native, packages
 from .sites import Binding, discover, python_binding
 from .native import catalog, native_binding
@@ -57,11 +59,14 @@ class Participant:
         self.graphs = Graphs(r)
         self.epoch = 0
         self.active = self.active_plan = None
+        self.layers = []
+        self.managed = bool(os.getenv("ASCEND_HOTRELOAD_SESSION"))
         self.tx = self.pending = self.before = self.plan = None
         self.stage = "clean"
         self.capture_hits = 0
         self.recordings = None
         self.observer = None
+        self.service_probe = None
         self.testing = os.getenv("RSI_LIVE_TESTING") == "1"
         self.graph_limit = int(os.getenv("RSI_LIVE_MAX_REBUILDS", "256"))
         self.rss_limit_kb = int(os.getenv("RSI_LIVE_MAX_RSS_MIB", "0")) * 1024
@@ -70,9 +75,19 @@ class Participant:
 
     def status(self):
         a = self.active
-        if isinstance(a, Binding):
-            self._owner(a.site)
+        self._check_binding(a)
+        lineage = []
+        if self.stage == "clean":
+            for patch, plan, _, _ in self.layers:
+                stats = patch.stats()
+                if not stats["current"] or stats.get("errors"):
+                    raise RuntimeError("underlying publication drifted")
+                self._check_binding(patch)
+                lineage.append(patch.digest)
+            if a is not None:
+                lineage.append(a.digest)
         return dict(epoch=self.epoch, stage=self.stage, compiled=self.compiled,
+                    lineage=lineage,
                     graph_limit=self.graph_limit, rss_limit_kb=self.rss_limit_kb,
                     active=None if a is None else {"site": a.site, "variant": a.variant,
                                                    "digest": a.digest, "stats": a.stats()},
@@ -81,16 +96,24 @@ class Participant:
 
     def describe(self, prefix, after=""):
         from vllm_ascend_hotreload.triton_live import variants, active_variants
-        matches = {s: t.describe() for s, t in self.sites.items() if s.startswith(prefix)}
+        matches = [s for s in self.sites if s.startswith(prefix)]
         page = [s for s in sorted(matches) if s > after]
-        return {"total": len(matches), "sites": {s: matches[s] for s in page[:200]},
+        return {"total": len(matches), "sites": {s: self.sites[s].describe() for s in page[:200]},
                 "next_after": page[199] if len(page) > 200 else None,
                 "triton_recipes": variants(), "loaded_owners": active_variants(), "native": list(catalog()),
                 "native_kernels": {hc_native.SITE: list(hc_native.catalog())}}
 
-    def _owner(self, site):
+    def _check_binding(self, patch):
+        if isinstance(patch, Binding):
+            self._owner(patch.site)
+        elif isinstance(patch, FamilyBinding):
+            live = discover(self.runner)
+            for member in patch.members:
+                self._owner(member.site, live)
+
+    def _owner(self, site, live=None):
         expected = self.sites.get(site)
-        current = discover(self.runner).get(site)
+        current = (discover(self.runner) if live is None else live).get(site)
         if current is None or expected is None or current.owner is not expected.owner:
             raise ValueError("call owner missing, shared or replaced")
         return expected
@@ -99,7 +122,17 @@ class Participant:
         from vllm_ascend_hotreload.triton_live import active_variants, in_model as model_kernel
         site, kind, variant = spec["site"], spec["kind"], spec["variant"]
         signed = packages.signed(variant)
-        if kind == "native" and site == hc_native.SITE:
+        targets = ()
+        if "targets" in spec:
+            validate_family(spec)
+            if not self.managed or self.graphs.breakable:
+                raise ValueError("model group requires managed eager execution or full graphs")
+            targets = tuple(spec["targets"])
+            live = discover(self.runner)
+            if not all(self._owner(key, live).in_model for key in targets):
+                raise ValueError("model group contains a non-model target")
+            in_model = True
+        elif kind == "native" and site == hc_native.SITE:
             if site not in active_variants() or (not signed and variant not in hc_native.catalog()):
                 raise ValueError("unavailable native kernel")
             in_model = True
@@ -122,8 +155,21 @@ class Participant:
                 raise ValueError("wrong approved native ABI for site")
         result = classify(kind, site, variant, in_model=in_model, graphs=self.graphs.plan,
                           compiled=self.compiled)
+        if targets:
+            result = replace(result, targets=targets)
+        if self.managed and self.active is not None:
+            existing = [self.active_plan, *(plan for _, plan, _, _ in self.layers)]
+            occupied = {key for plan in existing for key in (plan.targets or (plan.site,))}
+            if occupied.intersection(targets or (site,)):
+                raise ValueError("site already published, undo it before replacing it")
+            if result.recapture:
+                raise ValueError("overlapping graph ownership requires a joint recapture plan")
+            if len(self.layers) >= 15:
+                raise ValueError("per-worker publication budget reached")
         if result.recapture:
             import torch
+            if self.managed and getattr(self.runner.vllm_config, "parallel_config", None) is not None:
+                self.graphs.rendezvous()
             if not callable(getattr(torch.npu, "is_current_stream_capturing", None)):
                 raise ValueError("missing on-stream recording detection")
             if not self.graphs.breakable and not callable(getattr(self.graphs.manager, "_capture_stream", None)):
@@ -137,6 +183,8 @@ class Participant:
         return result
 
     def _candidate(self, plan):
+        if plan.targets:
+            return packages.build_family(plan, discover(self.runner))
         if plan.kind == "native" and plan.site == hc_native.SITE and not packages.signed(plan.variant):
             return hc_native.prepare(plan.site, plan.variant)
         if packages.signed(plan.variant):
@@ -155,7 +203,6 @@ class Participant:
         if self.observer:
             raise RuntimeError("probe already active")
         self.scores = []
-        self.graphs.replays.clear()
 
         def record(logits):
             if logits is None:
@@ -170,7 +217,15 @@ class Participant:
         from .sites import Target
         self.observer = Binding(Target(self.runner.model, "compute_logits", False),
                                 "logits", "probe", record)
-        self.observer.install()
+        from contextlib import ExitStack
+        with ExitStack() as probes:
+            if self.service_probe is None:
+                probes.enter_context(self.graphs.replay_probe())
+            else:
+                self.graphs.replays.clear()
+            self.observer.install()
+            probes.callback(self.observer.restore)
+            self.probes = probes.pop_all()
         return {}
 
     def _recapture(self):
@@ -188,32 +243,38 @@ class Participant:
 
     def run(self, action, data):
         import torch
+        if action == "source_targets":
+            if data["identity"].get("kind") == "triton":
+                from ..managed.triton_edit import find_kernels
+                return {"matches": find_kernels(data["identity"], data["checkout"])}
+            from ..managed.source import lookup_targets
+            return lookup_targets(self.sites, data["identity"], data["checkout"])
         if action == "sites":
             return self.describe(data["prefix"], data.get("after", ""))
         if action == "plan":
             return self._classify(data).to_dict()
-        torch.npu.synchronize()
         if action == "status":
             return self.status()
+        torch.npu.synchronize()
         if action == "audit":
             from .audit import weights
             return {"content": weights(self.runner.get_model())}
         if action == "probe":
             return self._start_probe()
         if action == "scores":
-            self.observer.restore()
+            self.probes.close()
             self.observer = None
             return {"scores": self.scores, "graph": self.graphs.snapshot()}
         if action == "prepare":
             if self.tx or self.epoch != data["epoch"]:
                 raise RuntimeError("stale or busy participant")
             undo = data["undo"]
-            if undo != (self.active is not None):
+            if (undo and self.active is None) or (not undo and self.active is not None and not self.managed):
                 raise ValueError("rollback the active change first")
             if undo:
                 # An expired or revoked grant must never prevent restoration.
                 plan = self.active_plan
-                if plan is None or data["spec"] != dict(kind=plan.kind, site=plan.site, variant=plan.variant):
+                if plan is None or data["spec"] != plan.spec():
                     raise ValueError("wrong rollback target")
             else:
                 plan = self._classify(data["spec"])
@@ -222,7 +283,9 @@ class Participant:
             self.tx, self.stage = data["tx"], "prepared"
             self.old_capture_hits = self.capture_hits
             self.old_recordings = self.recordings
-            return {"digest": patch.digest if patch else "base", "plan": plan.to_dict()}
+            previous = self.layers[-1][0] if self.layers else None
+            next_active = previous if undo else patch
+            return {"digest": next_active.digest if next_active else "base", "plan": plan.to_dict()}
         if action == "abort" and self.tx is None:
             return self.status()
         if self.tx is None or data["tx"] != self.tx:
@@ -233,9 +296,10 @@ class Participant:
             self.stage = "installing"
             if self.pending is None:
                 self.before.restore()
+                self.active = self.layers[-1][0] if self.layers else None
             else:
                 self.pending.install()
-            self.active = self.pending
+                self.active = self.pending
             self.stage = "installed"
             return {}
         if action == "rebuild" and self.stage == "installed":
@@ -246,7 +310,27 @@ class Participant:
             self.stage = "built"
             return self.status()
         if action == "commit" and self.stage == "built":
-            self.active_plan = self.plan if self.active else None
+            if self.pending is None:
+                if self.layers:
+                    previous, self.active_plan, self.capture_hits, self.recordings = self.layers.pop()
+                    if previous is not self.active:
+                        raise RuntimeError("publication lineage mismatch")
+                else:
+                    self.active_plan = None
+            else:
+                if self.before is not None:
+                    self.layers.append((self.before, self.active_plan, self.old_capture_hits, self.old_recordings))
+                self.active_plan = self.plan
+            # The legacy HTTP benchmark checks replay on its *external* request
+            # after publication. Instrument only its active candidate lifetime.
+            # Managed verification instead runs under closed admission.
+            if self.service_probe is not None:
+                self.service_probe.close()
+                self.service_probe = None
+            if self.active_plan and self.active_plan.recapture and not os.getenv("ASCEND_HOTRELOAD_SESSION"):
+                from contextlib import ExitStack
+                self.service_probe = ExitStack()
+                self.service_probe.enter_context(self.graphs.replay_probe())
             self.epoch += 1
         elif action == "abort":
             if self.stage != "prepared":
@@ -268,15 +352,29 @@ class Participant:
 
 
 class LiveExtension:
-    def live_reload_action(self, action, data):
-        import torch
-        with torch.inference_mode():
-            try:
-                if not hasattr(self, "_live_participant"):
-                    self._live_participant = Participant(self)
-                start = time.monotonic()
-                result = self._live_participant.run(action, data)
-                return dict(rank=self.rank, ok=True, ms=round((time.monotonic() - start)*1000, 3), **result)
-            except Exception as exc:
-                logging.getLogger(__name__).exception("Hot reload %s failed on rank %s", action, self.rank)
-                return dict(rank=self.rank, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+    def live_reload_action(self, action, data, ack=None):
+        return worker_action(self, self, action, data, ack)
+
+
+def worker_action(worker, owner, action, data, ack):
+    """Keep adapter state on its owner, including when a wrapper delegates attributes."""
+    labels = {"rsi_ack": ack} if ack is not None else {}
+    if action == "kv_format" and ack and os.getenv("ASCEND_HOTRELOAD_SESSION"):
+        from ..managed.kv_format import format_of
+        try:
+            runner = worker.model_runner
+            fmt = format_of(runner.vllm_config, runner)
+            return {"rank": worker.rank, "ok": True, "format": fmt, **labels}
+        except Exception as exc:
+            return {"rank": worker.rank, "ok": False, "error": type(exc).__name__, **labels}
+    import torch
+    with torch.inference_mode():
+        try:
+            if "_live_participant" not in vars(owner):
+                owner._live_participant = Participant(worker)
+            start = time.monotonic()
+            result = owner._live_participant.run(action, data)
+            return dict(rank=worker.rank, ok=True, ms=round((time.monotonic() - start)*1000, 3), **labels, **result)
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Hot reload %s failed on rank %s", action, worker.rank)
+            return dict(rank=worker.rank, ok=False, error=f"{type(exc).__name__}: {exc}"[:300], **labels)

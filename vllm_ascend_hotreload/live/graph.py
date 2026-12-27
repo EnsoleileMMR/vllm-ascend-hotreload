@@ -7,6 +7,29 @@ import gc
 import weakref
 
 
+def _recapture_group(parallel, tp, world, dist):
+    """Determine the group before a write, without entering a collective.
+
+    Independent DP cores report DP=1 inside each process. A shared DP/EP
+    model reports its complete world. In both cases all members of that
+    model's actual communications group must enter each recording fence.
+    """
+    size = getattr(parallel, "tensor_parallel_size", tp.world_size)
+    if size != tp.world_size:
+        raise ValueError("unexpected tensor parallel group")
+    width = (size * getattr(parallel, "prefill_context_parallel_size", 1)
+             * getattr(parallel, "pipeline_parallel_size", 1)
+             * getattr(parallel, "data_parallel_size", 1))
+    group = world() if width != size else tp
+    if group.world_size != width:
+        raise ValueError("graph rendezvous does not include the complete model group")
+    if width > 1:
+        cpu = getattr(group, "cpu_group", None)
+        if cpu is None or dist.get_backend(cpu) != "gloo" or dist.get_world_size(cpu) != width:
+            raise ValueError("multi-rank recapture needs a complete Gloo CPU group")
+    return group
+
+
 class Graphs:
     def __init__(self, runner):
         self.runner = runner
@@ -22,27 +45,36 @@ class Graphs:
             raise ValueError("ambiguous graph buckets need descriptor-aware probes")
         if m is not None and m.needs_capture() and not self.plan:
             raise ValueError("incomplete capture at admission")
+
+    @contextmanager
+    def replay_probe(self):
+        """Observe real replays only during a fenced verification wave."""
+        self.replays.clear()
         if not self.plan:
+            yield
             return
-        # Instrument replay, not just capture-time Python calls.
-        if self.breakable:
-            replay = self.breakable._replay
+        owner, name = ((self.breakable, "_replay") if self.breakable
+                       else (self.manager, "run_fullgraph"))
+        original = getattr(owner, name)
+        local = name in vars(owner)
+        previous = vars(owner).get(name)
 
-            def observe_segment(entry, *args, **kw):
-                result = replay(entry, *args, **kw)
-                self.replays[entry.batch_descriptor.num_tokens] += 1
-                return result
+        def observe(entry, *args, **kwargs):
+            result = original(entry, *args, **kwargs)
+            desc = entry.batch_descriptor if self.breakable else entry
+            self.replays[desc.num_tokens] += 1
+            return result
 
-            self.breakable._replay = observe_segment
-        else:
-            full = m.run_fullgraph
-
-            def observe_full(desc, *args, **kw):
-                result = full(desc, *args, **kw)
-                self.replays[desc.num_tokens] += 1
-                return result
-
-            m.run_fullgraph = observe_full
+        setattr(owner, name, observe)
+        try:
+            yield
+        finally:
+            if getattr(owner, name) is not observe:
+                raise RuntimeError("replay probe ownership lost")
+            if local:
+                setattr(owner, name, previous)
+            else:
+                delattr(owner, name)
 
     def keys(self):
         if self.runner.cudagraph_manager is not self.manager:
@@ -76,19 +108,33 @@ class Graphs:
         attr = vars(manager).get("_capture_stream")
         starts, counts = [], {}
 
+        def counters():
+            return getattr(candidate, "capture_vector", (candidate.capture_calls,))
+
         def observe(desc):
             stream = old(desc)
-            starts.append((desc.num_tokens, candidate.capture_calls))
+            starts.append((desc.num_tokens, counters()))
             return stream
 
         manager._capture_stream = observe
         try:
             yield counts
-            ends = [n for _, n in starts[1:]] + [candidate.capture_calls]
+            ends = [n for _, n in starts[1:]] + [counters()]
             for (size, start), end in zip(starts, ends):
                 if str(size) in counts:
                     raise RuntimeError("duplicate graph capture descriptor")
-                counts[str(size)] = end-start
+                deltas = [b - a for a, b in zip(start, end)]
+                members = getattr(candidate, "members", ())
+                if members:
+                    if len(deltas) != len(members):
+                        raise ValueError("incomplete recording evidence for the model group")
+                    # Evaluate only after every rank has finished capture. A
+                    # missing method must not break an in-flight collective.
+                    missed = [m.site for m, n in zip(members, deltas) if n <= 0]
+                    if missed:
+                        raise ValueError(f"missing recording evidence: shape={size}, "
+                                         f"missed={len(missed)}, first={missed[0]}")
+                counts[str(size)] = sum(deltas) if all(n > 0 for n in deltas) else 0
         finally:
             if manager._capture_stream is not observe:
                 raise RuntimeError("capture instrumentation ownership lost")
@@ -97,14 +143,15 @@ class Graphs:
             else:
                 del manager._capture_stream
 
-    @staticmethod
-    def fence():
+    def rendezvous(self):
         import torch.distributed as dist
-        from vllm.distributed.parallel_state import get_tp_group
-        group = get_tp_group()
+        from vllm.distributed.parallel_state import get_tp_group, get_world_group
+        return _recapture_group(self.runner.vllm_config.parallel_config, get_tp_group(), get_world_group, dist)
+
+    def fence(self):
+        import torch.distributed as dist
+        group = self.rendezvous()
         if group.world_size > 1:
-            if dist.get_backend(group.cpu_group) != "gloo":
-                raise RuntimeError("multi-rank recapture needs a CPU rendezvous")
             dist.monitored_barrier(group=group.cpu_group, timeout=timedelta(seconds=60),
                                    wait_all_ranks=True)
 

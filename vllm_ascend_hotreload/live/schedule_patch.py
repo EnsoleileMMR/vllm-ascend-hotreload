@@ -1,4 +1,4 @@
-"""L0 dispatch for one already-loaded, synchronous EngineCore scheduler.
+"""L0 dispatch for a synchronous schedule method on an already-loaded EngineCore.
 
 Scheduling mutates queues and KV ownership before returning. A signed wrapper
 gets one call to the original and an immutable view of that step. Only the
@@ -10,6 +10,7 @@ import ast
 from asyncio import CancelledError
 from hashlib import sha256
 import inspect
+import sys
 from threading import get_ident
 from typing import NamedTuple
 
@@ -17,6 +18,36 @@ from . import approved, packages
 
 
 SITE = "engine.scheduler.schedule"
+_ASYNC = "vllm.v1.core.sched.async_scheduler"
+
+
+def _supported_owner(state):
+    """AsyncScheduler overlaps execution. Its inherited schedule() is still a normal method."""
+    if getattr(state.scheduler, "_balance_enabled", False):
+        return False
+    cls = getattr(state.config, "scheduler_cls", None)
+    if isinstance(cls, type):
+        cls = f"{cls.__module__}.{cls.__qualname__}"
+    if not getattr(state.config, "async_scheduling", False):
+        return cls in (None, "vllm.v1.core.sched.scheduler.Scheduler")
+    if cls not in (None, _ASYNC + ".AsyncScheduler"):
+        return False
+    # Inspect the module already used to create the live scheduler. Depending
+    # on patch order, its actual base can be the upstream or Ascend class.
+    # Never import or re-resolve a replacement class during a transaction.
+    module = sys.modules.get(_ASYNC)
+    owner = type(state.scheduler)
+    base = getattr(module, "Scheduler", None)
+    if (owner is not getattr(module, "AsyncScheduler", None) or not isinstance(base, type)
+            or owner.__bases__ != (base,) or "schedule" in vars(owner)):
+        return False
+    return (f"{base.__module__}.{base.__qualname__}" in (
+                "vllm.v1.core.sched.scheduler.Scheduler",
+                "vllm_ascend.patch.platform.patch_balance_schedule.BalanceScheduler",
+            )
+            and inspect.ismethod(state.original_schedule)
+            and state.original_schedule.__self__ is state.scheduler
+            and state.original_schedule.__func__ is vars(base).get("schedule"))
 
 
 class _Step(NamedTuple):
@@ -186,11 +217,7 @@ def change(state, payload, drained):
         return "ROLLED_BACK", True
     if state.schedule_patch is not None:
         return "ALREADY_INSTALLED", False
-    cls = getattr(state.config, "scheduler_cls", None)
-    if isinstance(cls, type):
-        cls = f"{cls.__module__}.{cls.__qualname__}"
-    if (getattr(state.config, "async_scheduling", False) or getattr(state.scheduler, "_balance_enabled", False)
-            or cls not in (None, "vllm.v1.core.sched.scheduler.Scheduler")
+    if (not _supported_owner(state)
             or any(test(state.original_schedule) for test in
                    (inspect.iscoroutinefunction, inspect.isgeneratorfunction, inspect.isasyncgenfunction))):
         return "UNSUPPORTED_SCHEDULER", False

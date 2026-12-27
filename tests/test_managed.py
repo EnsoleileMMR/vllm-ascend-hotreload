@@ -1,0 +1,198 @@
+"""Process boundaries, admission, immutable plans and repeated CLI calls, without an NPU."""
+import asyncio
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+from vllm_ascend_hotreload.managed.cli import parse, message
+from vllm_ascend_hotreload.managed.controller import Controller
+from vllm_ascend_hotreload.managed.ipc import call, listen
+from vllm_ascend_hotreload.managed.profile import EXTENSION, profile
+from vllm_ascend_hotreload.managed.serve import invocation
+
+SPEC = {"kind": "python", "site": "runner.sample", "variant": "observe"}
+
+
+class Startup(unittest.TestCase):
+    def test_serve_help_does_not_require_a_native_child(self):
+        import contextlib
+        import io
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream), self.assertRaises(SystemExit) as exc:
+            parse(["serve", "--help"])
+        self.assertEqual(exc.exception.code, 0)
+        self.assertIn("-- vllm serve MODEL", stream.getvalue())
+        self.assertIn("--queue-capacity", stream.getvalue())
+
+    def test_defaults_untouched(self):
+        args = ["vllm", "serve", "model", "-tp", "2", "--enable-prefix-caching"]
+        cmd, env = invocation(args, "/tmp/foo", {"TASK_QUEUE_ENABLE": "1"})
+        self.assertEqual(cmd, args + ["--worker-extension-cls", EXTENSION])
+        self.assertNotIn("VLLM_PLUGINS", env)
+        self.assertNotIn("VLLM_USE_V2_MODEL_RUNNER", env)
+        self.assertEqual(env["TASK_QUEUE_ENABLE"], "1")
+        self.assertNotIn("--enforce-eager", cmd)
+
+    def test_extension_and_plugins_preserved(self):
+        for extra in [["--config", "other.yml"], ["--worker-extension-cls=custom.Worker"]]:
+            args = ["vllm", "serve", "model", *extra]
+            cmd, env = invocation(args, "/tmp/foo", {"VLLM_PLUGINS": "other,ascend"})
+            self.assertEqual(cmd, args)
+            self.assertEqual(env["VLLM_PLUGINS"], "other,ascend,ascend_hotreload")
+
+    def test_topology_restricts_adapter_only(self):
+        p = NS(tensor_parallel_size=4, pipeline_parallel_size=1, data_parallel_size=2,
+               worker_extension_cls="custom", prefill_context_parallel_size=4)
+        cfg = NS(parallel_config=p, kv_transfer_config=object(), speculative_config=None,
+                 lora_config=None, cache_config=NS(enable_prefix_caching=True))
+        info = profile(NS(vllm_config=cfg), NS(api_server_count=2))
+        self.assertEqual(info["topology"]["pcp"], 4)
+        self.assertIn("needs_group_coordinator", info["restrictions"])
+        self.assertIn("unverified_kv_transfer", info["restrictions"])
+        self.assertIn("worker_extension_unavailable", info["restrictions"])
+
+    def test_cli_selectors(self):
+        args = ["--target", "dev", "trial", "--kind", "python", "--site", "runner.sample",
+                "--variant", "observe", "--request-id", "e7", "--json"]
+        self.assertEqual(message(parse(args)), {"spec": SPEC, "on_busy": "refuse",
+                                                 "max_level": "L4", "request_id": "e7"})
+        with self.assertRaises(ValueError):
+            message(parse(["--target", "dev", "trial", "--plan", "abc", "--site", "runner.sample"]))
+
+
+@unittest.skipUnless(os.name == "posix", "requires private Unix domain sockets")
+class Management(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.c = Controller(self.root)
+        self.snapshot = {"code": "READY", "instance": "g1", "revision": 0, "requests": 0,
+                         "topology": {"tp": 2}, "features": {}, "rollback_target": None}
+        self.calls = []
+        self.path = self.root / "control.sock"
+        await self.attach("api-1.sock", self.endpoint)
+        await self.attach("control.sock", self.c.handle)
+
+    async def attach(self, name, handler):
+        server = await listen(self.root / name, handler)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+
+    async def endpoint(self, msg):
+        a = msg["action"]
+        self.calls.append(a)
+        if a == "snapshot":
+            return self.snapshot.copy()
+        self.assertEqual(msg["instance"], "g1")
+        b = msg["body"]
+        if a == "plan":
+            return {"code": "OK", "plan": {**b, "levels": ["L0"], "recapture": False}}
+        self.assertEqual(b["expected_epoch"], self.snapshot["revision"])
+        if a != "trial":
+            self.snapshot["revision"] += 1
+            self.snapshot["rollback_target"] = b["request_id"] if a == "apply" else None
+        return {"code": {"trial": "TRIAL_RESTORED", "apply": "COMMITTED", "rollback": "ROLLED_BACK"}[a],
+                "instance": "g1", "epoch": self.snapshot["revision"], "request_id": b["request_id"],
+                "baseline_restored": a == "trial"}
+
+    async def query(self, action, **kwargs):
+        return await call(self.path, {"action": action, **kwargs})
+
+    async def test_plan_trial_apply_rollback(self):
+        plan = await self.query("plan", spec=SPEC)
+        self.assertEqual(plan["modify"], ["worker:0", "worker:1"])
+        trial = await self.query("trial", plan_id=plan["plan_id"], request_id="one")
+        self.assertEqual(trial["revision"], 0)
+        self.assertTrue(trial["baseline_restored"])
+        self.assertEqual(trial, await self.query("receipt", request_id="one"))
+        replay = await self.query("trial", plan_id=plan["plan_id"], request_id="one")
+        self.assertTrue(replay["replayed"])
+        conflict = await self.query("trial", spec=SPEC, request_id="one")
+        self.assertEqual(conflict["code"], "REQUEST_CONFLICT")
+        self.assertEqual(self.calls.count("trial"), 1)
+        blocked = await self.query("apply", trial_id="one", request_id="unverified", require_gain=True)
+        self.assertEqual(blocked["code"], "GAIN_NOT_PROVEN")
+        self.assertNotIn("apply", self.calls)
+        applied = await self.query("apply", trial_id="one", request_id="two")
+        self.assertEqual(applied["revision"], 1)
+        stale = await self.query("trial", plan_id=plan["plan_id"], request_id="three")
+        self.assertEqual(stale["code"], "STALE_PLAN")
+        undone = await self.query("rollback", to=0, request_id="four")
+        self.assertEqual(undone["revision"], 2)
+        self.assertEqual((await self.query("status"))["revision"], 2)
+        self.assertEqual((await self.query("status"))["transactions_started"], 3)
+
+    async def test_unavailable_settings_reported_without_touching_engine(self):
+        self.snapshot["startup_settings"] = {"max_model_len": 4096}
+        self.snapshot["topology"].update(tp=2, dp=1)
+        snapshot = (await self.query("status"))["spec"]
+        self.assertEqual((await self.query("plan", desired=snapshot))["code"], "NOOP")
+        r = await self.query("apply", request_id="mixed", desired={"settings": {
+            "max_num_seqs": 1, "max_model_len": 8192, "data_parallel_size": 4}})
+        self.assertEqual(r["code"], "REQUIRES_L6")
+        self.assertEqual([s["code"] for s in r["blocked_settings"]], ["REQUIRES_L6", "REQUIRES_L5"])
+        self.assertEqual((await self.query("status"))["transactions_started"], 0)
+        self.assertNotIn("apply", self.calls)
+
+    async def test_no_accidental_subgroup_update(self):
+        await self.attach("api-2.sock", self.endpoint)
+        result = await self.query("apply", spec=SPEC, request_id="one")
+        self.assertEqual(result["code"], "UNSUPPORTED")
+        self.assertNotIn("apply", self.calls)
+
+    async def test_default_refusal(self):
+        self.snapshot["requests"] = 2
+        result = await self.query("trial", spec=SPEC, request_id="one")
+        self.assertEqual(result["code"], "BUSY")
+        self.assertNotIn("trial", self.calls)
+
+    async def test_ack_loss_blocks_writes(self):
+        original = self.c.request
+
+        async def drop(path, state, action, body):
+            if action == "trial":
+                raise asyncio.TimeoutError()
+            return await original(path, state, action, body)
+
+        with patch.object(self.c, "request", drop):
+            r = await self.query("trial", spec=SPEC, request_id="lost")
+        self.assertEqual(r["code"], "RECOVERY_REQUIRED")
+        self.assertEqual((await self.query("status"))["pending_recovery"], "lost")
+        self.assertEqual((await self.query("receipt", request_id="lost"))["code"], "RECOVERY_REQUIRED")
+        self.assertEqual((await self.query("trial", spec=SPEC, request_id="lost"))["code"], "RECOVERY_REQUIRED")
+        self.assertEqual((await self.query("apply", spec=SPEC, request_id="a"))["code"], "RECOVERY_REQUIRED")
+
+    async def test_noop_is_still_an_idempotent_write_request(self):
+        self.snapshot["startup_limits"] = {"max_num_active_reqs": 8}
+        same = {"settings": {"max_num_seqs": 8}}
+        result = await self.query("apply", request_id="unchanged", desired=same)
+        self.assertEqual(result["code"], "NOOP")
+        self.assertEqual(await self.query("receipt", request_id="unchanged"), result)
+        self.snapshot.update(revision=1, startup_limits={"max_num_active_reqs": 4})
+        replay = await self.query("apply", request_id="unchanged", desired=same)
+        self.assertEqual(replay, {**result, "replayed": True})
+        self.assertEqual((await self.query("apply", request_id="unchanged", spec=SPEC))["code"], "REQUEST_CONFLICT")
+        self.assertNotIn("apply", self.calls)
+        self.assertEqual((await self.query("status"))["transactions_started"], 0)
+
+    async def test_ambiguous_envelopes_never_dispatch(self):
+        for extra in ({"require_gain": 0}, {"site": "runner.sample"}, {"verify": {}}, {"max_levle": "L1"}):
+            result = await self.query("apply", request_id="bad", spec=SPEC, **extra)
+            self.assertEqual(result["code"], "INVALID_FIELDS")
+        self.assertEqual((await self.query("sites", selector={"prefix": []}))["code"], "INVALID_SELECTOR")
+        self.assertEqual((await self.query("rollback", request_id="bad", to=False))["code"], "INVALID_FIELDS")
+        self.assertFalse(self.calls)
+
+    async def test_ambiguous_wire_json_is_refused(self):
+        for payload in (b'{"action":"status","action":"apply"}', b'{"action":"plan","desired":1e500}',
+                        b'{"action":"plan","desired":NaN}'):
+            reader, writer = await asyncio.open_unix_connection(str(self.path))
+            writer.write(payload + b"\n")
+            self.assertIn(b'"INVALID_REQUEST"', await reader.readline())
+            writer.close()
+            await writer.wait_closed()
+        self.assertFalse(self.calls)

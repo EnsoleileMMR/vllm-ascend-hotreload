@@ -56,8 +56,8 @@ async def change(c, spec, undo, out):
     _healthy(c, workers)
     _graph_scope(c, workers)
     shapes = workers[0]["graph"]["shapes"]
-    _require(not shapes or max(shapes) <= min(16, c.scheduler_state["max_num_active_reqs"]),
-             "cannot verify the configured capture shapes")
+    from .transaction import _check_shapes
+    _check_shapes(c, shapes, c.scheduler_state)
     site, variant = spec["site"], spec["variant"]
     if undo:
         current = status(c)

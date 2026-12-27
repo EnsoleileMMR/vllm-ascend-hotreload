@@ -11,7 +11,8 @@ import uuid
 
 from .plan import classify
 from . import host, quota_control, schedule_control
-from .reference import reference
+from .reference import limit_difference, reference, valid_prior
+from ..managed import progress
 
 
 _THRESHOLD = "long_prefill_token_threshold"
@@ -40,12 +41,26 @@ def _digest(value):
 
 
 async def ranks(c, action, data=None):
-    reply = await asyncio.wait_for(c.client.collective_rpc(
-        "live_reload_action", timeout=180, args=(action, data or {})), timeout=200)
+    group = getattr(c, "group", None)
+    if group:
+        reply = await group.workers(action, data or {})
+        expected = group.dp * group.width
+    else:
+        ack = ({"call": uuid.uuid4().hex, "instance": c.instance, "action": action}
+               if getattr(c, "managed", False) else None)
+        args = (action, data or {}, ack) if ack else (action, data or {})
+        from ..managed.worker_rpc import method
+        reply = await asyncio.wait_for(c.client.collective_rpc(
+            method() if ack else "live_reload_action", timeout=180, args=args), timeout=200)
+        if ack:
+            if any(not isinstance(r, dict) or r.get("rsi_ack") != ack for r in reply):
+                raise Uncertain("missing or late Worker acknowledgment")
+            reply = [{k: v for k, v in r.items() if k != "rsi_ack"} for r in reply]
+        expected = c.tp
     if any(type(r.get("rank")) is not int or type(r.get("ok")) is not bool for r in reply):
         raise Uncertain("invalid participant identity")
     results = sorted(reply, key=lambda r: r["rank"])
-    if [r["rank"] for r in results] != list(range(c.tp)):
+    if [r["rank"] for r in results] != list(range(expected)):
         raise Uncertain("incomplete rank set")
     failed = [f'rank {r["rank"]} {r["error"]}' for r in results if not r["ok"]]
     if failed:
@@ -57,8 +72,11 @@ async def ranks(c, action, data=None):
 
 async def sched(c, action="status", **options):
     payload = {"action": action, **options}
-    result = await asyncio.wait_for(
-        c.client.engine_core.call_utility_async("rsi_scheduler", payload), timeout=45)
+    if getattr(c, "group", None):
+        result = await c.group.scheduler(action, options)
+    else:
+        result = await asyncio.wait_for(
+            c.client.engine_core.call_utility_async("rsi_scheduler", payload), timeout=45)
     if result.get("code") == "QUARANTINED":
         raise Uncertain("scheduler state drifted")
     _require(result["ok"], "scheduler: " + result["code"])
@@ -80,7 +98,17 @@ async def sched(c, action="status", **options):
     return result
 
 
-async def pause(c):
+async def _clear_prefix(c):
+    if not c.client.vllm_config.cache_config.enable_prefix_caching:
+        return True
+    # Only after an acknowledged drain. Do not abort requests, touch a remote
+    # connector, or reuse KV blocks across candidate and baseline boundaries.
+    return await asyncio.wait_for(
+        c.client.reset_prefix_cache(reset_running_requests=False, reset_connector=False), 30
+    ) is True
+
+
+async def pause(c, *, starting=False):
     await asyncio.wait_for(c.client.pause_generation(mode="wait", clear_cache=False), 90)
     try:
         state = await sched(c)
@@ -88,6 +116,12 @@ async def pause(c):
         raise Uncertain("cannot confirm scheduler pause") from exc
     if not state["drained"]:
         raise Uncertain("engine failed to drain")
+    if not await _clear_prefix(c):
+        if starting:
+            await _release(c)
+            c.gate.open = True
+            raise Refused("cannot reset local prefix cache before update")
+        raise Uncertain("prefix cache not cleared at verification boundary")
     return state
 
 
@@ -123,6 +157,8 @@ def _healthy(c, workers):
     if c.baseline is None:
         c.baseline = _stable(workers)
     _check(workers, c.baseline, epoch=c.code_epoch, stage="clean", digest=c.active_digest)
+    if c.managed and any(w.get("lineage") != c.code_stack for w in workers):
+        raise Uncertain("worker publication lineage mismatch")
 
 
 def _answer(result, count):
@@ -133,7 +169,7 @@ def _answer(result, count):
                                  for group in out.logprobs]]
 
 
-async def _batch(c, prompts, count):
+async def _batch(c, prompts, count, *, prompt_scores=False):
     """Queue an entire wave under KEEP, then release it together.
 
     Concurrent generate calls alone race against the scheduler: a nominal
@@ -141,7 +177,17 @@ async def _batch(c, prompts, count):
     """
     from vllm import SamplingParams
     def params():
+        if prompt_scores:
+            return SamplingParams(temperature=0, max_tokens=1, ignore_eos=True, prompt_logprobs=1)
         return SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=3)
+
+    def answer(item):
+        if prompt_scores:
+            if item is None or not item.finished:
+                raise Refused("incomplete teacher-forced probe")
+            return item
+        return _answer(item, count)
+
     if not hasattr(c.client, "add_request"):
         # Minimal adapters with only generate may verify serial requests.
         answers = []
@@ -150,28 +196,40 @@ async def _batch(c, prompts, count):
             async for item in c.client.generate({"prompt_token_ids": prompt}, params(),
                                                  "rsi-" + uuid.uuid4().hex):
                 result = item
-            answers.append(_answer(result, count))
+            answers.append(answer(result))
         return answers
-    await c.client.pause_generation(mode="keep", clear_cache=False)
-    queues = []
-    try:
-        for prompt in prompts:
-            queues.append(await c.client.add_request("rsi-" + uuid.uuid4().hex,
-                                                      {"prompt_token_ids": prompt}, params()))
-        # Ordered EngineCore utility after all ADDs and before resuming step().
-        try:
-            await sched(c)
-        except Refused as exc:
-            raise Uncertain("cannot confirm probe wave admission") from exc
-        await resume(c)
+    async def consume(queues, started):
         answers = []
         for queue in queues:
             while True:
                 item = await queue.get()
                 if item.finished:
-                    answers.append(_answer(item, count))
+                    answers.append(answer(item))
                     break
         return answers
+
+    return await _routed_wave(c, prompts, params, consume)
+
+
+async def _routed_wave(c, prompts, params, consume):
+    """Hold admission until every replica's requests are enqueued and acknowledged."""
+    await c.client.pause_generation(mode="keep", clear_cache=False)
+    queues = []
+    try:
+        group = getattr(c, "group", None)
+        for index in range(group.dp if group else 1):
+            placement = {"data_parallel_rank": index} if group and group.dp > 1 else {}
+            for prompt in prompts:
+                queues.append(await c.client.add_request("rsi-" + uuid.uuid4().hex,
+                                                          {"prompt_token_ids": prompt}, params(), **placement))
+        # Ordered EngineCore utility after all ADDs and before resuming step().
+        try:
+            await sched(c)
+        except Refused as exc:
+            raise Uncertain("cannot confirm probe wave admission") from exc
+        started = time.perf_counter()
+        await resume(c)
+        return await consume(queues, started)
     except BaseException:
         await asyncio.wait_for(asyncio.gather(
             *(c.client.abort(q.request_id, internal=True) for q in queues),
@@ -182,6 +240,35 @@ async def _batch(c, prompts, count):
             q.close()
 
 
+def _check_shapes(c, shapes, settings):
+    if not shapes:
+        return
+    # The legacy lab never ran a larger wave. Managed verification is bounded
+    # by the actual active sequence capacity and one-token decode step quota.
+    active = settings["max_num_active_reqs"]
+    tokens = settings.get("max_num_scheduled_tokens", active)
+    limit = min(active, tokens) if getattr(c, "managed", False) else min(active, 16)
+    _require(all(type(n) is int and 0 < n <= limit for n in shapes),
+             f"cannot verify capture shapes up to {max(shapes)} with a {limit}-sequence decode step")
+
+
+def _prompts(c, n):
+    base = [101, 103, 109, 117, 131, 146, 158, 167, 188, 190, 212]
+    model = c.client.vllm_config.model_config
+    limit = model.max_model_len - 3
+    if limit < 1:
+        raise Uncertain("context too short for probe")
+    if n == 1:
+        base = (base * 6)[:min(64, limit) - 1]
+    elif getattr(c, "managed", False):
+        # Fit a single prefill step wherever possible. Partial chunks can
+        # split the decode wave and leave a large graph bucket unverified.
+        config = getattr(c, "scheduler_state", None) or {}
+        step = config.get("max_num_scheduled_tokens", n * 12)
+        base = base[:max(0, min(limit, step // n) - 1)]
+    return [base + [195 + i] for i in range(n)]
+
+
 async def verify(c, shapes, *, long_prefill=False):
     await ranks(c, "probe")
     await resume(c)
@@ -189,13 +276,7 @@ async def verify(c, shapes, *, long_prefill=False):
     for n in sorted(set(shapes) | {1}):
         # Single-sequence Eager also needs to exercise a larger prefill.
         # A tiny prompt + decode alone can miss the large-row kernel path.
-        base = [101, 103, 109, 117, 131, 146, 158, 167, 188, 190, 212]
-        if n == 1:
-            length = min(64, c.client.vllm_config.model_config.max_model_len - 3)
-            if length < 1:
-                raise Uncertain("context too short for probe")
-            base = (base * 6)[:length - 1]
-        prompts = [base + [195 + i] for i in range(n)]
+        prompts = _prompts(c, n)
         answers.append(await asyncio.wait_for(_batch(c, prompts, 3), timeout=180))
     if long_prefill:
         rng = random.Random(1729)
@@ -235,6 +316,9 @@ def _same(a, b):
 
 
 async def describe(c, spec):
+    if spec.get("kind") == "batch":
+        from . import batch
+        return await batch.describe(c, spec)
     if spec.get("site") == schedule_control.SITE:
         return await schedule_control.describe(c, spec)
     if spec.get("site", "").startswith("api."):
@@ -256,11 +340,24 @@ async def describe(c, spec):
 
 
 def _spec(body):
+    _require(type(body) is dict, "expected a change object")
     kind = body.get("kind")
-    if kind == "scheduler":
-        _require(set(body) == {"kind", "limits"}, "invalid limit change fields")
+    if kind == "batch":
+        _require(set(body) == {"kind", "changes"} and type(body["changes"]) is list
+                 and 2 <= len(body["changes"]) <= 8, "expected 2-8 independent changes")
+        for entry in body["changes"]:
+            _require(type(entry) is dict and entry.get("kind") != "batch", "nested batch")
+            _spec(entry)
+    elif kind == "scheduler":
+        _require(set(body) == {"kind", "limits"} and type(body["limits"]) is dict, "invalid limit change fields")
+    elif "targets" in body:
+        from .family import validate_family
+        try:
+            validate_family(body)
+        except ValueError as exc:
+            raise Refused(str(exc)) from exc
     else:
-        _require(set(body) == {"kind", "site", "variant"}
+        _require(kind in ("python", "triton", "native") and set(body) == {"kind", "site", "variant"}
                  and all(type(v) is str and 0 < len(v) <= 512 for v in body.values()),
                  "expected kind/site/variant")
     return body
@@ -276,9 +373,10 @@ async def _change_code(c, spec, undo, reject_rank, out):
     _graph_scope(c, before)
     old, baseline = c.active_digest, c.baseline
     shapes = before[0]["graph"]["shapes"]
-    _require(not shapes or max(shapes) <= min(16, (await sched(c))["max_num_active_reqs"]),
-             "cannot verify the configured capture shapes")
+    if shapes:
+        _check_shapes(c, shapes, await sched(c))
     start = tick()
+    progress.mark(c, "verify_baseline")
     try:
         base = await verify(c, shapes)
     except Refused as exc:
@@ -288,6 +386,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
     out["timings"]["baseline"] = tick()-start
 
     async def phase(action):
+        progress.mark(c, action)
         t = tick()
         try:
             return await ranks(c, action, data)
@@ -299,13 +398,20 @@ async def _change_code(c, spec, undo, reject_rank, out):
         digest = prepared[0]["digest"]
         _require(all(p["digest"] == digest and p["plan"] == prepared[0]["plan"]
                      for p in prepared), "candidate identity or plan mismatch")
+        proposal = prepared[0]["plan"]
+        _require({k: proposal[k] for k in ("kind", "site", "variant", "targets") if k in proposal} == spec,
+                 "Worker prepared a different change scope")
+        if undo:
+            prior = c.code_stack[-2] if len(c.code_stack) > 1 else "base"
+            _require(c.code_stack and digest == prior, "wrong parent publication")
         out["plan"] = plan = prepared[0]["plan"]
-        c.journal.record("prepared", out["request_id"], digest=digest, ranks=c.tp, tx=data["tx"])
+        c.journal.record("prepared", out["request_id"], digest=digest, ranks=len(prepared), tx=data["tx"])
         await phase("install")
         data["building"] = True
         built = await phase("rebuild")
         _check(built, baseline, epoch=c.code_epoch, stage="built", digest=digest)
         start = tick()
+        progress.mark(c, "verify_candidate")
         got = await verify(c, shapes)
         out["after"] = got
         out["timings"]["verify"] = tick()-start
@@ -320,6 +426,21 @@ async def _change_code(c, spec, undo, reject_rank, out):
                     _require(w["memory"]["rss_kb"] < w["rss_limit_kb"], "Worker RSS limit reached")
                 stats = w["active"]["stats"]
                 _require(not stats.get("errors"), "unsupported output at call site")
+                if plan.get("targets"):
+                    n = len(plan["targets"])
+                    current = stats.get("member_calls", [])
+                    prior = b["active"]["stats"].get("member_calls", [])
+                    _require(len(current) == len(prior) == n and sum(current) == stats["calls"],
+                             "incomplete model group evidence")
+                    if plan["recapture"]:
+                        per_member = stats.get("member_captures", [])
+                        _require(len(per_member) == n and all(type(v) is int and v >= len(shapes)
+                                                              for v in per_member),
+                                 "model group member missed graph capture")
+                    else:
+                        missed = [site for site, x, y in zip(plan["targets"], prior, current) if y <= x]
+                        if missed:
+                            raise Refused(f"model group member not reached: missed={len(missed)}, first={missed[0]}")
                 if plan["kind"] == "triton":
                     _require(stats.get("jit") and not stats.get("unidentified_jit_launches"),
                              "cannot identify the running JIT specialization")
@@ -337,6 +458,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
                 else:
                     _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
     except Refused as exc:
+        progress.remember_error(c, exc)
         try:
             c.journal.record("abort", out["request_id"], tx=data["tx"], digest=old)
             restored = await phase("abort")
@@ -355,6 +477,12 @@ async def _change_code(c, spec, undo, reject_rank, out):
     _check(result, baseline, epoch=c.code_epoch+1, stage="clean", digest=digest)
     c.code_epoch += 1
     c.active_digest = digest
+    if undo:
+        c.code_stack.pop()
+    else:
+        c.code_stack.append(digest)
+    if c.managed:
+        _healthy(c, result)
     out["workers"] = result
 
 
@@ -368,7 +496,11 @@ async def _verify_limits(c, prior, target):
     capacity = c.client.vllm_config.model_config.max_model_len
     if prior["max_num_active_reqs"] != target["max_num_active_reqs"]:
         n = max(prior["max_num_active_reqs"], target["max_num_active_reqs"])
-        _require(n <= 32 and capacity >= 67, "unverified concurrent workload size")
+        # For large startup capacities test one request above the lower
+        # boundary, exercising both policies with the same bounded wave.
+        if n > 32:
+            n = min(prior["max_num_active_reqs"], target["max_num_active_reqs"]) + 1
+        _require(n <= 256 and capacity >= 67, "unverified concurrent workload size")
         waves.append([[111 + 9*j + k for k in range(61)] for j in range(n)])
     if prior["max_num_scheduled_tokens"] != target["max_num_scheduled_tokens"]:
         low, high = sorted((prior["max_num_scheduled_tokens"], target["max_num_scheduled_tokens"]))
@@ -391,27 +523,29 @@ async def _verify_limits(c, prior, target):
     for wave in waves:
         outputs.append(await asyncio.wait_for(_batch(c, wave, 6), timeout=180))
     state = await pause(c)
-    metrics = state["metrics"]
     expected_tokens = sum(len(prompt)+5 for wave in waves for prompt in wave)
-    if (metrics["observation_errors"] or metrics["limit_violations"]
-            or not metrics["steps"] or metrics["total_scheduled_tokens"] != expected_tokens
-            or any(state[k] != start[k] for k in ("depth", "epoch", *prior))):
-        raise Uncertain("scheduler evidence invalid")
-    if prior["max_num_active_reqs"] != target["max_num_active_reqs"]:
-        _require(metrics["peak_active_reqs"] == start["max_num_active_reqs"],
-                 "probe did not exercise admission limit")
-    if prior["max_num_scheduled_tokens"] != target["max_num_scheduled_tokens"]:
-        _require(metrics["peak_scheduled_tokens"] == min(start["max_num_scheduled_tokens"],
-                  max(sum(map(len, wave)) for wave in waves)), "probe did not exercise token limit")
-    if threshold:
-        cap = start[_THRESHOLD]
-        _require(metrics["peak_contended_prefill_tokens"] == (cap or length)
-                 and not metrics["prefill_limit_violations"] and (not cap or metrics["prefill_limit_hits"]),
-                 "contended prefill threshold not observed")
+    observations = state.get("per_core_metrics", [state["metrics"]])
+    for metrics in observations:
+        if (metrics["observation_errors"] or metrics["limit_violations"]
+                or not metrics["steps"] or metrics["total_scheduled_tokens"] != expected_tokens
+                or any(state[k] != start[k] for k in ("depth", "epoch", *prior))):
+            raise Uncertain("scheduler evidence invalid")
+        if prior["max_num_active_reqs"] != target["max_num_active_reqs"]:
+            _require(metrics["peak_active_reqs"] == min(n, start["max_num_active_reqs"]),
+                     "probe did not exercise admission limit")
+        if prior["max_num_scheduled_tokens"] != target["max_num_scheduled_tokens"]:
+            _require(metrics["peak_scheduled_tokens"] == min(start["max_num_scheduled_tokens"],
+                      max(sum(map(len, wave)) for wave in waves)), "probe did not exercise token limit")
+        if threshold:
+            cap = start[_THRESHOLD]
+            _require(metrics["peak_contended_prefill_tokens"] == (cap or length)
+                     and not metrics["prefill_limit_violations"] and (not cap or metrics["prefill_limit_hits"]),
+                     "contended prefill threshold not observed")
     # A different batch layout makes a single hash over all logits incomparable.
     # Compare sampled tokens, ranks and top logprobs by original request instead.
     return {"output": _digest(outputs), "logits": [], "waves": [_digest(w) for w in outputs],
-            "tokens": [[_digest(item[0]) for item in w] for w in outputs], "metrics": metrics}
+            "tokens": [[_digest(item[0]) for item in w] for w in outputs], "metrics": observations[0],
+            "per_core_metrics": observations}
 
 
 async def _change_limits(c, spec, undo, settings, out):
@@ -423,27 +557,38 @@ async def _change_limits(c, spec, undo, settings, out):
         c.startup_settings = current
     target = c.startup_settings if undo else {**current, **spec["limits"]}
     prior, desired = (target, current) if undo else (current, target)
+    progress.mark(c, "verify_original_limits")
     original = await _verify_limits(c, prior, desired)
     out["before"] = original
     request = {} if undo else spec["limits"]
     c.journal.record("limits_trial", out["request_id"], target=target)
+    progress.mark(c, "update_limits")
     state = await sched(c, "rollback" if undo else "apply",
                         expected_epoch=settings["epoch"], **request)
     if (_limits(state) != target or state["epoch"] != settings["epoch"]+1
             or state["depth"] != int(not undo)):
         raise Uncertain("unexpected scheduler acknowledgment")
     try:
+        progress.mark(c, "verify_updated_limits")
         out["after"] = trial = await _verify_limits(c, prior, desired)
-        matches = _same(trial, c.limit_reference if undo else original)
+        baseline = c.limit_reference if undo else original
+        matches = _same(trial, baseline)
         out["matches_reference"] = matches
         out["policy"] = "restore-startup" if undo else "unchanged"
-        if not undo and not matches and c.limit_pins:
+        if not matches:
+            replicas = getattr(getattr(c, "group", None), "dp", 1)
+            out["limit_difference"] = {
+                "baseline": "startup" if undo else "pre_change",
+                **limit_difference(baseline, trial, replicas),
+            }
+        if not undo and not matches and c.limit_pins and not getattr(c, "group", None):
             evidence = reference(c, before, prior, desired, trial)
             if evidence["pin"] in c.limit_pins:
                 out.update(policy="approved-cold-target", reference_pin=evidence["pin"])
                 matches = True
         _require(matches, "changed scheduling alters reference answers or probabilities")
     except Refused as exc:
+        progress.remember_error(c, exc)
         if undo:
             raise Uncertain("original scheduling accuracy not restored") from exc
         try:
@@ -468,6 +613,12 @@ async def _change_limits(c, spec, undo, settings, out):
 
 async def _release(c):
     """Keep admission closed until both the client and EngineCore confirm resume."""
+    progress.mark(c, "resume", phase="release")
+    if os.getenv("ASCEND_HOTRELOAD_SESSION"):
+        try:
+            await sched(c, "end_verification")
+        except Refused as exc:
+            raise Uncertain("could not release scheduler instrumentation") from exc
     await resume(c)
     if await asyncio.wait_for(c.client.is_paused(), timeout=30):
         raise Uncertain("engine did not resume")
@@ -486,20 +637,24 @@ async def _drain(c):
     except asyncio.TimeoutError:
         c.gate.open = True
         raise Refused("client drain timeout") from None
+    if getattr(c, "managed", False):
+        from ..managed.profile import lifecycle_blocker
+        blocked = await lifecycle_blocker(c.client)
+        if blocked:
+            c.gate.open = True
+            raise Refused("BUSY: " + blocked)
     if await asyncio.wait_for(c.client.is_paused(), timeout=30):
         c.gate.open = True
         raise Refused("another owner paused the engine")
-    return await pause(c)
+    return await pause(c, starting=True)
 
 
-async def _calibrate(c, body):
+async def _calibrate(c, body, *, on_busy="drain"):
     _require(c.profile and not c.history and not c.epoch and not c.code_epoch,
              "calibrate only an unchanged cold deployment with a profile ID")
     prior = body.get("prior")
-    _require(set(body) == {"prior"} and type(prior) is dict
-             and set(_BASIC) <= set(prior) <= {*_BASIC, _THRESHOLD}
-             and all(type(v) is int and v >= int(k != _THRESHOLD) for k, v in prior.items()),
-             "provide exact prior limits")
+    _require(set(body) == {"prior"} and valid_prior(prior), "provide exact prior limits")
+    progress.mark(c, "check_cold_limits", phase="reference")
     settings = await sched(c)
     target = _limits(settings)
     if _THRESHOLD in target:
@@ -507,15 +662,22 @@ async def _calibrate(c, body):
     _require(settings["epoch"] == 0 and prior != target and prior.keys() == target.keys() and
              (prior.get(_THRESHOLD) == target.get(_THRESHOLD) or all(prior[k] == target[k] for k in _BASIC)),
              "require distinct cold target and prior")
-    await _drain(c)
+    if on_busy == "refuse" and (c.gate.requests or getattr(c.client, "get_num_unfinished_requests", lambda: 0)()):
+        raise Refused("BUSY: service has outstanding requests")
+    progress.mark(c, "drain", phase="admission")
+    drained = await _drain(c)
     try:
+        _require(drained["epoch"] == 0 and _limits(drained) == target, "cold limits changed while draining")
         workers = await ranks(c, "status")
         _healthy(c, workers)
         _graph_scope(c, workers)
+        progress.mark(c, "first_sample", phase="reference")
         first = await _verify_limits(c, prior, target)
+        progress.mark(c, "repeat_sample")
         repeat = await _verify_limits(c, prior, target)
         _require(_same(first, repeat), "unstable cold target")
         _healthy(c, await ranks(c, "status"))
+        await _confirm_drain(c)
         result = reference(c, workers, prior, target, repeat)
     except Refused:
         await _release(c)
@@ -535,32 +697,131 @@ async def _confirm_drain(c):
         raise Uncertain("not drained at decision")
 
 
-async def _change(c, spec, undo, reject_rank, out):
+async def _transition(c, spec, undo, reject_rank, out, settings):
+    """One verified transition with admission owned by the enclosing operation."""
+    progress.mark(c, "inspect", phase="restore" if undo else "candidate")
+    if spec["kind"] == "batch":
+        from . import batch
+        await batch.change(c, spec, undo, out)
+    elif spec["kind"] == "scheduler":
+        if quota_control.FIELD in spec["limits"]:
+            await quota_control.change(c, spec, undo, settings, out)
+        else:
+            await _change_limits(c, spec, undo, settings, out)
+    elif spec["site"] == schedule_control.SITE:
+        await schedule_control.change(c, spec, undo, settings, out)
+    elif spec["site"].startswith("api."):
+        await host.change(c, spec, undo, out)
+    else:
+        await _change_code(c, spec, undo, reject_rank, out)
+    await _confirm_drain(c)
+
+
+async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drain", benchmark=0, ref=None):
+    # In this event loop the check and closing admission have no intervening await.
+    if on_busy == "refuse" and (c.gate.requests or getattr(c.client, "get_num_unfinished_requests", lambda: 0)()):
+        raise Refused("BUSY: service has outstanding requests")
+    progress.mark(c, "drain", phase="admission")
     settings = await _drain(c)
     c.journal.record("begin", out["request_id"], spec=spec, undo=undo, epoch=c.epoch)
     out["timings"]["drain"] = time.perf_counter()-out.pop("_start")
+    out["prefix_cache_invalidated"] = bool(c.client.vllm_config.cache_config.enable_prefix_caching)
+    verified_prior = False
+    paired = getattr(c, "pair_probe", None)
+    paired_prior = False
     try:
-        if spec["kind"] == "scheduler":
-            if quota_control.FIELD in spec["limits"]:
-                await quota_control.change(c, spec, undo, settings, out)
-            else:
-                await _change_limits(c, spec, undo, settings, out)
-        elif spec["site"] == schedule_control.SITE:
-            await schedule_control.change(c, spec, undo, settings, out)
-        elif spec["site"].startswith("api."):
-            await host.change(c, spec, undo, out)
-        else:
-            await _change_code(c, spec, undo, reject_rank, out)
-        await _confirm_drain(c)
+        if ref is not None:
+            from ..managed.reference import probe
+            if not undo:
+                verified_prior = await probe(c, ref, out, "before")
+                _require(verified_prior, "baseline probabilities fail the stock reference")
+        if paired and not undo:
+            paired_prior = await paired.probe(out, "before")
+            _require(paired_prior, "P/D baseline lacks a verified transfer")
+        if benchmark:
+            from ..managed.evaluator import evaluate, measure
+            progress.mark(c, "baseline", phase="benchmark")
+            try:
+                original = await measure(c, benchmark)
+            except (RuntimeError, ValueError, asyncio.TimeoutError) as exc:
+                await _confirm_drain(c)
+                raise Refused("could not benchmark the original engine") from exc
+            _require(original["stable_output"], "unstable benchmark baseline")
+        await _transition(c, spec, undo, reject_rank, out, settings)
     except Refused as exc:
         if undo and "restored" not in out:
             raise Uncertain("rollback rejected without verified recovery") from exc
+        progress.remember_error(c, exc)
+        if verified_prior:
+            await probe(c, ref, out, "restored")
+        if paired_prior:
+            await paired.probe(out, "restored")
         _healthy(c, await ranks(c, "status"))
         await _confirm_drain(c)
         c.journal.record("rejected", out["request_id"], epoch=c.epoch)
         await _release(c)
         c.gate.open = True
         raise
+    rejected = False
+    pair_rejected = False
+    if ref is not None:
+        if undo:
+            await probe(c, ref, out, "restored")
+        else:
+            rejected = not await probe(c, ref, out, "candidate")
+    if paired:
+        if undo:
+            await paired.probe(out, "restored")
+        elif not rejected:
+            pair_rejected = rejected = not await paired.probe(out, "candidate")
+    if trial or rejected:
+        # Never open the ingress between A -> B and B -> A. Physical worker and
+        # scheduler generations may advance twice. The published epoch must not.
+        rid = out["request_id"]
+        measurement_error = None
+        if benchmark and not rejected:
+            try:
+                progress.mark(c, "candidate", phase="benchmark")
+                candidate = await measure(c, benchmark)
+            except (Exception, asyncio.CancelledError) as exc:
+                # Even if measuring B fails, undo it if the engine is demonstrably
+                # drained. An unconfirmed drain must never reopen admission.
+                progress.remember_error(c, exc)
+                await _confirm_drain(c)
+                measurement_error = type(exc).__name__
+        c.journal.record("gate_restore" if rejected else "trial_restore", rid, epoch=c.epoch)
+        restore = {"request_id": rid, "timings": {}}
+        try:
+            await _transition(c, spec, True, None, restore, await sched(c))
+            _healthy(c, await ranks(c, "status"))
+        except Refused as exc:
+            raise Uncertain("cannot prove restoration after trial") from exc
+        out["restoration"] = restore
+        if ref is not None:
+            await probe(c, ref, out, "restored")
+        if paired:
+            await paired.probe(out, "restored")
+        if benchmark and not rejected:
+            progress.mark(c, "restored", phase="benchmark")
+            reverted = await measure(c, benchmark)
+            if not reverted["stable_output"] or reverted["output_digest"] != original["output_digest"]:
+                raise Uncertain("benchmark output drifted after restoration")
+            if measurement_error:
+                out["benchmark"] = {"verdict": "MEASUREMENT_FAILED", "error": measurement_error,
+                                    "output_match": False}
+            else:
+                out["benchmark"] = evaluate(original, candidate, reverted)
+        out["baseline_restored"] = True
+        c.journal.record("gate_restored" if rejected else "trial_restored", rid, epoch=c.epoch)
+        await _release(c)
+        c.gate.open = True
+        if pair_rejected:
+            raise Refused("candidate P/D output changed or remote KV transfer was not verified")
+        if rejected:
+            raise Refused("candidate probabilities fail the stock reference")
+        if benchmark and not out["benchmark"]["output_match"]:
+            raise Refused("candidate benchmark output changed or could not be verified")
+        return
     c.journal.record("verified", out["request_id"], epoch=c.epoch+1)
     await _release(c)
     if undo:
@@ -570,6 +831,24 @@ async def _change(c, spec, undo, reject_rank, out):
     c.epoch += 1
     c.journal.record("resumed", out["request_id"], epoch=c.epoch)
     c.gate.open = True
+
+
+def _publication_slot(spec):
+    if spec["kind"] == "scheduler":
+        return "kv" if quota_control.FIELD in spec["limits"] else "limits"
+    site = spec["site"]
+    return "api" if site.startswith("api.") else site
+
+
+def _can_publish(c, spec):
+    from .batch import check_slots
+    if spec["kind"] == "batch" or c.managed:
+        _require(c.managed, "batch publication requires deployment ownership")
+        check_slots(c, spec)
+        return
+    if not c.history:
+        return
+    raise Refused("roll back the previous trial before a new candidate")
 
 
 async def handle(c, action, body):
@@ -586,6 +865,11 @@ async def handle(c, action, body):
         out = {**info, "_start": start, "timings": {}}
         rid = None
         try:
+            if c.managed and action in ("sites", "plan", "kv"):
+                from ..managed.profile import lifecycle_blocker
+                blocked = await lifecycle_blocker(c.client)
+                if blocked:
+                    return 409, {**info, "code": "BUSY", "reason": blocked}
             if action == "kv":
                 return 200, {**info, "quota": await quota_control.status(c)}
             if action == "status":
@@ -625,10 +909,15 @@ async def handle(c, action, body):
             if action == "reference":
                 return 200, {**info, **await _calibrate(c, body)}
             if action == "plan":
+                spec = _spec(body)
+                if c.managed:
+                    _can_publish(c, spec)
                 _graph_scope(c, await ranks(c, "status"))
-                return 200, {**info, "plan": await describe(c, _spec(body))}
+                return 200, {**info, "plan": await describe(c, spec)}
             undo = action == "rollback"
-            _require(action == "apply" or undo, "unknown action")
+            trial = action == "trial"
+            calibrate = c.managed and action == "limits-reference"
+            _require(action == "apply" or trial or undo or calibrate, "unknown action")
             rid = body.get("request_id")
             _require(type(rid) is str and re.fullmatch(r"[\w.-]{1,72}", rid), "bad request_id")
             try:
@@ -639,6 +928,7 @@ async def handle(c, action, body):
                 cached, status, result = c.receipts[rid]
                 _require(cached == fingerprint, "request ID conflict")
                 return status, {**result, "replayed": True}
+            progress.begin(c, rid, action)
             _require(body.get("instance") == c.instance and type(body.get("expected_epoch")) is int
                      and body["expected_epoch"] == c.epoch, "stale version or instance")
             out["request_id"] = rid
@@ -647,36 +937,75 @@ async def handle(c, action, body):
                 out["target_request_id"] = body.get("target_request_id")
             operation = {k: v for k, v in body.items() if k not in
                          ("instance", "expected_epoch", "request_id")}
+            on_busy = operation.pop("on_busy", "refuse" if trial else "drain")
+            _require(on_busy in ("refuse", "drain"), "unknown busy policy")
+            cap = operation.pop("max_level", "L4")
+            _require(isinstance(cap, str) and re.fullmatch("L[0-6]", cap), "invalid max_level")
+            benchmark = operation.pop("benchmark", 0)
+            ref = None
+            if "logprob_ref" in operation:
+                from ..managed.reference import check_engine
+                _require(c.managed, "teacher forcing requires a named deployment")
+                ref = operation.pop("logprob_ref")
+                try:
+                    check_engine(c, ref)
+                except Exception as exc:
+                    raise Refused("unavailable stock gate: " + str(exc)[:200]) from exc
+            _require(type(benchmark) is int and (benchmark == 0 or (trial and 3 <= benchmark <= 15)),
+                     "benchmark is limited to 3-15 trial samples per phase")
             reject_rank = operation.pop("reject_rank", None)
             _require(reject_rank is None or (c.testing and type(reject_rank) is int and
                      0 <= reject_rank < c.tp and not undo and operation.get("kind") != "scheduler"),
                      "invalid failure injection")
-            if undo:
+            if calibrate:
+                _require(not c.group and os.getenv("RSI_LIVE_LIMITS_PROFILE") and not c.limit_pins,
+                         "use an independent cold service with --limits-profile and no approved pins")
+                _require(set(operation) == {"prior"} and set(body) <= {
+                    "instance", "expected_epoch", "request_id", "prior", "on_busy", "max_level"
+                } and cap in ("L4", "L5", "L6"), "unexpected cold reference parameters")
+                out.update(await _calibrate(c, operation, on_busy=on_busy))
+            elif undo:
                 _require(c.history and operation == {"target_request_id": c.history[-1][0]},
                          "not the latest update")
                 spec = c.history[-1][1]
             else:
                 spec = _spec(operation)
-                _require(reject_rank is None or not spec.get("site", "").startswith(("api.", "engine.")),
+                _require(reject_rank is None or (spec["kind"] != "batch"
+                         and not spec.get("site", "").startswith(("api.", "engine."))),
                          "cannot reject a rank for non-Worker changes")
-                _require(not c.history, "roll back the previous trial before a new candidate")
+                _can_publish(c, spec)
                 out["plan"] = await describe(c, spec)
-            await _change(c, spec, undo, reject_rank, out)
+                _require(all(int(x[1:]) <= int(cap[1:]) for x in out["plan"]["levels"]),
+                         "required change exceeds max_level")
+            if not calibrate:
+                await _change(c, spec, undo, reject_rank, out, trial=trial, on_busy=on_busy,
+                              benchmark=benchmark, ref=ref)
+                code = "TRIAL_RESTORED" if trial else ("ROLLED_BACK" if undo else "COMMITTED")
+                out.update(code=code, epoch=c.epoch)
             status = 200
-            out.update(code="ROLLED_BACK" if undo else "COMMITTED", epoch=c.epoch)
         except Refused as exc:
             status = 409
             out.update(code="REJECTED", reason=str(exc))
         except (Exception, asyncio.CancelledError) as exc:
+            if (c.managed and action in ("plan", "sites", "kv") and not c.history and c.gate.open
+                    and not isinstance(exc, asyncio.CancelledError)):
+                # No active publications, gate or mutations. A missing discovery
+                # adapter must not make the native service unavailable.
+                logging.getLogger(__name__).warning("Managed discovery unavailable: %s", type(exc).__name__)
+                return 409, {**info, "code": "UNSUPPORTED", "reason": str(exc)[:350]}
             logging.getLogger(__name__).exception("Live engine state unconfirmed")
-            c.gate.open = False
-            c.quarantined = f"{type(exc).__name__}: {exc}"[:350]
+            c.gate.quarantine()
+            location = progress.snapshot(c)
+            where = f" at {location['phase']}/{location['step']}" if location else ""
+            c.quarantined = f"{type(exc).__name__}{where}: {exc}".rstrip(": ")[:350]
             try:
                 c.journal.record("quarantined", out.get("request_id"), epoch=c.epoch)
             except Exception:
                 logging.getLogger(__name__).exception("journal unavailable")
             status = 503
             out.update(code="QUARANTINED", reason=c.quarantined)
+        finally:
+            progress.finish(c, out)
         out.pop("_start", None)
         out["elapsed_s"] = time.perf_counter()-start
         if "request_id" in out:
@@ -684,6 +1013,6 @@ async def handle(c, action, body):
             if len(c.receipts) > 256:
                 # The active trial's ID may not be replayed as a different
                 # operation even after a flood of rejected requests.
-                protected = c.history[-1][0] if c.history else None
-                del c.receipts[next(key for key in c.receipts if key != protected)]
+                protected = {published for published, _ in c.history}
+                del c.receipts[next(key for key in c.receipts if key not in protected)]
         return status, out

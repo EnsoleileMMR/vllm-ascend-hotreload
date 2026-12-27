@@ -22,7 +22,7 @@ _THRESHOLD = "long_prefill_token_threshold"
 _LIMITS = ("max_num_active_reqs", "max_num_scheduled_tokens", _THRESHOLD)
 _QUOTA = "kv_allocatable_blocks"
 _READ = ("status", "sites", "receipt", "kv")
-_WRITES = {"apply": "COMMITTED", "rollback": "ROLLED_BACK"}
+_WRITES = {"apply": "COMMITTED", "trial": "TRIAL_RESTORED", "rollback": "ROLLED_BACK"}
 _MAX_RESPONSE = 8 * 1024 * 1024
 
 
@@ -36,7 +36,10 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _parse(argv):
-    p = _Parser(prog="ascend-hotreload", description=__doc__, allow_abbrev=False)
+    p = _Parser(prog="ascend-hotreload", description=__doc__, allow_abbrev=False,
+                epilog="For named deployments run ascend-hotreload serve --help or "
+                       "ascend-hotreload --target dev --help. For stock probabilities run "
+                       "ascend-hotreload reference --help.")
     p.add_argument("--url", required=True, help="http://127.0.0.1:PORT or http://[::1]:PORT")
     p.add_argument("--token-file", required=True, type=Path, help="private file containing the management token")
     p.add_argument("--timeout", type=int, default=600, help="socket timeout in seconds")
@@ -49,7 +52,7 @@ def _parse(argv):
         if action == "sites":
             cmd.add_argument("--prefix", default="")
             cmd.add_argument("--after", help="exclusive page cursor from next_after")
-        if action in ("plan", "apply"):
+        if action in ("plan", "apply", "trial"):
             cmd.add_argument("--kind", choices=("python", "triton", "native", "scheduler"), required=True)
             cmd.add_argument("--site", help="registered call site from sites")
             cmd.add_argument("--variant", help="registered implementation name or approved SHA256")
@@ -183,7 +186,7 @@ class _Client:
         if action == "plan":
             return self.call(action, _spec(args))
 
-        payload = _spec(args) if action == "apply" else {}
+        payload = _spec(args) if action in ("apply", "trial") else {}
         rid = _request_id(args.request_id) if args.request_id is not None else uuid.uuid4().hex
         guards = {"instance": args.instance, "expected_epoch": args.expected_epoch}
         if action == "rollback":
@@ -218,7 +221,7 @@ class _Client:
         status, data = self.call(action, {**payload, **self.pending})
         if status == 200 and (
             data.get("code") != _WRITES[action] or data.get("request_id") != rid
-            or data.get("instance") != instance or data.get("epoch") != epoch + 1
+            or data.get("instance") != instance or data.get("epoch") != epoch + int(action != "trial")
         ):
             raise _Error("unexpected receipt, check the request ID before retrying")
         return status, data
@@ -235,6 +238,29 @@ def _redact(value, secret):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 1 and argv[0] in ("-h", "--help"):
+        print("""Manage a local vLLM-Ascend development service.
+
+  ascend-hotreload init-workspace --dest DIR [--package PACKAGE] --json
+  ascend-hotreload serve --name NAME [--workspace DIR] -- vllm serve MODEL [options]
+  ascend-hotreload list --json
+  ascend-hotreload --target NAME [--session SESSION] ACTION [options] --json
+
+  Inspect    status, sites, kv, kv-format, receipt
+  Plan       plan --worktree DIR | --spec FILE | --spec - | --kind KIND
+  Test       trial --plan PLAN_ID --request-id ID
+  Commit     apply --trial TRIAL_ID --expected-revision N --request-id ID
+  Undo       rollback --to N --expected-revision N+1 --request-id ID
+
+Run 'ascend-hotreload --target NAME ACTION --help' for action options.
+Use 'reference --help' for cold scores and 'pair --help' for P/D comparison.
+Legacy HTTP mode uses --url URL --token-file FILE ACTION. Use --url URL --help for details.""")
+        return 0
+    if argv and (argv[0] in ("serve", "init-workspace", "list", "pair", "reference", "--target")
+                 or argv[0].startswith("--target=")):
+        from .managed.cli import main as managed
+        return managed(argv)
     client = None
     try:
         args = _parse(argv)

@@ -2,6 +2,7 @@
 #include <ATen/ATen.h>
 #include <torch/csrc/utils/pybind.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/framework/utils/OpAdapter.h"
 
 extern "C" void run_hc_combine(void *, void *, void *, void *, uint32_t, uint32_t, uint32_t, void *);
@@ -30,12 +31,21 @@ static void apply(at::Tensor x, at::Tensor block, at::Tensor weights, at::Tensor
     const auto rows = static_cast<uint32_t>(x.size(0));
     const auto channels = static_cast<uint32_t>(x.size(1));
     const auto width = static_cast<uint32_t>(x.size(2));
-    auto stream = c10_npu::getCurrentNPUStream().stream();
+    // The device queue may destroy the closure on a different thread.
+    // Keep Tensor/Python destruction and data_ptr() on the submitting thread.
+    const auto current = c10_npu::getCurrentNPUStream();
+    for (const auto& t : {x, block, weights, out}) {
+        c10_npu::NPUCachingAllocator::recordStream(t.storage().data_ptr(), current);
+    }
+    void* xp = x.data_ptr();
+    void* bp = block.data_ptr();
+    void* wp = weights.data_ptr();
+    void* yp = out.data_ptr();
+    auto stream = current.stream();
     at_npu::native::OpCommand op;
     op.Name("RsiHcCombine");
-    op.SetCustomHandler([=]() {
-        run_hc_combine(x.data_ptr(), block.data_ptr(), weights.data_ptr(), out.data_ptr(),
-                       rows, channels, width, stream);
+    op.SetCustomHandler([xp, bp, wp, yp, rows, channels, width, stream]() {
+        run_hc_combine(xp, bp, wp, yp, rows, channels, width, stream);
         return 0;
     });
     op.Run();
@@ -45,5 +55,5 @@ PYBIND11_MODULE(rsi_hc, m) {
     m.attr("abi") = 1;
     m.attr("kind") = "hc_combine_final";
     m.attr("tile") = RSI_HC_TILE;
-    m.def("apply_into", &apply);
+    m.def("apply_into", &apply, pybind11::call_guard<pybind11::gil_scoped_release>());
 }

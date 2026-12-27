@@ -22,7 +22,7 @@ test = ["httpx>=0.27,<0.29", "numpy>=1.26,<3"]
 ascend-hotreload = "vllm_ascend_hotreload.live_cli:main"
 
 [project.entry-points."vllm.endpoint_plugins"]
-ascend_hotreload = "vllm_ascend_hotreload.live.plugin:LivePlugin"
+ascend_hotreload = "vllm_ascend_hotreload.live.plugin:endpoint_factory"
 
 [project.entry-points."vllm.general_plugins"]
 ascend_hotreload = "vllm_ascend_hotreload.live_scheduler:register"

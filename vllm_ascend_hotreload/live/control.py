@@ -4,16 +4,19 @@ from collections import OrderedDict
 import os
 import uuid
 
-from .reference import references
+from .reference import profile, references
 from .journal import Journal
 
 
 class Controller:
-    def __init__(self, client, gate):
+    def __init__(self, client, gate, *, group=None):
         self.client, self.gate = client, gate
+        self.group = group
         self.instance = uuid.uuid4().hex
         self.epoch = self.code_epoch = 0
         self.active_digest = "base"
+        self.code_stack = []
+        self.managed = bool(os.getenv("ASCEND_HOTRELOAD_SESSION"))
         self.golden = None
         self.baseline = self.startup_settings = self.limit_reference = None
         self.tp = client.vllm_config.parallel_config.tensor_parallel_size
@@ -23,7 +26,7 @@ class Controller:
         self.schedule_generation = 0
         self.schedule_binding = None
         self.scheduler_state = self.quota = self.quota_reference = None
-        self.profile = os.getenv("RSI_LIVE_PROFILE")
+        self.profile = profile()
         self.limit_pins = references()
         self.audit = os.getenv("RSI_LIVE_AUDIT_WEIGHTS") == "1"
         self.journal = Journal(os.getenv("RSI_LIVE_JOURNAL_DIR"), self.instance)

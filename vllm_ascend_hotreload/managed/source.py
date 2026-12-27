@@ -1,0 +1,526 @@
+"""Freeze trusted Python method edits without importing the working tree.
+
+The source checkout is explicitly enrolled by the service owner. It is not a
+sandbox. Never enroll an untrusted repository. The running code must come from
+a separate installation, so that lazy imports cannot consume pending edits.
+"""
+
+import ast
+import copy
+from dataclasses import dataclass, replace
+import functools
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import types
+
+from .planner import Rejected
+
+_MAX_SOURCE = 4 * 1024 * 1024
+_MAX_METHOD = 100 * 1024
+
+
+def _hash(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def _tree_hash(node):
+    return _hash(ast.dump(node, include_attributes=False).encode())
+
+
+def _read_functions(text):
+    try:
+        tree = ast.parse(text, filename="<working-tree>")
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        raise Rejected("INVALID_SOURCE", f"cannot parse candidate at line {getattr(exc, 'lineno', '?')}") from exc
+    functions = {}
+
+    def walk(body, owner=""):
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                walk(node.body, owner + node.name + ".")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                key = owner + node.name
+                functions[key] = None if key in functions else copy.deepcopy(node)
+                # Preserve the entire signature, decorators, annotations, imports,
+                # class members and module-level code in the structural check.
+                if functions[key] is not None:
+                    node.body = [ast.Pass()]
+
+    walk(tree.body)
+    return functions, _tree_hash(tree)
+
+
+def plain_jit(node):
+    """Allow the exact decorator forms on the registered Ascend launchers."""
+    if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
+        return False
+    decorator, = node.decorator_list
+    if ast.unparse(decorator) == "triton.jit":
+        return True
+    if (not isinstance(decorator, ast.Call) or ast.unparse(decorator.func) != "triton.jit"
+            or decorator.args or len(decorator.keywords) != 1):
+        return False
+    kw, = decorator.keywords
+    if kw.arg != "do_not_specialize" or not isinstance(kw.value, (ast.Tuple, ast.List)):
+        return False
+    args = {arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+    return all(isinstance(item, ast.Constant) and type(item.value) is str and item.value in args
+               for item in kw.value.elts)
+
+
+def _uses_class(node):
+    return any(isinstance(part, ast.Name) and part.id in ("super", "__class__") for part in ast.walk(node))
+
+
+_RUNNER = "vllm_ascend.worker.v2.model_runner"
+_HOOKS = "vllm_ascend.observability.runtime_guard.hooks"
+_GUARDED = (_RUNNER, "NPUModelRunner.sample_tokens")
+_STEP = (_RUNNER, "NPUModelRunner.execute_model")
+
+
+def _validate_method(node, module, qualname):
+    if not isinstance(node, ast.FunctionDef):
+        raise Rejected("UNSUPPORTED_METHOD", "expected a synchronous method")
+    decorators = [ast.unparse(d) for d in node.decorator_list]
+    static = decorators == ["staticmethod"]
+    guarded = ((decorators == ["runtime_guard_sample_tokens"] and (module, qualname) == _GUARDED)
+               or (decorators == ["torch.inference_mode()", "runtime_guard_step"]
+                   and (module, qualname) == _STEP))
+    if (decorators and not static and not guarded) or (static and _uses_class(node)):
+        raise Rejected("UNSUPPORTED_METHOD", "expected a synchronous instance method or staticmethod")
+    positional = node.args.posonlyargs + node.args.args
+    if (not static and (not positional or positional[0].arg != "self")) or node.name.startswith("__"):
+        raise Rejected("REQUIRES_RESTART", "initialization, special methods and non-instance targets need an adapter")
+    forbidden = (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.FunctionDef,
+                 ast.Yield, ast.YieldFrom, ast.Lambda, ast.Await, ast.Import, ast.ImportFrom)
+    for part in ast.walk(node):
+        if part is node:
+            continue
+        if isinstance(part, forbidden):
+            raise Rejected("UNSUPPORTED_METHOD", "nested code, imports, generators or static class access need review")
+    return static, guarded
+
+
+@dataclass(frozen=True)
+class Edit:
+    path: str
+    module: str
+    qualname: str
+    before: str
+    after: str
+    source: str
+    kind: str = "python"
+    jit_baseline: tuple = ()
+    excluded_files: int | None = None
+
+    def identity(self):
+        value = {"module": self.module, "qualname": self.qualname, "before": self.before, "kind": self.kind}
+        if self.jit_baseline:
+            value["jit_baseline"] = dict(self.jit_baseline)
+        return value
+
+    def summary(self):
+        data = {**self.identity(), "path": self.path, "after": self.after}
+        if self.excluded_files is not None:
+            data.update(scope="selected_file", excluded_files=self.excluded_files)
+        return data
+
+    def payload(self, site=None):
+        if self.kind == "triton":
+            return (
+                "from vllm_ascend_hotreload.managed.triton_edit import build_edit\n"
+                "def build():\n"
+                f"    return build_edit({site!r}, {self.identity()!r}, {self.source!r})\n"
+            ).encode()
+        # Only this generated module is signed. The Worker compiles the method
+        # body once at prepare, with the already-loaded method's globals.
+        return (
+            "from vllm_ascend_hotreload.managed.source import method_factory\n"
+            f"__rsi_method__ = method_factory({self.identity()!r}, {self.source!r})\n"
+            "def replace(original, *args, **kwargs):\n"
+            "    raise RuntimeError('method must be prepared against a live receiver')\n"
+        ).encode()
+
+
+def analyze(path, before, after):
+    edits = analyze_all(path, before, after)
+    if len(edits) > 1:
+        raise Rejected("MULTIPLE_EDITS", "use --file to plan all changed methods in a file")
+    return edits[0] if edits else None
+
+
+def analyze_all(path, before, after):
+    """Validate the whole file before choosing any eligible method bodies."""
+    suffix = Path(path).suffix
+    if suffix in (".so", ".cpp", ".h", ".cc", ".cu", ".asc", ".hpp", ".c"):
+        raise Rejected("NATIVE_PACKAGE_REQUIRED", "L3 requires an approved ABI-compatible package")
+    if suffix != ".py" or not all(part.isidentifier() for part in path[:-3].split("/")):
+        raise Rejected("UNMAPPED_SOURCE", "a Python package-relative path is required")
+    old, previous = _read_functions(before)
+    new, current = _read_functions(after)
+    if previous != current or set(old) != set(new):
+        raise Rejected("STRUCTURAL_CHANGE", "imports, class layout, signatures or module initialization changed")
+    if any(old[k] is None for k in old):
+        # A file with overloads can contain repeated names. Never ignore an edit
+        # just because it was hidden by a later definition.
+        if _tree_hash(ast.parse(before)) != _tree_hash(ast.parse(after)):
+            raise Rejected("AMBIGUOUS_SOURCE", "multiple definitions of the same symbol")
+        return []
+    changed = [k for k in old if _tree_hash(old[k]) != _tree_hash(new[k])]
+    if len(changed) > 8:
+        raise Rejected("MULTIPLE_EDITS", "select at most eight changed definitions per revision")
+    module = path[:-3].replace("/", ".").removeprefix("src.").removesuffix(".__init__")
+    edits = [_definition_edit(path, module, old, new, key) for key in changed]
+    if sum(e.kind == "triton" for e in edits) > 1:
+        # Two JIT edits can invalidate the same caller. Their dependency graphs
+        # must be coalesced before either one can safely own the launch cache.
+        raise Rejected("TRITON_RECIPE_REQUIRED", "only one edited JIT definition per module is supported")
+    return edits
+
+
+def _definition_edit(path, module, old, new, key):
+    node = new[key]
+    decorators = [ast.unparse(d) for d in node.decorator_list]
+    kind = "python"
+    if any("triton" in d for d in decorators):
+        if "." in key or not plain_jit(node):
+            raise Rejected("TRITON_RECIPE_REQUIRED", "autotuned or nested kernels require a separate adapter")
+        kind = "triton"
+    else:
+        if "." not in key:
+            raise Rejected("UNMAPPED_SOURCE", "module functions require a registered adapter")
+        _validate_method(node, module, key)
+        if _uses_class(node) != _uses_class(old[key]):
+            raise Rejected("UNSUPPORTED_METHOD", "cannot add or remove the class closure of a live method")
+    source = ast.unparse(node)
+    if len(source.encode()) > _MAX_METHOD or _tree_hash(ast.parse(source).body[0]) != _tree_hash(node):
+        raise Rejected("UNSUPPORTED_METHOD", "method too large or failed AST round trip")
+    baseline = ()
+    if kind == "triton":
+        baseline = tuple((k, _tree_hash(v)) for k, v in old.items() if "." not in k and plain_jit(v))
+        if len(json.dumps(dict(baseline))) > 12000:
+            raise Rejected("TRITON_RECIPE_REQUIRED", "JIT inventory exceeds the local transport limit")
+    return Edit(path, module, key, _tree_hash(old[key]), _tree_hash(node), source, kind, baseline)
+
+
+def _inference_body(wrapper, runner):
+    """Recognize PyTorch's enabled inference context, never a general context manager."""
+    torch = sys.modules.get("torch")
+    context = sys.modules.get("torch.utils._contextlib")
+    decorator = getattr(context, "context_decorator", None)
+    mode = getattr(torch, "inference_mode", None)
+    if (not isinstance(mode, type) or getattr(runner, "torch", None) is not torch
+            or not inspect.isfunction(decorator) or wrapper.__globals__ is not vars(context)
+            or not any(code is wrapper.__code__ for code in decorator.__code__.co_consts)
+            or wrapper.__code__.co_freevars != ("ctx_factory", "func")):
+        raise ValueError("unrecognized inference context")
+    factory, inner = (cell.cell_contents for cell in wrapper.__closure__)
+    if (not inspect.ismethod(factory) or type(factory.__self__) is not mode
+            or factory.__func__ is not mode.clone or getattr(factory.__self__, "mode", None) is not True
+            or not inspect.isfunction(inner) or wrapper.__wrapped__ is not inner):
+        raise ValueError("inference context owner changed")
+    return inner
+
+
+def _guard_body(wrapper):
+    """Check the installed guard and each closure link without running decorators."""
+    hooks = sys.modules.get(_HOOKS)
+    runner = sys.modules.get(_RUNNER)
+    identity = wrapper.__module__, wrapper.__qualname__
+    if identity == _STEP:
+        wrapper = _inference_body(wrapper, runner)
+        name, captured = "runtime_guard_step", "execute_model_fn"
+    elif identity == _GUARDED:
+        name, captured = "runtime_guard_sample_tokens", "sample_tokens_fn"
+    else:
+        raise ValueError("unrecognized guarded method")
+    guard = getattr(hooks, name, None)
+    body = getattr(wrapper, "__wrapped__", None)
+    if ((wrapper.__module__, wrapper.__qualname__) != identity
+            or not inspect.isfunction(guard) or not inspect.isfunction(body)
+            or (body.__module__, body.__qualname__) != identity
+            or runner is None or body.__globals__ is not vars(runner)
+            or body.__globals__.get(name) is not guard
+            or guard.__globals__ is not vars(hooks) or wrapper.__globals__ is not vars(hooks)
+            or not any(code is wrapper.__code__ for code in guard.__code__.co_consts)
+            or wrapper.__code__.co_freevars != (captured,)
+            or wrapper.__closure__[0].cell_contents is not body):
+        raise ValueError("unrecognized runtime guard")
+    return body
+
+
+def _copy_guards(outer, original, updated):
+    """Build the verified chain with private cells. Other callers retain the old chain."""
+    wrappers = []
+    while outer is not original:
+        if len(wrappers) >= 2:
+            raise ValueError("unexpected extra guard")
+        wrappers.append(outer)
+        outer = outer.__wrapped__
+    for wrapper in reversed(wrappers):
+        cells = tuple(types.CellType(updated if cell.cell_contents is wrapper.__wrapped__
+                                     else cell.cell_contents) for cell in wrapper.__closure__)
+        protected = types.FunctionType(wrapper.__code__, wrapper.__globals__, wrapper.__name__,
+                                       wrapper.__defaults__, cells)
+        protected.__kwdefaults__ = wrapper.__kwdefaults__
+        updated = functools.update_wrapper(protected, updated)
+    return updated
+
+
+def _definition(original):
+    func = original.__func__ if inspect.ismethod(original) else original
+    if not inspect.isfunction(func):
+        raise ValueError("expected a Python method")
+    if hasattr(func, "__wrapped__"):
+        func = _guard_body(func)
+    if (func.__code__.co_freevars not in ((), ("__class__",)) or hasattr(func, "__wrapped__")
+            or inspect.isgeneratorfunction(func)
+            or inspect.iscoroutinefunction(func) or inspect.isasyncgenfunction(func)):
+        raise ValueError("wrapped, asynchronous or closure-backed target")
+    return func
+
+
+def _installed_node(func):
+    # Dedenting the text can change the value of a multi-line literal,
+    # including the docstring of Ascend's V2 NPUModelRunner.sample.
+    source = inspect.getsource(func)
+    if source.startswith((" ", "\t")):
+        body = ast.parse("if True:\n" + source).body[0].body
+    else:
+        body = ast.parse(source).body
+    node, = body
+    return node
+
+
+def matches(original, identity, checkout=None):
+    if (getattr(original, "__module__", None) != identity["module"]
+            or getattr(original, "__qualname__", None) != identity["qualname"]):
+        return False
+    try:
+        func = _definition(original)
+        filename = inspect.getsourcefile(func)
+        if not filename or (checkout and Path(filename).resolve().is_relative_to(checkout)):
+            return False
+        node = _installed_node(func)
+        static, guarded = _validate_method(node, identity["module"], identity["qualname"])
+        wrapped = func is not getattr(original, "__func__", original)
+        if static != inspect.isfunction(original) or guarded != wrapped:
+            return False
+        return _tree_hash(node) == identity["before"]
+    except (ValueError, OSError, TypeError, SyntaxError, Rejected, IndexError):
+        return False
+
+
+def method_factory(identity, source):
+    """Compile without executing updated defaults, annotations or any module code."""
+    tree = ast.parse(source)
+    if len(tree.body) != 1:
+        raise ValueError("expected exactly one method")
+    node = tree.body[0]
+    _, guarded = _validate_method(node, identity["module"], identity["qualname"])
+    # Compile in the original class's lexical scope. This preserves Python's
+    # name mangling and zero-argument super(). Never execute a new class body.
+    parts = identity["qualname"].split(".")
+    if len(parts) < 2 or not parts[-2].isidentifier():
+        raise ValueError("unknown class scope")
+    wrapper = ast.parse("class " + parts[-2] + ": pass")
+    wrapper.body[0].body = [node]
+    module = compile(wrapper, "<ascend-hr-" + _hash(source.encode()) + ">", "exec", dont_inherit=True)
+    scope, = (k for k in module.co_consts if isinstance(k, types.CodeType) and k.co_name == parts[-2])
+    code, = (k for k in scope.co_consts if isinstance(k, types.CodeType) and k.co_name == node.name)
+
+    def prepare(original):
+        if not matches(original, identity):
+            raise ValueError("method owner or starting code changed")
+        outer = getattr(original, "__func__", original)
+        f = _definition(original)
+        old = _installed_node(f)
+        old.body = [ast.Pass()]
+        candidate = copy.deepcopy(node)
+        candidate.body = [ast.Pass()]
+        if _tree_hash(old) != _tree_hash(candidate) or code.co_freevars != f.__code__.co_freevars:
+            raise ValueError("method signature changed")
+        updated = types.FunctionType(code, f.__globals__, f.__name__, f.__defaults__, f.__closure__)
+        updated.__kwdefaults__ = f.__kwdefaults__
+        updated.__qualname__ = f.__qualname__
+        if guarded:
+            updated = _copy_guards(outer, f, updated)
+        receiver = getattr(original, "__self__", None)
+        bound = types.MethodType(updated, receiver) if receiver is not None else updated
+
+        def replace(previous, *args, **kwargs):
+            if (getattr(previous, "__self__", None) is not receiver
+                    or getattr(previous, "__func__", previous) is not outer):
+                raise RuntimeError("receiver changed after prepare")
+            return bound(*args, **kwargs)
+
+        return replace
+    prepare.identity = identity
+    return prepare
+
+
+def find_targets(sites, identity, checkout):
+    """Only registered, non-shared runtime sites participate. Do not import missing code."""
+    if identity.get("kind", "python") != "python":
+        return []
+    return sorted(key for key, target in sites.items() if matches(target.method, identity, checkout))
+
+
+def lookup_targets(sites, identity, checkout):
+    """Explain an unreachable base-class method without retargeting the edit."""
+    matches = find_targets(sites, identity, checkout)
+    result = {"matches": matches}
+    if matches or identity.get("kind", "python") != "python":
+        return result
+    owner, _, name = identity["qualname"].rpartition(".")
+    hints = []
+    for site in sorted(sites):
+        target = sites[site]
+        if target.name != name or not any(
+                cls.__module__ == identity["module"] and cls.__qualname__ == owner
+                for cls in type(target.owner).__mro__):
+            continue
+        info = target.describe()
+        active = (info.get("module"), info.get("qualname"))
+        requested = (identity["module"], identity["qualname"])
+        reason = "OVERRIDDEN_METHOD" if all(active) and active != requested else "BASELINE_NOT_VERIFIED"
+        hints.append({"site": site, "reason": reason, **info})
+        if len(hints) == 4:
+            break
+    if hints:
+        result["diagnostics"] = hints
+    return result
+
+
+def worker_targets(rows):
+    """Report alternate definitions only when the same ones were seen on every Worker."""
+    if not rows or any(row["matches"] != rows[0]["matches"] for row in rows):
+        return {"code": "OWNER_MISMATCH"}
+    result = {"code": "OK", "matches": rows[0]["matches"]}
+    hints = rows[0].get("diagnostics")
+    if hints and all(row.get("diagnostics") == hints for row in rows):
+        result["diagnostics"] = hints
+    return result
+
+
+def joined_targets(api, workers):
+    if workers["code"] != "OK":
+        return workers
+    result = {"code": "OK", "matches": api["matches"] + workers["matches"]}
+    hints = api.get("diagnostics", []) + workers.get("diagnostics", [])
+    if hints and not result["matches"]:
+        result["diagnostics"] = hints[:4]
+    return result
+
+
+class Workspace:
+    """Parent-only local development authority. The child receives only a public key."""
+
+    def __init__(self, checkout, session, env):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from ..live import approved
+        self.root = Path(checkout).resolve(strict=True)
+        if self.root != Path(self._git("rev-parse", "--show-toplevel").decode().strip()).resolve():
+            raise ValueError("workspace must be a Git repository root")
+        self.base = self._git("rev-parse", "--verify", "HEAD").decode().strip()
+        if any(env.get(k) for k in ("RSI_LIVE_PROFILE", "RSI_LIVE_PUBKEY_HEX", "RSI_LIVE_STORE")):
+            raise ValueError("cannot combine local development trust with a separate approval configuration")
+        self.store = approved._private(session / "approved", create=True)
+        self.profile = "dev-" + session.name
+        self._signer = Ed25519PrivateKey.generate()
+        env["RSI_LIVE_STORE"] = str(self.store)
+        env["RSI_LIVE_PROFILE"] = self.profile
+        env["RSI_LIVE_PUBKEY_HEX"] = self._signer.public_key().public_bytes_raw().hex()
+
+    def _git(self, *args):
+        cmd = ["git", "--no-optional-locks", "-C", str(self.root), "-c", "core.fsmonitor=false", *args]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        try:
+            return subprocess.run(cmd, check=True, timeout=15, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Rejected("GIT_ERROR", "cannot read enrolled Git baseline") from exc
+
+    def scan(self, requested, selected=None):
+        return self._scan_one(*self._inventory(requested), selected)
+
+    def scan_many(self, requested, files):
+        if (type(files) is not list or not 1 <= len(files) <= 8
+                or any(type(x) is not str for x in files) or len(set(files)) != len(files)):
+            raise Rejected("INVALID_FILE", "select one to eight distinct tracked Python files")
+        changed, unknown = self._inventory(requested)
+        edits = []
+        for filename in files:
+            snapshot = self._snapshot(changed, unknown, filename)
+            batch = analyze_all(*snapshot)
+            if not batch and len(files) > 1:
+                raise Rejected("NO_SOURCE_CHANGE", f"no executable change in selected file {filename}")
+            edits.extend(batch)
+            if len(edits) > 8:
+                raise Rejected("MULTIPLE_EDITS", "select at most eight changed definitions per revision")
+        # All source bytes are frozen before any target resolution or signing.
+        excluded = len(changed) + len(unknown) - len(files)
+        if len(edits) == 1:
+            edits[0] = replace(edits[0], excluded_files=excluded)
+        return edits, excluded
+
+    def _inventory(self, requested):
+        if not isinstance(requested, str) or Path(requested).resolve() != self.root:
+            raise Rejected("WORKSPACE_MISMATCH", "not the enrolled worktree")
+        if self._git("rev-parse", "--verify", "HEAD").decode().strip() != self.base:
+            raise Rejected("STALE_WORKSPACE", "Git HEAD changed after launch")
+        changed = self._git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                            "--name-only", "-z", self.base, "--")
+        unknown = self._git("ls-files", "--others", "--exclude-standard", "-z")
+        return ([x for x in changed.split(b"\0") if x], [x for x in unknown.split(b"\0") if x])
+
+    def _scan_one(self, changed, unknown, selected):
+        snapshot = self._snapshot(changed, unknown, selected)
+        if snapshot is None:
+            return None
+        edit = analyze(*snapshot)
+        if edit and selected is not None:
+            return replace(edit, excluded_files=len(changed) + len(unknown) - 1)
+        return edit
+
+    def _snapshot(self, changed, unknown, selected):
+        paths = changed + unknown
+        if selected is not None:
+            # Select from a byte-exact Git listing. A CLI argument must never
+            # become a Git revision, option, glob, or pathspec.
+            if (not isinstance(selected, str) or len(selected) > 1024 or not selected.endswith(".py")
+                    or not all(part.isidentifier() for part in selected[:-3].split("/"))):
+                raise Rejected("INVALID_FILE", "use the exact repository-relative Python file with / separators")
+            chosen = os.fsencode(selected)
+            if chosen not in changed:
+                raise Rejected("FILE_NOT_CHANGED", "select a tracked file changed against the enrolled commit")
+            if chosen in unknown:
+                raise Rejected("STRUCTURAL_CHANGE", "selected path is now untracked")
+            path = selected
+        elif not paths:
+            return None
+        elif len(paths) > 1:
+            raise Rejected("MULTIPLE_EDITS", "select tracked Python files with --file or isolate one edit")
+        elif unknown:
+            raise Rejected("STRUCTURAL_CHANGE", "new files need separate review")
+        else:
+            path = os.fsdecode(paths[0])
+        full = self.root / path
+        if not full.is_file() or full.resolve() != full or not full.is_relative_to(self.root):
+            raise Rejected("STRUCTURAL_CHANGE", "new, removed or linked files need separate review")
+        before = self._git("show", self.base + ":" + path)
+        with full.open("rb") as f:
+            after = f.read(_MAX_SOURCE + 1)
+        if max(len(before), len(after)) > _MAX_SOURCE:
+            raise Rejected("UNSUPPORTED_METHOD", "source file too large")
+        return path, before, after
+
+    def publish(self, edit, site):
+        from ..live import approved
+        return approved._publish_payload(self.store, self._signer, self.profile, edit.kind, site,
+                                         edit.payload(site), edit.kind + "-v1")

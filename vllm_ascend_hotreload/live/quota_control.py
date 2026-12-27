@@ -95,8 +95,8 @@ async def change(c, spec, undo, settings, out):
     _healthy(c, before)
     _graph_scope(c, before)
     shapes = before[0]["graph"]["shapes"]
-    _require(not shapes or max(shapes) <= min(16, settings["max_num_active_reqs"]),
-             "cannot verify configured capture shapes")
+    from .transaction import _check_shapes
+    _check_shapes(c, shapes, settings)
     original = await status(c)
     old = original[FIELD]
     target = original["physical_blocks"] - original["null_blocks"] if undo else spec["limits"][FIELD]

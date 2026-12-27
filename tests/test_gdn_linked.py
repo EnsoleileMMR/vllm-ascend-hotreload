@@ -70,7 +70,7 @@ class SignedGatingTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.dict(linecache.cache, {}))
-        stack.enter_context(patch.object(packages, "_sources", set()))
+        stack.enter_context(patch.object(packages, "_sources", type(packages._sources)()))
         stack.enter_context(patch.object(torch, "npu", SimpleNamespace(synchronize=lambda: None), create=True))
 
         def jit(fn=None, **kw):

@@ -47,6 +47,10 @@ def _drained(core) -> bool:
     # Both abort and wait cause PAUSED_NEW. A paused scheduler also excludes
     # some waiting requests from has_work(), including streaming sessions.
     scheduler = core.scheduler
+    if getattr(scheduler, "connector", None) is not None:
+        from .managed.pd_transfer import idle, supported
+        if not supported(core) or not idle(scheduler) or getattr(core, "_rsi_receive", None) is not None:
+            return False
     if not (
         getattr(core, "_rsi_wait_requested", False)
         and core.reject_new_requests
@@ -166,10 +170,40 @@ class _LiveLimits:
             self.metrics.observe(scheduler, output, self.current, eligible)
             return output
 
-        # Only this engine's scheduler is instrumented, starting at first use.
+        # The legacy HTTP benchmark explicitly reads live step counts. Named
+        # deployments arm this only for limit verification or a schedule patch.
         self.observer = observe
         self.observer_code = observe.__code__
-        scheduler.schedule = observe
+        self.had_schedule = "schedule" in vars(scheduler)
+        self.previous_schedule = vars(scheduler).get("schedule")
+        self.observing = False
+        if not os.getenv("ASCEND_HOTRELOAD_SESSION"):
+            self._observe(True)
+
+    def _observe(self, enabled):
+        if self.observing == enabled:
+            return
+        if enabled:
+            self.scheduler.schedule = self.observer
+        elif self.had_schedule:
+            self.scheduler.schedule = self.previous_schedule
+        else:
+            del self.scheduler.schedule
+        self.observing = enabled
+
+    def _owns_method(self):
+        current = getattr(self.scheduler, "schedule", None)
+        if self.observing:
+            return current is self.observer
+        if self.had_schedule != ("schedule" in vars(self.scheduler)):
+            return False
+        original = self.original_schedule
+        return current is original or (
+            getattr(original, "__self__", None) is self.scheduler
+            and getattr(current, "__self__", None) is self.scheduler
+            and getattr(original, "__func__", None) is not None
+            and original.__func__ is getattr(current, "__func__", None)
+        )
 
     def _validate(self, core, target: tuple[int, int, int]) -> str | None:
         active, tokens, threshold = target
@@ -263,7 +297,7 @@ class _LiveLimits:
         )
         if (
             scheduler is not self.scheduler
-            or getattr(scheduler, "schedule", None) is not self.observer
+            or not self._owns_method()
             or getattr(self.observer, "__code__", None) is not self.observer_code
             or getattr(self.observer, "__wrapped__", None) is not self.original_schedule
             or getattr(self.original_schedule, "__code__", None) is not self.original_code
@@ -284,8 +318,16 @@ class _LiveLimits:
         if payload == {"action": "status"}:
             return reply("OK", True)
         action = payload.get("action") if type(payload) is dict else None
+        if action == "end_verification" and os.getenv("ASCEND_HOTRELOAD_SESSION"):
+            if not drained:
+                return reply("NOT_DRAINED")
+            if not self.schedule_patch:
+                self._observe(False)
+            return reply("DONE", True)
         if action in ("schedule_plan", "schedule_apply", "schedule_restore"):
             from .live.schedule_patch import change
+            if action == "schedule_apply" and drained:
+                self._observe(True)
             return reply(*change(self, payload, drained))
         if action not in ("plan", "apply", "rollback", "reset_metrics"):
             return reply("INVALID_ACTION")
@@ -309,6 +351,7 @@ class _LiveLimits:
         if not drained:
             return reply("NOT_DRAINED")
         if action == "reset_metrics":
+            self._observe(True)
             self.metrics = _Metrics()
             return reply("RESET", True)
         if action == "rollback":
@@ -336,15 +379,19 @@ class _LiveLimits:
         return reply("ROLLED_BACK" if action == "rollback" else "COMMITTED", True)
 
 
-def _rsi_scheduler(core, payload: dict) -> dict:
+def _rsi_scheduler(core, payload: dict, *, group=False) -> dict:
     config = core.vllm_config
     parallel = config.parallel_config
+    paired = False
+    if group and core.scheduler.connector is not None:
+        from .managed.pd_transfer import supported
+        paired = supported(core)
     if (
-        parallel.data_parallel_size != 1
+        (parallel.data_parallel_size != 1 and not (group and os.getenv("ASCEND_HOTRELOAD_SESSION")))
         or parallel.pipeline_parallel_size != 1
         or getattr(parallel, "nnodes", 1) != 1
         or config.speculative_config is not None
-        or core.scheduler.connector is not None
+        or (core.scheduler.connector is not None and not paired)
         or core.scheduler.ec_connector is not None
     ):
         return {"ok": False, "code": "UNSUPPORTED_ENGINE", "drained": False}
@@ -362,6 +409,11 @@ def _install(core_class) -> None:
         return
     if hasattr(core_class, "rsi_scheduler"):
         raise RuntimeError("EngineCoreProc.rsi_scheduler is already registered")
+    if os.getenv("ASCEND_HOTRELOAD_SESSION"):
+        from .managed.collectives import utility
+        if hasattr(core_class, "rsi_group"):
+            raise RuntimeError("EngineCoreProc.rsi_group is already registered")
+        core_class.rsi_group = utility
     pause = core_class.pause_generation
 
     @wraps(pause)
@@ -377,6 +429,21 @@ def _install(core_class) -> None:
 
 
 def register() -> None:
+    if os.getenv("ASCEND_HOTRELOAD_SESSION"):
+        import logging
+        try:
+            from vllm import plugins
+            from .managed.endpoint import enable_default_loader
+            if "VLLM_PLUGINS" not in os.environ:
+                enable_default_loader(plugins)
+            from vllm.v1.engine.core import EngineCoreProc
+            _install(EngineCoreProc)
+            from .managed.worker_rpc import install
+            install()
+        except Exception:
+            os.environ["RSI_LIVE_SCHEDULER"] = "0"
+            logging.getLogger(__name__).exception("Unavailable reload adapter, preserving native service")
+        return
     if os.getenv("RSI_LIVE_SCHEDULER") == "1":
         from vllm.v1.engine.core import EngineCoreProc
 

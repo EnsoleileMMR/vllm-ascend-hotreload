@@ -1,5 +1,29 @@
 # vLLM-Ascend Hot Reload
 
+[中文架构与 Agent 操作指南](docs/ARCHITECTURE.zh-CN.md) · [托管部署与性能验证](docs/MANAGED.md)
+
+**独立控制器（实验功能）**　使用 `ascend-hotreload serve --name dev -- vllm serve ...` 保留原生业务端口，另开私有 Unix 套接字。通过 `--target dev` 执行计划、试验、正式提交和回滚。[使用方法、能力限制和事务语义](docs/MANAGED.md)
+
+托管模式按实际启动参数发现 API 和引擎。多 API 实例先统一暂停接入，由一个入口收齐每个 EngineCore 和 Worker 的回执。支持的变更由 `plan` 判定。在两张 Ascend 950DT 上实测了 Qwen4-35B-A3B 的单机 TP2、DP2 和 DP2 加专家并行。完整解码图下已验证三个模型方法、每卡 42 个对象一起重捕。跨机 P/D 和生产负载仍待验证。
+
+### 托管模式快速开始
+
+在推理镜像中安装插件。下列命令只为编辑复制 Python 源文件。启动前留在原工作目录，避免从编辑区导入模型代码。
+
+```bash
+python -m pip install -e . --no-deps --no-build-isolation
+ascend-hotreload init-workspace --dest /work/edits --package vllm_ascend --package vllm --json
+ascend-hotreload serve --name dev --workspace /work/edits -- vllm serve "$MODEL" "${NATIVE_ARGS[@]}"
+# 在另一个终端查看会话，修改 /work/edits 中的源码后生成计划
+ascend-hotreload list --json
+ascend-hotreload --target dev status --json
+ascend-hotreload --target dev plan --worktree /work/edits --json
+```
+
+示例中的 `NATIVE_ARGS` 是原有的 vLLM 启动参数数组。若已有独立 Git 仓库，可直接用作编辑区。只试已注册变体时可省略 `init-workspace` 和 `--workspace`。试运行、发布、性能门槛和回滚见[中文操作步骤](docs/ARCHITECTURE.zh-CN.md)。
+
+### 原有本地 HTTP 实验入口
+
 让已经加载到昇腾 NPU 的模型继续驻留，在运行中的 `vllm serve` 实例上测试一项变更，再恢复原实现。普通推理使用原有 OpenAI 接口，管理操作走同一个服务的本地 `/v1/rsi/*` 路由。
 
 [运行与 HTTP 接口](docs/LIVE.md) · [测评方法](docs/LIVE-BENCHMARK.md) · [实机结果与失败记录](docs/LIVE-RESULTS.md)

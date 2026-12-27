@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import wraps
 import hashlib
 import inspect
+import os
 import re
 
 
@@ -19,14 +20,39 @@ class Target:
         return getattr(self.owner, self.name)
 
     def describe(self):
-        return {"type": type(self.owner).__qualname__, "method": self.name,
+        info = {"type": type(self.owner).__qualname__, "method": self.name,
                 "in_model": self.in_model}
+        method = self.method
+        func = method.__func__ if inspect.ismethod(method) else method
+        if inspect.isfunction(func):
+            module, name = func.__module__, func.__qualname__
+            if (type(module) is str and type(name) is str and len(module) + len(name) <= 512
+                    and all(x.isidentifier() for x in (module + "." + name).split("."))):
+                info.update(module=module, qualname=name)
+                # Never return an installation path. Only suggest a repository
+                # path when it also matches the running function's source file.
+                path = module.replace(".", "/") + ".py"
+                if hasattr(func, "__wrapped__") and module == "vllm_ascend.worker.v2.model_runner":
+                    from ..managed.source import _definition
+                    try:
+                        func = _definition(method)
+                    except (ValueError, TypeError, AttributeError):
+                        return info
+                if (module.startswith(("vllm.", "vllm_ascend."))
+                        and func.__code__.co_filename.replace("\\", "/").endswith("/" + path)):
+                    info["source_path"] = path
+        return info
 
 
 def discover(runner):
     """A shared module is not a unique call site. Do not silently change all its aliases."""
     sites = {}
-    for name in ("sample", "sample_tokens"):
+    methods = ("sample", "sample_tokens")
+    if os.getenv("ASCEND_HOTRELOAD_SESSION"):
+        # These host methods drive a step outside graph capture. Keep lifecycle,
+        # buffer allocation and graph construction out of the editable set.
+        methods += ("prepare_inputs", "_prepare_inputs_impl", "execute_model")
+    for name in methods:
         if callable(getattr(runner, name, None)):
             sites["runner." + name] = Target(runner, name, False)
     model = runner.get_model()

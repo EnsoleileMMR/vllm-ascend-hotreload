@@ -11,9 +11,21 @@ class Plan:
     levels: tuple[str, ...]
     actions: tuple[str, ...]
     recapture: bool
+    targets: tuple[str, ...] = ()
 
     def to_dict(self):
-        return asdict(self)
+        result = asdict(self)
+        if self.targets:
+            result["targets"] = list(self.targets)
+        else:
+            result.pop("targets")
+        return result
+
+    def spec(self):
+        data = dict(kind=self.kind, site=self.site, variant=self.variant)
+        if self.targets:
+            data["targets"] = list(self.targets)
+        return data
 
 
 def classify(kind, site, variant, *, in_model, graphs, compiled=False):

@@ -1,6 +1,7 @@
 #include <ATen/ATen.h>
 #include <torch/csrc/utils/pybind.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/framework/utils/OpAdapter.h"
 extern "C" void enqueue_gain(void*,void*,uint32_t,void*);
 void apply(at::Tensor x,at::Tensor y) {
@@ -12,13 +13,24 @@ void apply(at::Tensor x,at::Tensor y) {
         x.size(0)>0 && x.size(0)<=2048 && x.sizes()==y.sizes() &&
         !x.is_alias_of(y) && !(uintptr_t(x.data_ptr())%32) && !(uintptr_t(y.data_ptr())%32),
         "expected disjoint aligned float32 [1..2048,4096]");
-    auto s=c10_npu::getCurrentNPUStream().stream();
+    const auto current = c10_npu::getCurrentNPUStream();
+    for (const auto& t : {x, y}) {
+        c10_npu::NPUCachingAllocator::recordStream(t.storage().data_ptr(), current);
+    }
+    void* xp = x.data_ptr();
+    void* yp = y.data_ptr();
+    const auto size = static_cast<uint32_t>(x.numel());
+    auto stream = current.stream();
     at_npu::native::OpCommand op;
     op.Name("RsiGain");
-    op.SetCustomHandler([=](){
-        enqueue_gain(x.data_ptr(),y.data_ptr(),uint32_t(x.numel()),s);
+    op.SetCustomHandler([xp, yp, size, stream]() {
+        enqueue_gain(xp, yp, size, stream);
         return 0;
     });
     op.Run();
 }
-PYBIND11_MODULE(EXTNAME,m) {m.def("apply_into",&apply);m.attr("abi")=1;m.attr("gain")=GAIN;}
+PYBIND11_MODULE(EXTNAME, m) {
+    m.def("apply_into", &apply, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.attr("abi") = 1;
+    m.attr("gain") = GAIN;
+}

@@ -29,7 +29,7 @@ class SchedulePatch(unittest.TestCase):
         for context in (
             patch.dict(os.environ, RSI_LIVE_STORE=str(self.scope["store"]), RSI_LIVE_PROFILE="cpu",
                        RSI_LIVE_PUBKEY_HEX=public, VLLM_SERVER_DEV_MODE="0"),
-            patch.object(packages, "_sources", set()),
+            patch.object(packages, "_sources", type(packages._sources)()),
             patch.dict(linecache.cache),
         ):
             context.start()

@@ -45,6 +45,27 @@ class Model(torch.nn.Module):
         return values
 
 
+class Block(torch.nn.Module):
+    def forward(self, x):
+        return x + self.offset
+
+
+class StackedModel(Model):
+    def __init__(self):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList(Block() for _ in range(3))
+        for index, block in enumerate(self.blocks):
+            block.offset = index
+        self.skip_zero = False
+
+    def forward(self):
+        values = super().forward()
+        for i, block in enumerate(self.blocks):
+            if i or not self.skip_zero:
+                values = block(values)
+        return values
+
+
 class Rank:
     def __init__(self, index, shapes):
         self.rank = index
@@ -140,6 +161,18 @@ class Client:
     async def generate(self, prompt, params, request_id):
         assert not self.paused and not self.gate.open
         self.calls["generate"] += 1
+        if getattr(params, "prompt_logprobs", None):
+            self.calls["teacher"] += 1
+            ids = prompt["prompt_token_ids"]
+            for rank in self.workers:
+                rank.step(0)
+            stage = self.workers[0].participant
+            drift = getattr(self, "teacher_drift", {}).get(stage.epoch, 0.0)
+            if drift is None:
+                raise ValueError("no prompt score data")
+            rows = [None] + [{t: NS(logprob=-i - 2.0 + drift)} for i, t in enumerate(ids[1:])]
+            yield NS(prompt_token_ids=ids, prompt_logprobs=rows, finished=True)
+            return
         if hasattr(self, "input_processor"):
             self.input_processor.assign_request_id(request_id)
         index = prompt["prompt_token_ids"][-1] - 195
@@ -152,8 +185,8 @@ class Client:
 
     async def collective_rpc(self, method, *, timeout, args):
         assert method == "live_reload_action"
-        action, data = args
-        if action not in ("plan", "sites", "status"):
+        action, data = args[:2]
+        if action not in ("plan", "sites", "status", "source_targets"):
             assert self.paused and not self.gate.open
         self.calls[action] += 1
         replies = []
@@ -163,6 +196,8 @@ class Client:
                 replies.append(dict(ok=True, rank=rank.rank, ms=rank.rank, **fields))
             except (RuntimeError, ValueError) as exc:
                 replies.append(dict(ok=False, rank=rank.rank, error=str(exc)))
+            if len(args) == 3:
+                replies[-1]["rsi_ack"] = dict(args[2])
         self.inject(action, replies)
         return replies[::-1]  # Arrival order must not define rank identity.
 
@@ -220,6 +255,506 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.gate.open)
         for action in ("apply", "rollback", "status"):
             self.assertEqual((await self.control.handle(action, {}))[0], 503)
+
+    async def test_trial_keeps_one_gate_and_a_stable_revision(self):
+        seen = []
+        self.client.inject = lambda action, _: seen.append((action, self.gate.open))
+        status, result = await self.control.handle("trial", self.body())
+        self.assertEqual((status, result["code"], result["epoch"]), (200, "TRIAL_RESTORED", 0))
+        self.assertTrue(result["baseline_restored"])
+        self.assertEqual(self.control.code_epoch, 2)
+        self.assertEqual(self.control.history, [])
+        self.assertEqual(self.client.calls["install"], 2)
+        self.assertFalse(any(opened for a, opened in seen if a in ("install", "commit", "probe", "scores")))
+        self.assertTrue((await self.control.handle("trial", self.body()))[1]["replayed"])
+        self.assertEqual(self.client.calls["install"], 2)
+        self.assert_clean()
+        self.assertEqual((await self.apply("publish"))[0], 200)
+
+    async def test_managed_trial_removes_instrumentation(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
+            self.create()
+            scheduler = self.client.engine_core.scheduler
+            original = scheduler.schedule
+            previous = "schedule" in vars(scheduler)
+            generate = self.client.generate
+
+            async def scheduled(*args, **kwargs):
+                scheduler.schedule(0, 1)
+                async for answer in generate(*args, **kwargs):
+                    yield answer
+
+            self.client.generate = scheduled
+            self.assertEqual((await self.control.handle("status", {}))[0], 200)
+            self.assertEqual(scheduler.schedule, original)
+            for rid, spec in (("graph", CODE), ("limits", LIMITS),
+                              ("scheduler", dict(CODE, site="engine.scheduler.schedule"))):
+                status, result = await self.control.handle("trial", self.body(rid, spec))
+                self.assertEqual((status, result["code"]), (200, "TRIAL_RESTORED"), str(result)[:350])
+                self.assertEqual(scheduler.schedule, original)
+                self.assertEqual("schedule" in vars(scheduler), previous)
+                self.assertTrue(all(w.participant.service_probe is None for w in self.client.workers))
+                self.assert_clean()
+
+    async def test_managed_independent_publications_are_lifo(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
+            self.create()
+            self.client.input_processor = NS(assign_request_id=lambda rid: rid)
+            api = dict(CODE, site="api.input_processor.assign_request_id")
+            self.assertEqual((await self.apply("one"))[0], 200)
+            self.assertEqual((await self.apply("same"))[0], 409)
+            self.assertEqual((await self.apply("two", api))[0], 200)
+            self.assertEqual((await self.control.handle("trial", self.body("tmp", LIMITS)))[0], 200)
+            self.assertEqual(self.control.epoch, 2)
+            self.assertEqual((await self.apply("three", LIMITS))[0], 200)
+            self.assertEqual((await self.undo("too-early", "one"))[0], 409)
+            for version in ("three", "two", "one"):
+                self.assertEqual((await self.undo("undo-" + version, version))[0], 200)
+            self.assertEqual(self.control.epoch, 6)
+            self.assert_clean()
+
+    async def test_unsupported_discovery_keeps_native_serving_available(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
+            self.create()
+            with patch.object(self.client, "collective_rpc", side_effect=ValueError("unknown graph manager")):
+                status, result = await self.control.handle("plan", CODE)
+            self.assertEqual((status, result["code"]), (409, "UNSUPPORTED"))
+            self.assertTrue(self.gate.open)
+            self.assertIsNone(self.control.quarantined)
+            self.assertFalse(self.client.paused)
+            self.assertEqual((await self.control.handle("plan", CODE))[0], 200)
+
+    async def test_worker_publications_preserve_parent_on_child_failure(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
+            self.create(shapes=())
+            for rank in self.client.workers:
+                runner = rank.model_runner
+                runner.sample = lambda x: x
+                rank.participant = worker.Participant(rank)
+                step = rank.step
+
+                def sample_step(index, step=step, runner=runner):
+                    step(runner.sample(index))
+
+                rank.step = sample_step
+            first = dict(CODE, site="runner.sample")
+            self.assertEqual((await self.apply("parent", first))[0], 200)
+            parent = self.control.active_digest
+            self.assertEqual((await self.apply("rejected-child", reject_rank=1))[0], 409)
+            self.assertEqual(self.control.active_digest, parent)
+            self.assertEqual((await self.control.handle("trial", self.body("preview")))[0], 200)
+            self.assertEqual(self.control.code_stack, [parent])
+            self.assertEqual((await self.apply("child"))[0], 200)
+            self.assertEqual(len(self.control.code_stack), 2)
+            self.assertEqual((await self.undo("undo-child", "child"))[0], 200)
+            self.assertEqual(self.control.code_stack, [parent])
+            self.assertEqual((await self.undo("undo-parent", "parent"))[0], 200)
+            self.assertEqual(self.control.code_stack, [])
+            self.assert_clean()
+
+    async def test_batch_is_one_revision_and_rolls_back_in_reverse(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
+            self.create()
+            self.client.input_processor = NS(assign_request_id=lambda rid: rid)
+            api = dict(CODE, site="api.input_processor.assign_request_id")
+            batch = {"kind": "batch", "changes": [CODE, api, LIMITS]}
+            status, preview = await self.control.handle("plan", batch)
+            self.assertEqual(status, 200, preview)
+            self.assertEqual(preview["plan"]["levels"], ["L0", "L2", "L4"])
+            self.assertEqual((await self.apply("limit", batch, max_level="L2"))[0], 409)
+            self.assertEqual(self.client.calls["pause"], 0)
+            status, receipt = await self.control.handle("trial", self.body("trial-all", batch))
+            self.assertEqual(status, 200, str(receipt)[:350])
+            self.assertEqual([step["kind"] for step in receipt["restoration"]["steps"]],
+                             ["scheduler", "python", "python"])
+            self.assertEqual(self.control.epoch, 0)
+            self.assert_clean()
+            self.assertEqual((await self.apply("publish-all", batch))[0], 200)
+            self.assertEqual(self.control.epoch, 1)
+            self.assertEqual(len(self.control.history), 1)
+            self.assertEqual((await self.undo("undo-all", "publish-all"))[0], 200)
+            self.assertEqual(self.control.epoch, 2)
+            self.assert_clean()
+
+    async def test_batch_second_failure_compensates_first(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
+            self.create(shapes=())
+            processor = NS(assign_request_id=lambda rid: rid)
+            self.client.input_processor = processor
+            original = processor.assign_request_id
+            api = dict(CODE, site="api.input_processor.assign_request_id")
+            wrong = dict(CODE, variant="zero_test")
+            batch = {"kind": "batch", "changes": [api, wrong]}
+            status, receipt = await self.apply("joint", batch)
+            self.assertEqual(status, 409, str(receipt)[:350])
+            self.assertEqual(len(receipt["compensation"]), 1)
+            self.assertIs(processor.assign_request_id, original)
+            self.assertEqual(self.control.epoch, 0)
+            self.assert_clean()
+
+    async def test_trial_refuses_before_pause_or_install(self):
+        self.gate.requests = 1
+        self.assertEqual((await self.control.handle("trial", self.body()))[0], 409)
+        self.gate.requests = 0
+        self.assertEqual((await self.control.handle("trial", self.body("low", max_level="L0")))[0], 409)
+        self.assertEqual(self.client.calls["pause"], 0)
+        self.assertEqual(self.client.calls["install"], 0)
+        self.assert_clean()
+
+    async def test_prefix_cache_is_reset_only_inside_the_fence(self):
+        self.client.vllm_config.cache_config.enable_prefix_caching = True
+        marks = []
+
+        async def reset_prefix_cache(reset_running_requests, reset_connector):
+            self.assertFalse(reset_running_requests or reset_connector)
+            self.assertTrue(self.client.paused)
+            self.assertFalse(self.gate.open)
+            marks.append(self.client.calls["install"])
+            return True
+
+        self.client.reset_prefix_cache = reset_prefix_cache
+        await self.control.handle("status", {})
+        await self.control.handle("plan", CODE)
+        self.assertFalse(marks)
+        status, answer = await self.control.handle("trial", self.body())
+        self.assertEqual(status, 200, str(answer)[:400])
+        self.assertTrue(answer["prefix_cache_invalidated"])
+        self.assertTrue({0, 1, 2}.issubset(marks))
+        self.assert_clean()
+        self.client.reset_prefix_cache = AsyncMock(return_value=False)
+        status, _ = await self.control.handle("trial", self.body("blocked"))
+        self.assertEqual(status, 409)
+        self.assert_clean()
+        self.client.reset_prefix_cache = AsyncMock(side_effect=[True, False])
+        await self.assert_closed(await self.control.handle("trial", self.body("inconsistent")))
+
+    async def test_worktree_plan_is_frozen_and_executes_on_both_ranks(self):
+        from tests.test_worktree import new_checkout
+        from vllm_ascend_hotreload.managed.controller import Controller as Deployment
+        from vllm_ascend_hotreload.managed.source import Workspace
+        from vllm_ascend_hotreload.managed.endpoint import ManagedEndpoint
+        root, repo, path, original = new_checkout(self, Model)
+        env = {"ASCEND_HOTRELOAD_SESSION": str(root)}
+        source = Workspace(repo, root, env)
+        with patch.dict(os.environ, env):
+            self.create()
+            endpoint = ManagedEndpoint()
+            endpoint.control = self.control
+            endpoint.info = {"topology": {"tp": 2}, "features": {}, "restrictions": []}
+            endpoint.instance = self.control.instance
+            deployment = Deployment(root, source)
+
+            async def discover():
+                return [(None, await endpoint.handle({"action": "snapshot"}))]
+
+            async def request(path, state, action, body):
+                return await endpoint.handle({"action": action, "instance": state["instance"], "body": body})
+
+            deployment.discover, deployment.request = discover, request
+            msg = {"action": "plan", "worktree": str(repo)}
+            self.assertEqual((await deployment.handle(msg))["code"], "NOOP")
+            path.write_text(original.replace("3.0])", "3.0]).clone()"), encoding="utf8")
+            result = await deployment.handle(msg)
+            self.assertEqual(result["code"], "PLANNED", result)
+            self.assertEqual(result["spec"]["site"], "model.forward")
+            self.assertEqual(result["source"]["qualname"], "Model.forward")
+            path.write_text(original.replace("3.0])", "99.0])"), encoding="utf8")
+            trial = await deployment.handle({"action": "trial", "plan_id": result["plan_id"], "request_id": "x"})
+            self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:500])
+            self.assertEqual(trial["revision"], 0)
+            self.assertEqual(len(trial["evidence"]["workers"]), 2)
+            self.assert_clean()
+            bad = await deployment.handle({**msg, "action": "trial", "request_id": "wrong"})
+            self.assertEqual(bad["code"], "REJECTED", str(bad)[:500])
+            self.assertIn("restored", bad["evidence"])
+            self.assert_clean()
+            kept = await deployment.handle({"action": "apply", "trial_id": "x", "request_id": "keep"})
+            self.assertEqual((kept["code"], kept["revision"]), ("COMMITTED", 1))
+            self.assert_clean(active=True)
+            undo = await deployment.handle({"action": "rollback", "request_id": "undo", "to": 0})
+            self.assertEqual((undo["code"], undo["revision"]), ("ROLLED_BACK", 2))
+            self.assert_clean()
+
+    async def _group_plan(self, shapes, *, ref=None):
+        from tests.test_worktree import new_checkout
+        from vllm_ascend_hotreload.managed.controller import Controller as Deployment
+        from vllm_ascend_hotreload.managed.source import Workspace
+        from vllm_ascend_hotreload.managed.endpoint import ManagedEndpoint
+        root, repo, path, original = new_checkout(self, Block)
+        env = {"ASCEND_HOTRELOAD_SESSION": str(root)}
+        source = Workspace(repo, root, env)
+        running = patch.dict(os.environ, env)
+        running.start()
+        self.addCleanup(running.stop)
+        with patch(__name__ + ".Model", StackedModel):
+            self.create(shapes)
+        endpoint = ManagedEndpoint()
+        endpoint.control = self.control
+        endpoint.info = {"topology": {"tp": 2}, "features": {}, "restrictions": []}
+        endpoint.instance = self.control.instance
+        deployment = Deployment(root, source)
+
+        async def discover():
+            return [(None, await endpoint.handle({"action": "snapshot"}))]
+
+        async def request(path, state, action, body):
+            return await endpoint.handle({"action": action, "instance": state["instance"], "body": body})
+
+        deployment.discover, deployment.request = discover, request
+        msg = {"action": "plan", "worktree": str(repo)}
+        path.write_text(original.replace("x + self.offset", "x.clone() + self.offset"), encoding="utf8")
+        ambiguous = await deployment.handle(msg)
+        self.assertEqual(ambiguous["code"], "AMBIGUOUS_OWNER", ambiguous)
+        gate = {"logprob_ref": ref} if ref is not None else {}
+        result = await deployment.handle({**msg, "all_matches": True, **gate})
+        self.assertEqual(result["code"], "PLANNED", str(result)[:500])
+        self.assertEqual(result["spec"]["targets"], [f"model.blocks.{i}.forward" for i in range(3)])
+        self.assertEqual(ambiguous["matches"], result["spec"]["targets"])
+        self.assertEqual(result["runtime"]["targets"], result["spec"]["targets"])
+        return deployment, result
+
+    async def test_group_uses_each_original_receiver_and_one_graph_capture(self):
+        deployment, plan = await self._group_plan((1, 2))
+        trial = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "probe"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:500])
+        self.assert_clean()
+        kept = await deployment.handle({"action": "apply", "trial_id": "probe", "request_id": "commit"})
+        self.assertEqual(kept["code"], "COMMITTED", str(kept)[:500])
+        for rank in self.client.workers:
+            self.assertEqual(rank.participant.graphs.rebuilds, 3)
+            self.assertEqual(rank.participant.active.stats()["member_captures"], [2, 2, 2])
+            self.assertEqual(rank.participant.recordings, {"1": 3, "2": 3})
+            self.assertTrue(all("forward" in vars(block) for block in rank.model_runner.model.blocks))
+        status, data = await self.control.handle("plan", dict(kind="python", site="model.blocks.1.forward",
+                                                              variant="observe"))
+        self.assertNotEqual(status, 200)
+        self.assertIn("already published", data["reason"])
+        undo = await deployment.handle({"action": "rollback", "to": 0, "request_id": "undo"})
+        self.assertEqual(undo["code"], "ROLLED_BACK", str(undo)[:500])
+        for rank in self.client.workers:
+            self.assertEqual(rank.participant.graphs.rebuilds, 4)
+            self.assertFalse(any("forward" in vars(block) for block in rank.model_runner.model.blocks))
+        self.assert_clean()
+
+    async def test_managed_larger_capture_plan_verifies_every_shape(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="managed"):
+            self.create(tuple(range(1, 19)))
+            s = self.client.engine_core.scheduler
+            s.scheduler_config.max_num_seqs = s.max_num_active_reqs = 24
+            status, result = await self.control.handle("trial", self.body())
+            self.assertEqual((status, result["code"]), (200, "TRIAL_RESTORED"), str(result)[:500])
+            for replay in result["after"]["replay"]:
+                self.assertTrue(all(replay[str(i)] > 0 for i in range(1, 19)))
+            self.assert_clean()
+
+    def test_prompt_wave_uses_the_real_step_budget(self):
+        c = self.control
+        c.managed = True
+        c.scheduler_state = {"max_num_active_reqs": 512, "max_num_scheduled_tokens": 1024}
+        transaction._check_shapes(c, [1, 256, 512], c.scheduler_state)
+        prompts = transaction._prompts(c, 512)
+        self.assertEqual(sum(map(len, prompts)), 1024)
+        self.assertEqual(len({row[-1] for row in prompts}), 512)
+        c.scheduler_state["max_num_scheduled_tokens"] = 256
+        with self.assertRaisesRegex(transaction.Refused, "256-sequence"):
+            transaction._check_shapes(c, [1, 512], c.scheduler_state)
+        c.managed = False
+        with self.assertRaisesRegex(transaction.Refused, "16-sequence"):
+            transaction._check_shapes(c, [1, 32], c.scheduler_state)
+
+    async def test_group_rejects_one_skipped_layer_even_when_eager_output_matches(self):
+        deployment, plan = await self._group_plan(())
+        self.client.workers[1].model_runner.model.skip_zero = True
+        trial = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "probe"})
+        self.assertEqual(trial["code"], "REJECTED", str(trial)[:500])
+        self.assertIn("member not reached", trial["evidence"]["reason"])
+        self.assertIn("first=model.blocks.0.forward", trial["evidence"]["reason"])
+        self.assertEqual(trial["evidence"]["failure_at"]["first_error"]["step"], "verify_candidate")
+        self.assert_clean()
+        self.client.workers[1].model_runner.model.skip_zero = False
+        again = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "again"})
+        self.assertEqual(again["code"], "TRIAL_RESTORED", str(again)[:500])
+        self.assert_clean()
+
+    async def test_group_checks_each_capture_bucket_and_restores_after_failure(self):
+        deployment, plan = await self._group_plan((1, 2))
+        rank = self.client.workers[1]
+        manager = rank.model_runner.cudagraph_manager
+        manager._capture_stream = lambda desc: setattr(rank.model_runner.model, "skip_zero", desc.num_tokens == 2)
+        trial = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "probe"})
+        self.assertEqual(trial["code"], "REJECTED", str(trial)[:500])
+        self.assertIn("recording evidence", trial["evidence"]["reason"])
+        self.assertIn("shape=2, missed=1, first=model.blocks.0.forward", trial["evidence"]["reason"])
+        self.assertEqual(trial["evidence"]["failure_at"]["first_error"]["step"], "rebuild")
+        self.assert_clean()
+        for rank in self.client.workers:
+            self.assertFalse(any("forward" in vars(block) for block in rank.model_runner.model.blocks))
+
+    async def test_group_frozen_plan_refuses_an_added_receiver_on_one_rank(self):
+        deployment, plan = await self._group_plan(())
+        group = self.client.workers[0].model_runner.model.blocks
+        extra = Block()
+        extra.offset = 0
+        group.append(extra)
+        trial = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "probe"})
+        self.assertEqual(trial["code"], "REJECTED", str(trial)[:500])
+        self.assertIn("receivers changed", trial["evidence"]["reason"])
+        self.assertEqual(self.client.calls["install"], 0)
+        self.assert_clean()
+
+    async def test_group_partial_install_restores_already_bound_members_on_all_ranks(self):
+        deployment, plan = await self._group_plan(())
+        bad = self.client.workers[1].model_runner.model.blocks[1]
+        original = worker.Binding.install
+
+        def fail_at_second_member(binding):
+            if binding.target.owner is bad and binding.target.name == "forward":
+                raise ValueError("cannot install second layer")
+            original(binding)
+
+        with patch.object(worker.Binding, "install", fail_at_second_member):
+            trial = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "probe"})
+        self.assertEqual(trial["code"], "REJECTED", str(trial)[:500])
+        self.assertIn("second layer", trial["evidence"]["reason"])
+        self.assert_clean()
+        for rank in self.client.workers:
+            self.assertFalse(any("forward" in vars(block) for block in rank.model_runner.model.blocks))
+
+    async def test_group_lost_scope_on_every_rank_cannot_count_as_success(self):
+        deployment, plan = await self._group_plan(())
+
+        def forget_targets(action, replies):
+            if action == "prepare":
+                for rank in replies:
+                    rank["plan"].pop("targets")
+
+        self.client.inject = forget_targets
+        trial = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "probe"})
+        self.assertEqual(trial["code"], "REJECTED", str(trial)[:500])
+        self.assertIn("different change scope", trial["evidence"]["reason"])
+        self.assertEqual(self.client.calls["install"], 0)
+        self.assert_clean()
+
+    async def test_teacher_reference_is_frozen_through_trial_publish_and_rollback(self):
+        from tests.test_reference import reference
+        ref = reference()
+        deployment, plan = await self._group_plan((1, 2), ref=ref)
+        self.assertEqual(self.client.calls["teacher"], 0)
+        self.assertEqual(plan["logprob_ref"], ref)
+        ref["logprobs"][0] = -99.0
+        request = {"action": "trial", "request_id": "probe", "plan_id": plan["plan_id"]}
+        self.assertEqual((await deployment.handle({**request, "logprob_ref": ref}))["code"], "INVALID_FIELDS")
+        trial = await deployment.handle(request)
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:500])
+        self.assertEqual(set(trial["evidence"]["logprob"]), {"before", "candidate", "restored"})
+        kept = await deployment.handle({"action": "apply", "trial_id": "probe", "request_id": "publish"})
+        self.assertEqual(kept["code"], "COMMITTED", str(kept)[:500])
+        self.assertEqual(set(kept["evidence"]["logprob"]), {"before", "candidate"})
+        restored = await deployment.handle({"action": "rollback", "request_id": "undo", "to": 0})
+        self.assertEqual(restored["code"], "ROLLED_BACK", str(restored)[:500])
+        self.assertEqual(set(restored["evidence"]["logprob"]), {"restored"})
+        self.assertEqual(self.client.calls["teacher"], 12)
+        self.assert_clean()
+
+    async def test_teacher_gate_reverts_a_published_candidate_before_admission(self):
+        from tests.test_reference import reference
+        deployment, plan = await self._group_plan((), ref=reference())
+        self.client.teacher_drift = {1: 0.0625}
+        result = await deployment.handle({"action": "apply", "plan_id": plan["plan_id"], "request_id": "publish"})
+        self.assertEqual(result["code"], "REJECTED", str(result)[:500])
+        proof = result["evidence"]
+        self.assertIn("candidate probabilities", proof["reason"])
+        self.assertFalse(proof["logprob"]["candidate"]["passed"])
+        self.assertTrue(proof["logprob"]["restored"]["passed"])
+        self.assertTrue(proof["baseline_restored"])
+        self.assertEqual((self.control.history, self.control.epoch, self.control.code_epoch), ([], 0, 2))
+        self.assert_clean()
+
+    async def test_teacher_baseline_failure_does_not_install(self):
+        from tests.test_reference import reference
+        deployment, plan = await self._group_plan((), ref=reference())
+        self.client.teacher_drift = {0: 1.0}
+        result = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "trial"})
+        self.assertEqual(result["code"], "REJECTED", str(result)[:500])
+        self.assertIn("baseline probabilities", result["evidence"]["reason"])
+        self.assertEqual(self.client.calls["install"], 0)
+        self.assert_clean()
+
+    async def test_teacher_missing_candidate_probabilities_restore_if_drained(self):
+        from tests.test_reference import reference
+        deployment, plan = await self._group_plan((), ref=reference())
+        self.client.teacher_drift = {1: None}
+        result = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "trial"})
+        self.assertEqual(result["code"], "REJECTED", str(result)[:500])
+        self.assertIn("candidate probabilities", result["evidence"]["reason"])
+        self.assertTrue(result["evidence"]["baseline_restored"])
+        self.assert_clean()
+
+    async def test_teacher_restoration_drift_never_reopens_admission(self):
+        from tests.test_reference import reference
+        deployment, plan = await self._group_plan((), ref=reference())
+        self.client.teacher_drift = {2: -0.5}
+        result = await deployment.handle({"action": "trial", "plan_id": plan["plan_id"], "request_id": "trial"})
+        self.assertEqual(result["code"], "RECOVERY_REQUIRED", str(result)[:500])
+        self.assertFalse(self.gate.open)
+        self.assertIn("restored probabilities", self.control.quarantined)
+        self.assertEqual((await deployment.handle({"action": "status"}))["code"], "RECOVERY_REQUIRED")
+
+    async def test_failed_trial_restoration_never_serves_candidate(self):
+        def refuse_restore(action, replies):
+            if action == "prepare" and self.client.calls["prepare"] == 2:
+                replies[0].update(ok=False, error="restore refused")
+
+        self.client.inject = refuse_restore
+        await self.assert_closed(await self.control.handle("trial", self.body()))
+
+    async def test_timing_only_in_trial_and_no_instrumented_tokens(self):
+        original = self.client.generate
+        measured = []
+
+        async def generate(prompt, params, request_id):
+            if request_id.startswith("rsi-measure-"):
+                self.assertFalse(self.gate.open)
+                self.assertFalse(self.client.paused)
+                self.assertFalse(any(w.participant.observer for w in self.client.workers))
+                measured.append(self.client.calls["install"])
+                for n in range(1, params.max_tokens + 1):
+                    yield NS(finished=n == params.max_tokens, outputs=[NS(token_ids=[4]*n)])
+            else:
+                async for item in original(prompt, params, request_id):
+                    yield item
+
+        self.client.generate = generate
+        self.assertEqual((await self.apply("bad", benchmark=3))[0], 409)
+        status, answer = await self.control.handle("trial", self.body(benchmark=3))
+        self.assertEqual(status, 200, str(answer)[:400])
+        self.assertEqual(measured, [0]*4 + [1]*4 + [2]*4)
+        self.assertTrue(answer["benchmark"]["output_match"])
+        self.assertEqual(len(answer["benchmark"]["candidate"]["samples"]), 3)
+        self.assert_clean()
+
+    async def test_benchmark_rejects_wrong_output_after_proven_undo(self):
+        from tests.test_evaluator import run
+        with patch("vllm_ascend_hotreload.managed.evaluator.measure",
+                   side_effect=[run(5), run(15, output="wrong"), run(5)]):
+            status, answer = await self.control.handle("trial", self.body(benchmark=3))
+        self.assertEqual((status, answer["code"]), (409, "REJECTED"))
+        self.assertTrue(answer["baseline_restored"])
+        self.assert_clean()
+
+    async def test_benchmark_restoration_drift_is_quarantined(self):
+        from tests.test_evaluator import run
+        with patch("vllm_ascend_hotreload.managed.evaluator.measure",
+                   side_effect=[run(5), run(15), run(5, output="drift")]):
+            await self.assert_closed(await self.control.handle("trial", self.body(benchmark=3)))
+
+    async def test_status_does_not_arm_replay_or_synchronize(self):
+        originals = [rank.model_runner.cudagraph_manager.run_fullgraph for rank in self.client.workers]
+        with patch.object(torch.npu, "synchronize", side_effect=AssertionError("unwanted device sync")):
+            self.assertEqual((await self.control.handle("status", {}))[0], 200)
+        self.assertEqual((await self.control.handle("trial", self.body()))[0], 200)
+        for rank, original in zip(self.client.workers, originals):
+            self.assertIs(rank.model_runner.cudagraph_manager.run_fullgraph, original)
 
     async def test_graph_round_trip_idempotence_and_ownership(self):
         status, preview = await self.control.handle("plan", CODE)
@@ -635,9 +1170,15 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.assert_clean()
 
     async def test_limits_precision_mismatch_requires_restoration(self):
-        self.limits_probe.side_effect = [reference("A"), reference("wrong-B"), reference("A")]
+        baseline = dict(reference("A"), tokens=[["a" * 64, "b" * 64]])
+        altered = dict(reference("wrong-B"), tokens=[["a" * 64, "c" * 64]])
+        self.limits_probe.side_effect = [baseline, altered, baseline]
         status, result = await self.apply(spec=LIMITS)
         self.assertEqual((status, result["code"]), (409, "REJECTED"))
+        self.assertEqual(result["limit_difference"], {
+            "baseline": "pre_change", "code": "TOKENS_CHANGED", "compared_requests": 2,
+            "changed_token_sequences": 1, "examples": [{"wave": 0, "dp": 0, "request": 1}],
+        })
         self.assertEqual(self.control.epoch, 0)
         current = self.client.engine_core.rsi_scheduler({"action": "status"})
         self.assertEqual((current["max_num_active_reqs"], current["max_num_scheduled_tokens"]), (8, 2048))
@@ -676,8 +1217,46 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             if success:
                 self.assertEqual(receipt["policy"], "approved-cold-target")
                 self.assertFalse(receipt["matches_reference"])
+                self.assertEqual(receipt["limit_difference"]["code"], "UNCLASSIFIED")
                 self.assertEqual((await self.control.handle("reference", {"prior": prior}))[0], 409)
                 self.assertEqual((await self.undo())[0], 200)
+            self.assert_clean()
+
+    async def test_managed_cold_limit_evidence_is_fenced_and_repeatable(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/private", RSI_LIVE_LIMITS_PROFILE="stock-A"):
+            self.create()
+            operation = self.body("cal", {"prior": {"max_num_active_reqs": 4, "max_num_scheduled_tokens": 2048}},
+                                  on_busy="refuse")
+            status, result = await self.control.handle("limits-reference", operation)
+            self.assertEqual(status, 200, str(result)[:300])
+            self.assertEqual((result["code"], result["epoch"], result["request_id"]), ("REFERENCE", 0, "cal"))
+            self.assertEqual(result["evidence"]["deployment"], "stock-A")
+            self.assertEqual(self.limits_probe.await_count, 2)
+            _, replay = await self.control.handle("limits-reference", operation)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(self.limits_probe.await_count, 2)
+            self.assertFalse(self.control.history)
+            self.assert_clean()
+
+    async def test_managed_cold_limits_reject_busy_unstable_and_preapproved_runs(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/private", RSI_LIVE_LIMITS_PROFILE="stock-A"):
+            self.create()
+            spec = {"prior": {"max_num_active_reqs": 4, "max_num_scheduled_tokens": 2048}}
+            self.control.limit_pins = {"a" * 64}
+            self.assertEqual((await self.control.handle("limits-reference", self.body("pin", spec)))[0], 409)
+            self.control.limit_pins = set()
+            self.client.get_num_unfinished_requests = lambda: 1
+            attempt = self.body("busy-cal", spec, on_busy="refuse")
+            status, result = await self.control.handle("limits-reference", attempt)
+            self.assertEqual(status, 409)
+            self.assertIn("BUSY", result["reason"])
+            self.assertEqual(self.client.calls["pause"], 0)
+            self.client.get_num_unfinished_requests = lambda: 0
+            self.limits_probe.side_effect = [reference("one"), reference("two")]
+            status, result = await self.control.handle("limits-reference", self.body("different", spec))
+            self.assertEqual(status, 409, str(result)[:240])
+            self.assertNotIn("pin", result)
+            self.assertIn("unstable", result["reason"])
             self.assert_clean()
 
     async def test_foreign_scheduler_rollback_during_verification_is_fatal(self):
@@ -879,6 +1458,37 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             result = await update
         self.assertEqual(result[0], 200)
         self.assert_clean(active=True)
+
+    async def test_managed_single_core_rejects_old_call_id_at_commit(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/isolated"):
+            self.create()
+            acks = []
+
+            def replay(action, rows):
+                if action == "prepare":
+                    acks.append(rows[0]["rsi_ack"].copy())
+                if action == "commit":
+                    rows[1]["rsi_ack"] = acks[0]
+
+            self.client.inject = replay
+            await self.assert_closed(await self.apply())
+            self.assertIn("late Worker acknowledgment", self.control.quarantined)
+
+    async def test_managed_checkpoint_owner_cannot_be_resumed_by_reload(self):
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/isolated"):
+            self.create()
+            self.client.checkpoint_state = AsyncMock(return_value=("prepared", None))
+            self.client.is_sleeping = AsyncMock(return_value=False)
+            for operation in ("sites", "plan"):
+                _, response = await self.control.handle(operation, CODE if operation == "plan" else {})
+                self.assertEqual(response["code"], "BUSY")
+            self.assertFalse(self.client.calls)
+            self.client.checkpoint_state.return_value = ("running", None)
+            self.assertEqual((await self.control.handle("plan", CODE))[0], 200)
+            self.client.is_sleeping.return_value = True
+            self.assertEqual((await self.apply("sleeping"))[1]["code"], "REJECTED")
+            self.assertEqual((self.client.calls["resume"], self.client.calls["pause"]), (0, 0))
+            self.assert_clean()
 
     async def test_disconnected_stream_releases_admission_count(self):
         async def stream(scope, receive, send):

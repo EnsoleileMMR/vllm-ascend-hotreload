@@ -150,6 +150,8 @@ class KernelPatch:
         self._probe_binaries = Counter()
         self._worker_probe = None
         self._unidentified = 0
+        self.edited_symbol = None
+        self.rebuilt_chain = ()
         self.prepare_ms = 0.0
         slots = set()
         for target in targets:
@@ -259,10 +261,14 @@ class KernelPatch:
 
     @property
     def calls(self):
+        if self.edited_symbol is not None:
+            return self._calls[self.edited_symbol]
         return sum(self._calls.values())
 
     @property
     def capture_calls(self):
+        if self.edited_symbol is not None:
+            return self._captures[self.edited_symbol]
         return sum(self._captures.values())
 
     def stats(self) -> dict:
@@ -276,7 +282,9 @@ class KernelPatch:
             "intact": intact,
             "current": self.installed and intact,
             "calls": self.calls,
-            "capture_calls": sum(self._captures.values()),
+            "capture_calls": self.capture_calls,
+            "edited_symbol": self.edited_symbol,
+            "rebuilt_chain": list(self.rebuilt_chain),
             "launches": dict(self._calls),
             "recorded_launches": dict(self._captures),
             "not_observed": sorted(set(self._launchers) - set(self._calls)),
@@ -321,6 +329,11 @@ def prepare_signed(site: str, variant: str, proposal: KernelPatch) -> KernelPatc
         launches.append(replace(target, invoke=launcher.target.invoke))
     digest = sha256((variant + ":" + proposal.digest).encode()).hexdigest()
     managed = KernelPatch(site, variant, launches, digest, capture)
+    if proposal.edited_symbol is not None:
+        if proposal.edited_symbol not in entry.kernels or sum(proposal._calls.values()):
+            raise ValueError("invalid edited symbol or unverified proposal dispatch")
+        managed.edited_symbol = proposal.edited_symbol
+        managed.rebuilt_chain = proposal.rebuilt_chain
 
     def slots(patch):
         return Counter((id(mod), name, id(old), new.target.symbol) for mod, name, old, new in patch._bindings)

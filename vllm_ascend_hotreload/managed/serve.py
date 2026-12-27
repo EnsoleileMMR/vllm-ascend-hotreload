@@ -1,0 +1,102 @@
+"""Launch a native vLLM child with optional, local-only management."""
+
+import asyncio
+from contextlib import contextmanager, nullcontext
+import os
+import signal
+import sys
+import tempfile
+
+from .controller import Controller
+from .ipc import CONTROL, MANAGED, directory, listen
+from .profile import EXTENSION
+from .worker_rpc import WRAPPER_ENV
+
+
+def invocation(native, session, environ):
+    if len(native) < 2 or os.path.basename(native[0]) != "vllm" or native[1] != "serve":
+        raise ValueError("expected -- vllm serve MODEL [native options]")
+    cmd = list(native)
+    # A config file can contain its own extension. Do not silently override it.
+    flags = {arg.split("=", 1)[0].replace("_", "-") for arg in native[2:]}
+    env = dict(environ)
+    env.pop(WRAPPER_ENV, None)
+    if flags.intersection({"--worker-extension-cls", "--config", "-c"}) or "--" in native:
+        env[WRAPPER_ENV] = "1"
+    else:
+        cmd.extend(["--worker-extension-cls", EXTENSION])
+    if "VLLM_PLUGINS" in env:
+        plugins = env["VLLM_PLUGINS"].split(",")
+        if "ascend_hotreload" not in plugins:
+            env["VLLM_PLUGINS"] = ",".join([x for x in plugins if x] + ["ascend_hotreload"])
+    env.update({MANAGED: str(session), "RSI_LIVE_JOURNAL_DIR": str(session), "RSI_LIVE_SCHEDULER": "1"})
+    return cmd, env
+
+
+@contextmanager
+def claim(root):
+    import fcntl
+    with (root / "owner.lock").open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("a controller already owns this name") from exc
+        yield
+
+
+async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue_capacity=256, queue_timeout=90,
+                pd_peer=None, limits_profile=None, limits_pins=()):
+    if not 0 <= queue_capacity <= 65536 or not 1 <= queue_timeout <= 3600:
+        raise ValueError("queue capacity must be 0–65536 and timeout must be 1–3600 seconds")
+    root = directory(name, create=True)
+    with claim(root):
+        from pathlib import Path
+        session = Path(tempfile.mkdtemp(prefix="s-", dir=root))
+        if len(os.fsencode(session / "api-2147483647.sock")) >= 108:
+            raise ValueError("use a shorter ASCEND_HOTRELOAD_HOME or deployment name")
+        cmd, env = invocation(native, session, os.environ)
+        from ..live.reference import configure
+        configure(env, limits_profile, limits_pins)
+        env.update(ASCEND_HOTRELOAD_QUEUE_CAPACITY=str(queue_capacity),
+                   ASCEND_HOTRELOAD_QUEUE_TIMEOUT=str(queue_timeout))
+        source = None
+        if workspace:
+            from .source import Workspace
+            source = Workspace(workspace, session, env)
+        from .pd_transfer import PEER_ENV
+        env.pop(PEER_ENV, None)
+        if pd_peer:
+            if pd_peer == name:
+                raise ValueError("the P/D peer must be another deployment")
+            env[PEER_ENV] = pd_peer
+        control = Controller(session, source, pd_peer=pd_peer)
+        admin = nullcontext()
+        if enable_reconfigure:
+            from .admin import listener
+            admin = listener(root, control, env)
+            print(f"Admin Unix socket {root / 'admin.sock'}", file=sys.stderr)
+        server = await listen(root / CONTROL, control.handle)
+        async with server, admin:
+            proc = await asyncio.create_subprocess_exec(*cmd, env=env, start_new_session=True)
+            print(f"Hot reload controller {name!r}, native pid {proc.pid}, receipts {session}",
+                  file=sys.stderr, flush=True)
+
+            def forward(sig):
+                if proc.returncode is None:
+                    try:
+                        proc.send_signal(sig)
+                    except ProcessLookupError:
+                        pass
+
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                loop.add_signal_handler(sig, forward, sig)
+            try:
+                code = await proc.wait()
+                return 128 - code if code < 0 else code
+            finally:
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    loop.remove_signal_handler(sig)
+                if proc.returncode is None:
+                    forward(signal.SIGTERM)
+                    await proc.wait()

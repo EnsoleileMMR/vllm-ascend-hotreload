@@ -28,36 +28,93 @@ def read_token():
 class Gate:
     """ASGI call lifetime includes streaming and client disconnect handling."""
 
-    def __init__(self):
-        self.open = True
+    def __init__(self, capacity=0, timeout=90):
+        self._open = True
+        self._failed = False
+        self._resume = asyncio.Event()
+        self.capacity, self.timeout = capacity, timeout
+        self.waiting = self.held = self.expired = 0
         self.requests = 0
         self.idle = asyncio.Event()
         self.idle.set()
         self.rejected = 0
 
+    @property
+    def open(self):
+        return self._open
+
+    @open.setter
+    def open(self, value):
+        self._open = value and not self._failed
+        if self._open or self._failed:
+            self._resume.set()
+        else:
+            self._resume.clear()
+
+    def quarantine(self):
+        self._failed = True
+        self.open = False
+
+    def snapshot(self):
+        return {"capacity": self.capacity, "timeout_s": self.timeout, "waiting": self.waiting,
+                "held": self.held, "expired": self.expired, "rejected": self.rejected,
+                "open": self.open, "quarantined": self._failed}
+
+    async def wait_for_admission(self):
+        # This path only runs for arrivals during a transition. Do not consume
+        # the ASGI receive channel or count a waiter as an in-flight stream.
+        if self._failed or self.waiting >= self.capacity:
+            return False
+        self.held += 1
+        self.waiting += 1
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + self.timeout
+        try:
+            # A second fence may have started before a woken task ran.
+            while not self.open and not self._failed:
+                await asyncio.wait_for(self._resume.wait(), deadline - clock())
+            return self.open
+        except asyncio.TimeoutError:
+            self.expired += 1
+            return False
+        finally:
+            self.waiting -= 1
+
 
 class Admission:
-    def __init__(self, app, gate):
+    def __init__(self, app, gate, exempt_management=True):
         self.app, self.gate = app, gate
+        self.exempt_management = exempt_management
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "lifespan" or scope.get("path", "").startswith(ROOT + "/"):
+        if scope["type"] == "lifespan" or (
+            self.exempt_management and scope.get("path", "").startswith(ROOT + "/")
+        ):
             return await self.app(scope, receive, send)
         g = self.gate
-        if not g.open:
+        if not g.open and (scope["type"] != "http" or not await g.wait_for_admission()):
             g.rejected += 1
             if scope["type"] == "websocket":
                 return await send({"type": "websocket.close", "code": 1013})
-            return await JSONResponse({"error": "engine unavailable during reload"}, 503,
+            return await JSONResponse({"error": "engine unavailable during reload", "code": "engine_paused"}, 503,
                                       headers={"Retry-After": "1"})(scope, receive, send)
         g.requests += 1
-        g.idle.clear()
+        if g.requests == 1:
+            g.idle.clear()
         try:
             await self.app(scope, receive, send)
         finally:
             g.requests -= 1
             if not g.requests:
                 g.idle.set()
+
+
+def endpoint_factory():
+    from ..managed.ipc import MANAGED
+    if os.getenv(MANAGED):
+        from ..managed.endpoint import ManagedEndpoint
+        return ManagedEndpoint()
+    return LivePlugin()
 
 
 class LivePlugin:
@@ -79,7 +136,7 @@ class LivePlugin:
                     raise HTTPException(404)
                 body = dict(request.query_params)
             else:
-                if action not in ("plan", "apply", "rollback", "reference", "audit"):
+                if action not in ("plan", "trial", "apply", "rollback", "reference", "audit"):
                     raise HTTPException(404)
                 h = request.headers
                 n = h.get("content-length", "")

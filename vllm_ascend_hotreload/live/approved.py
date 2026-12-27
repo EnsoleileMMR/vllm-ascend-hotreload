@@ -105,9 +105,15 @@ def _create(path, data):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.link(temp, path)
+        if os.name == "nt":
+            # On Windows rename is a no-replace operation, unlike POSIX.
+            os.rename(temp, path)
+            temp = None
+        else:
+            os.link(temp, path)
     finally:
-        os.unlink(temp)
+        if temp is not None:
+            os.unlink(temp)
     if os.name == "posix":
         directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
         try:
@@ -234,13 +240,20 @@ def _publisher(store, key):
 
 def publish(*, store, key, profile, kind, site, file, abi=None):
     """Sign exactly one reviewed file for one deployment and one call site."""
-    scope = _scope(profile, kind, site)
+    _scope(profile, kind, site)
     root, signer = _publisher(store, key)
     if abi is None and kind != "native":
         abi = _ABIS[kind][0]
     if Path(file).samefile(key):
         raise ValueError("the signing key is not a candidate")
     data = _read(Path(file), _LIMIT[kind])
+    return _publish_payload(root, signer, profile, kind, site, data, abi)
+
+
+def _publish_payload(root, signer, profile, kind, site, data, abi):
+    scope = _scope(profile, kind, site)
+    if not data or len(data) > _LIMIT[kind]:
+        raise ValueError("candidate payload outside allowed size")
     _check_entry(kind, data)
     digest = sha256(data).hexdigest()
     meta = _metadata(scope, digest, abi, "grant")
@@ -253,6 +266,26 @@ def publish(*, store, key, profile, kind, site, file, abi=None):
             raise ValueError("conflicting approval")
     _require_active(root, signer.public_key(), scope, digest)
     return digest
+
+
+def import_grant(env, kind, site, digest, raw):
+    """Import only a grant signed for this exact profile, site and kind."""
+    scope = _scope(env.get("RSI_LIVE_PROFILE"), kind, site)
+    key, store = env.get("RSI_LIVE_PUBKEY_HEX", ""), env.get("RSI_LIVE_STORE")
+    if not store or not _HEX.fullmatch(key) or not _HEX.fullmatch(digest):
+        raise ValueError("signed approval configuration required")
+    public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key))
+    root = _private(store)
+    grant = _verify(public, raw, scope, digest, "grant")
+    _check_entry(kind, grant.payload)
+    _require_active(root, public, scope, digest)
+    path = _path(root, scope, digest, "grant")
+    try:
+        _create(path, raw)
+    except FileExistsError:
+        if _read(path, len(raw)) != raw:
+            raise ValueError("conflicting approval")
+    _require_active(root, public, scope, digest)
 
 
 def revoke(*, store, key, profile, kind, site, variant):
