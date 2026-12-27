@@ -218,7 +218,12 @@ async def execute(group, action, body, decide):
     verify = getattr(group, "verify_publication", None)
     if verify and not verify(result):
         return {**base, "code": "RECOVERY_REQUIRED"}
-    if body.get("benchmark"):
+    if "workload" in body:
+        from .workload import confirmed
+        if not confirmed(body["workload"], result, action, group.state["topology"]["dp"],
+                         body.get("expected_output"), body.get("benchmark", 0)):
+            return {**base, "code": "RECOVERY_REQUIRED"}
+    elif body.get("benchmark"):
         from .evaluator import confirmed_group
         if not confirmed_group(result.get("benchmark"), body["benchmark"], group.state["topology"]["dp"]):
             return {**base, "code": "RECOVERY_REQUIRED"}

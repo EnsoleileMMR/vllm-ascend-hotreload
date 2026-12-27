@@ -26,6 +26,22 @@ class Quick(unittest.TestCase):
         self.assertEqual(out["matches_before"], {"tokens": True, "sample_scores": False, "logits": True})
         self.assertNotIn("reused_unwrapped", out)
 
+    def test_custom_prompt_plan_and_input_errors(self):
+        from tempfile import TemporaryDirectory
+        request = AsyncMock(side_effect=[{"session": "s", "workspace": "here", "auto_resolve": True},
+                                         {"code": "PLANNED", "modify": [], "invalidate_prefix_cache": True}])
+        with TemporaryDirectory(dir=".") as d:
+            path = Path(d) / "w.json"
+            workload = dict(prompts=[[1, 2]], max_tokens=8)
+            path.write_text(json.dumps(workload))
+            self.run_cli(f"reload --target t --dry-run --workload {path}", request)
+            self.assertEqual(request.await_args.kwargs["workload"], workload)
+        with redirect_stderr(StringIO()):
+            for args in ("reload --trial t --workload x", "try --spec - --workload -",
+                         "try --workload - --logprob-ref -", "rollback --logprob-ref x"):
+                with self.assertRaises(SystemExit):
+                    quick.parse(args.split())
+
     def test_launch_passes_native_argv_unmodified(self):
         native = ["vllm", "serve", "/model with spaces", "--data-parallel-size", "2",
                   "--some-future-option", "yes", "--"]

@@ -478,7 +478,7 @@ def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
                 _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
 
 
-async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None):
+async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=None):
     from .family import source_owner
     owner = source_owner(spec)
     dispatch = _participants(owner)
@@ -612,6 +612,10 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None):
         out["validation"].update(matches_baseline=_same(expected, got),
                                  matches_target=_same(wanted, got) if approval else None)
         _require(_same(wanted, got), "canary tokens, probabilities or full logits differ", outcome="ACCURACY_FAILED")
+        if work and definitions and not undo:
+            # Exercise branches missing from fixed canaries before inspecting
+            # counters. The timed run after sealing never includes probes.
+            await work.sample(c, "instrumented")
         snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
         check(snapshot, "built", digest)
         for role in dispatch:
@@ -885,7 +889,7 @@ async def _confirm_drain(c):
         raise Uncertain("not drained at decision")
 
 
-async def _transition(c, spec, undo, reject_rank, out, settings, *, immediate=None):
+async def _transition(c, spec, undo, reject_rank, out, settings, *, immediate=None, work=None):
     """One verified transition with admission owned by the enclosing operation."""
     progress.mark(c, "inspect", phase="restore" if undo else "candidate")
     if spec["kind"] == "batch":
@@ -901,11 +905,11 @@ async def _transition(c, spec, undo, reject_rank, out, settings, *, immediate=No
     elif spec["site"].startswith("api."):
         await host.change(c, spec, undo, out)
     else:
-        await _change_code(c, spec, undo, reject_rank, out, immediate=immediate)
+        await _change_code(c, spec, undo, reject_rank, out, immediate=immediate, work=work)
     await _confirm_drain(c)
 
 
-async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drain", benchmark=0, ref=None):
+async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drain", benchmark=0, ref=None, work=None):
     # In this event loop the check and closing admission have no intervening await.
     if on_busy == "refuse" and (c.gate.requests or getattr(c.client, "get_num_unfinished_requests", lambda: 0)()):
         raise Refused("BUSY: service has outstanding requests")
@@ -921,6 +925,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
     out["timings"]["drain"] = time.perf_counter()-out.pop("_start")
     out["prefix_cache_invalidated"] = bool(c.client.vllm_config.cache_config.enable_prefix_caching)
     verified_prior = False
+    workload_prior = False
     paired = getattr(c, "pair_probe", None)
     paired_prior = False
     try:
@@ -932,7 +937,10 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         if paired and not undo:
             paired_prior = await paired.probe(out, "before")
             _require(paired_prior, "P/D baseline lacks a verified transfer")
-        if benchmark:
+        if work and not undo:
+            original = await work.sample(c, "before", benchmark)
+            workload_prior = True
+        elif benchmark:
             from ..managed.evaluator import evaluate, measure
             progress.mark(c, "baseline", phase="benchmark")
             try:
@@ -941,13 +949,15 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
                 await _confirm_drain(c)
                 raise Refused("could not benchmark the original engine") from exc
             _require(original["stable_output"], "unstable benchmark baseline")
-        await _transition(c, spec, undo, reject_rank, out, settings)
+        await _transition(c, spec, undo, reject_rank, out, settings, work=work)
     except Refused as exc:
         if undo and "restored" not in out:
             raise Uncertain("rollback rejected without verified recovery") from exc
         progress.remember_error(c, exc)
         if verified_prior:
             await probe(c, ref, out, "restored")
+        if workload_prior:
+            await work.sample(c, "restored")
         if paired_prior:
             await paired.probe(out, "restored")
         _healthy(c, await ranks(c, "status"))
@@ -960,6 +970,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         raise
     rejected = False
     pair_rejected = False
+    workload_failure = None
     if ref is not None:
         if undo:
             await probe(c, ref, out, "restored")
@@ -970,12 +981,21 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
             await paired.probe(out, "restored")
         elif not rejected:
             pair_rejected = rejected = not await paired.probe(out, "candidate")
+    if work:
+        if undo:
+            await work.sample(c, "restored")
+        elif not rejected:
+            try:
+                candidate = await work.sample(c, "candidate", benchmark)
+            except Refused as exc:
+                progress.remember_error(c, exc)
+                workload_failure, rejected = exc, True
     if trial or rejected:
         # Never open the ingress between A -> B and B -> A. Physical worker and
         # scheduler generations may advance twice. The published epoch must not.
         rid = out["request_id"]
         measurement_error = None
-        if benchmark and not rejected:
+        if benchmark and not rejected and not work:
             try:
                 progress.mark(c, "candidate", phase="benchmark")
                 candidate = await measure(c, benchmark)
@@ -988,7 +1008,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         c.journal.record("gate_restore" if rejected else "trial_restore", rid, epoch=c.epoch)
         restore = {"request_id": rid, "timings": {}}
         try:
-            immediate = (trial and not (benchmark or ref or paired) and "unwrapped" in out
+            immediate = (trial and not (benchmark or ref or paired or work) and "unwrapped" in out
                          and spec.get("site", "").startswith("definitions."))
             await _transition(c, spec, True, None, restore, await sched(c), immediate=out if immediate else None)
             _healthy(c, await ranks(c, "status"))
@@ -999,7 +1019,12 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
             await probe(c, ref, out, "restored")
         if paired:
             await paired.probe(out, "restored")
-        if benchmark and not rejected:
+        if work:
+            reverted = await work.sample(c, "restored", benchmark if not rejected else 0)
+            if benchmark and not rejected:
+                from ..managed.evaluator import evaluate
+                out["benchmark"] = evaluate(original, candidate, reverted)
+        elif benchmark and not rejected:
             progress.mark(c, "restored", phase="benchmark")
             reverted = await measure(c, benchmark)
             if not reverted["stable_output"] or reverted["output_digest"] != original["output_digest"]:
@@ -1015,6 +1040,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         reopen()
         if pair_rejected:
             raise Refused("candidate P/D output changed or remote KV transfer was not verified")
+        if workload_failure is not None:
+            raise workload_failure
         if rejected:
             raise Refused("candidate probabilities fail the stock reference")
         if benchmark and not out["benchmark"]["output_match"]:
@@ -1160,6 +1187,18 @@ async def handle(c, action, body):
             cap = operation.pop("max_level", "L4")
             _require(isinstance(cap, str) and re.fullmatch("L[0-6]", cap), "invalid max_level")
             benchmark = operation.pop("benchmark", 0)
+            work = None
+            if "workload" in operation:
+                from ..managed.workload import Probe, check_engine
+                _require(c.managed and not calibrate, "a workload requires a managed update")
+                batch_spec = operation.pop("workload")
+                expected = operation.pop("expected_output", None)
+                _require(not undo or expected is not None, "rollback requires the original workload output")
+                try:
+                    check_engine(c, batch_spec, expected)
+                except Exception as exc:
+                    raise Refused("unavailable workload: " + str(exc)[:200]) from exc
+                work = Probe(batch_spec, expected, out)
             ref = None
             if "logprob_ref" in operation:
                 from ..managed.reference import check_engine
@@ -1203,7 +1242,7 @@ async def handle(c, action, body):
                          "required change exceeds max_level")
             if not calibrate:
                 await _change(c, spec, undo, reject_rank, out, trial=trial, on_busy=on_busy,
-                              benchmark=benchmark, ref=ref)
+                              benchmark=benchmark, ref=ref, work=work)
                 code = "TRIAL_RESTORED" if trial else ("ROLLED_BACK" if undo else "COMMITTED")
                 out.update(code=code, epoch=c.epoch)
             status = 200

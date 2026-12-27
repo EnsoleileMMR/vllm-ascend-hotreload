@@ -92,26 +92,35 @@ def _implementation(value):
 
 
 def _module_callers(symbol):
-    """Reverse local helper calls once, then match imported copies by identity."""
+    """Follow live from-imports backwards, parsing only potential callers."""
     module, name = symbol
-    namespace = vars(sys.modules[module])
-    functions = {fn: fn.__name__ for value in list(namespace.values())
-                 if (fn := _function(value)) is not None and fn.__globals__ is namespace
-                 and fn.__qualname__ == fn.__name__}
-    found = {_function(namespace[name]): name}
+    imports = {}
+    dispatcher = sys.modules.get("vllm.triton_utils.dispatcher")
+    wrapper = vars(dispatcher).get("KernelOverride") if type(dispatcher) is types.ModuleType else None
+    for key, mod in tuple(sys.modules.items()):
+        if (type(key) is not str or type(mod) is not types.ModuleType
+                or key != module and key.partition(".")[0] not in ("vllm", "vllm_ascend")):
+            continue
+        namespace = vars(mod)
+        for attr, value in tuple(namespace.items()):
+            fn = _implementation(value) if type(value) is wrapper else value
+            if type(fn) is types.FunctionType and type(attr) is str:
+                imports.setdefault(fn, []).append((namespace, attr))
+    found = {_function(vars(sys.modules[module])[name]): name}
     edges = {name: set()}
-    while True:
-        extra = {}
-        for fn, caller in functions.items():
-            refs = {n: found[impl] for n in fn.__code__.co_names
-                    if (impl := _implementation(namespace.get(n))) in found}
-            if refs and (called := _calls(fn, refs.keys(), direct=True)):
-                edges.setdefault(caller, set()).update(refs[n] for n in called)
+    pending = list(found)
+    for target in pending:
+        for namespace, attr in imports.get(target, ()):
+            for fn in tuple(namespace.values()):
+                if (type(fn) is not types.FunctionType or fn.__globals__ is not namespace
+                        or fn.__qualname__ != fn.__name__ or attr not in fn.__code__.co_names
+                        or not _calls(fn, {attr}, direct=True)):
+                    continue
                 if fn not in found:
-                    extra[fn] = caller
-        if not extra:
-            return found, edges
-        found.update(extra)
+                    found[fn] = fn.__name__ if fn.__module__ == module else fn.__module__ + "." + fn.__name__
+                    pending.append(fn)
+                edges.setdefault(found[fn], set()).add(found[target])
+    return found, edges
 
 
 def _live_edges(cls, symbol, aliases, direct, *, functions=None, runner=None, field_only=False):

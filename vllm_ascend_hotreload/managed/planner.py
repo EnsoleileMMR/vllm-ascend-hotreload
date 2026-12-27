@@ -31,7 +31,7 @@ class Plan:
     id: str
 
     @classmethod
-    def create(cls, frontend, spec, runtime, cap, source=None, logprob_ref=None):
+    def create(cls, frontend, spec, runtime, cap, source=None, logprob_ref=None, workload=None):
         limit = level(cap)
         if not runtime.get("levels"):
             raise Rejected("UNKNOWN_DEPENDENCIES", "no verified execution levels")
@@ -78,6 +78,12 @@ class Plan:
             if runtime.get("scope") == "frontend_group":
                 raise Rejected("UNSUPPORTED", "teacher forcing requires an engine verification adapter")
             value["logprob_ref"] = logprob_ref
+        if workload is not None:
+            from .workload import validate
+            validate(workload)
+            if runtime.get("scope") == "frontend_group" or runtime.get("pair"):
+                raise Rejected("UNSUPPORTED", "a custom batch requires a local engine verification endpoint")
+            value["workload"] = workload
         return cls(encode(value), digest(value))
 
     def as_dict(self):

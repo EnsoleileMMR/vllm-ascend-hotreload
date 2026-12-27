@@ -296,6 +296,23 @@ class Stage:
         self.runner.stage = self.runner.unused
         self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
 
+    def test_live_import_from_another_module_reaches_step_and_graph(self):
+        before = "def score(x):\n    return x + 7\n" + BASE.replace("self.helper.adjust(x)", "external(x)")
+        self.load(before, before.replace("x + 7", "x + 9"))
+        other = types.ModuleType("vllm_ascend.pack")
+        other.copied = self.module.score
+        sys.modules[other.__name__] = other
+        exec("def pack(x): return copied(x)", vars(other))
+        self.module.external = other.pack
+        sites, row = self.lookup(compiled=True)
+        self.assertTrue(sites, row)
+        self.assertEqual(row["process"]["dependencies"]["step"],
+                         ["Runner.execute_model", "vllm_ascend.pack.pack", "score"])
+        self.module.Runner.capture_model = self.module.Runner.execute_model
+        self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
+        other.copied = lambda x: x
+        self.assertEqual(self.lookup()[1]["diagnostics"][0]["reason"], "NO_RUNTIME_REFERENCE")
+
     def test_top_level_and_constructor_dependencies_are_not_l0(self):
         for use in ("seed = adjust(1)", "def build(seed=adjust(1)):\n    return seed",
                     "class Cache:\n    seed = adjust(1)", "class Cache:\n    def __init__(self):\n        self.seed = adjust(1)"):

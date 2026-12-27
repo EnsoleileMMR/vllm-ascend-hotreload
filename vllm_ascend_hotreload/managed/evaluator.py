@@ -7,6 +7,8 @@ from statistics import median
 import time
 import uuid
 
+from .planner import digest
+
 
 def _summary(samples):
     values = [v for v in samples if v is not None]
@@ -41,7 +43,7 @@ async def _stream(client, tokens):
                     "tpot_ms": None if ttft is None else 1000 * (elapsed - ttft) / (tokens - 1)}
 
 
-async def _replica(queue, started, tokens):
+async def _replica(queue, started, tokens, workload=None):
     first = None
     while True:
         item = await queue.get()
@@ -52,17 +54,23 @@ async def _replica(queue, started, tokens):
         if item.finished:
             if len(ids) != tokens or current <= 0:
                 raise RuntimeError("incomplete replica benchmark stream")
+            if workload is not None:
+                from .workload import answer
+                return answer(item, workload), current, first
             return list(ids), current, first
 
 
-async def _group_stream(c, tokens):
+async def _group_stream(c, tokens, workload=None):
     from vllm import SamplingParams
     from ..live.transaction import _routed_wave
 
+    size = getattr(getattr(c, "group", None), "dp", 1)
+    prompts = workload["prompts"] if workload else [[123, 139, 131, 157, 167, 179, 191, 199] * 8]
+
     async def consume(queues, started):
-        if len(queues) != c.group.dp:
+        if len(queues) != size * len(prompts):
             raise RuntimeError("incomplete benchmark placement")
-        tasks = [asyncio.create_task(_replica(q, started, tokens)) for q in queues]
+        tasks = [asyncio.create_task(_replica(q, started, tokens, workload)) for q in queues]
         try:
             results = await asyncio.gather(*tasks)
         finally:
@@ -75,39 +83,62 @@ async def _group_stream(c, tokens):
         outputs, durations, first = zip(*results)
         elapsed = max(durations)
         ttft = max(first) if all(first) else None
-        tpot = max((t - f) / (tokens - 1) for t, f in zip(durations, first)) if ttft else None
-        return list(outputs), {"elapsed_ms": elapsed * 1000, "tokens_s": tokens * len(results) / elapsed,
-                               "ttft_ms": ttft * 1000 if ttft else None,
-                               "tpot_ms": 1000 * tpot if tpot is not None else None}
+        tpot = max((t - f) / (tokens - 1) for t, f in zip(durations, first)) if ttft and tokens > 1 else None
+        items = list(outputs)
+        if workload:
+            items = [items[i:i + len(prompts)] for i in range(0, len(items), len(prompts))]
+        return items, {"elapsed_ms": elapsed * 1000, "tokens_s": tokens * len(results) / elapsed,
+                       "ttft_ms": ttft * 1000 if ttft else None,
+                       "tpot_ms": 1000 * tpot if tpot is not None else None}
 
     def params():
+        if workload:
+            from .workload import parameters
+            return parameters(workload)
         return SamplingParams(temperature=0, max_tokens=tokens, ignore_eos=True)
 
-    return await _routed_wave(c, [[123, 139, 131, 157, 167, 179, 191, 199] * 8], params, consume)
+    return await _routed_wave(c, prompts, params, consume)
 
 
-async def measure(c, repeats, *, tokens=16):
+async def measure(c, repeats, *, tokens=16, workload=None):
     from ..live.transaction import pause, resume, _digest, _confirm_drain
     if c.gate.open:
         raise RuntimeError("benchmark needs closed admission")
     await _confirm_drain(c)
     await resume(c)
     group = getattr(c, "group", None)
+    prompt_tokens = 64
+    concurrency = group.dp if group else 1
+    if workload:
+        tokens = workload["max_tokens"]
+        prompt_tokens = sum(map(len, workload["prompts"]))
+        concurrency *= len(workload["prompts"])
     rows, hashes = [], []
     replicas = {}
     try:
         for i in range(repeats + 1):
-            task = _group_stream(c, tokens) if group else _stream(c.client, tokens)
+            if workload:
+                task = _group_stream(c, tokens, workload)
+            else:
+                task = _group_stream(c, tokens) if group else _stream(c.client, tokens)
             output, metrics = await asyncio.wait_for(task, 60)
-            if group and not i:
+            if workload:
+                from .workload import summarize
+                parts, first = summarize(output, workload)
+                if not i:
+                    replicas = {"replica_output_digests": parts, "workload_id": digest(workload),
+                                "first_replica": first}
+                hashes.append(digest(parts))
+            elif group and not i:
                 replicas = {"replica_output_digests": [_digest(ids) for ids in output]}
-            hashes.append(_digest(output))
+            if not workload:
+                hashes.append(_digest(output))
             if i:
                 rows.append(metrics)
     finally:
         await pause(c)
-    return {"samples": rows, "summary": {k: _summary([row[k] for row in rows]) for k in rows[0]},
-            "tokens": tokens, "warmups": 1, "prompt_tokens": 64, "concurrency": group.dp if group else 1,
+    return {"samples": rows, "summary": {k: _summary([row[k] for row in rows]) for k in (rows[0] if rows else {})},
+            "tokens": tokens, "warmups": 1, "prompt_tokens": prompt_tokens, "concurrency": concurrency,
             **replicas,
             "output_digest": hashes[0], "stable_output": len(set(hashes)) == 1}
 
@@ -135,19 +166,28 @@ def evaluate(original, candidate, restored):
         verdict = "INCONCLUSIVE"
     return {"before": original, "candidate": candidate, "restored": restored, "output_match": ok,
             "recovery_match": recovery_ok, "baseline_drift_pct": drift, "gain_pct": gain,
-            "metric": "dp_wave_tokens_s" if "replica_output_digests" in original else "single_stream_tokens_s",
+            "metric": ("workload_wave_tokens_s" if "workload_id" in original else
+                       "dp_wave_tokens_s" if "replica_output_digests" in original else "single_stream_tokens_s"),
             "verdict": verdict}
 
 
-def confirmed_group(report, repeats, replicas):
+def confirmed_group(report, repeats, replicas, workload=None):
     """Recompute an all-core benchmark verdict before using the leader's receipt."""
-    if type(report) is not dict or report.get("metric") != "dp_wave_tokens_s":
+    metric = "workload_wave_tokens_s" if workload else "dp_wave_tokens_s"
+    if type(report) is not dict or report.get("metric") != metric:
         return False
     try:
+        tokens, inputs, concurrent = 16, 64, replicas
+        if workload:
+            tokens, inputs = workload["max_tokens"], sum(map(len, workload["prompts"]))
+            concurrent *= len(workload["prompts"])
         phases = [report[k] for k in ("before", "candidate", "restored")]
         for row in phases:
             digests = row["replica_output_digests"]
-            if (row["concurrency"] != replicas or row["tokens"] != 16 or row["prompt_tokens"] != 64
+            if workload and (row["workload_id"] != digest(workload) or row["output_digest"] != digest(digests)
+                             or not digests or digest(row["first_replica"]) != digests[0]):
+                return False
+            if (row["concurrency"] != concurrent or row["tokens"] != tokens or row["prompt_tokens"] != inputs
                     or row["warmups"] != 1 or row["stable_output"] is not True
                     or type(digests) is not list or len(digests) != replicas
                     or not all(re.fullmatch("[0-9a-f]{64}", s) for s in digests)
@@ -162,7 +202,7 @@ def confirmed_group(report, repeats, replicas):
                 return False
             for sample in samples:
                 elapsed = sample["elapsed_ms"]
-                if not math.isclose(elapsed * sample["tokens_s"], 16 * replicas * 1000):
+                if not math.isclose(elapsed * sample["tokens_s"], tokens * concurrent * 1000):
                     return False
         return report["output_match"] is True and evaluate(*phases) == report
     except (KeyError, TypeError, ValueError, OverflowError):

@@ -40,6 +40,8 @@ def parse(argv):
         if name != "rollback":
             inputs = sub.add_mutually_exclusive_group()
             inputs.add_argument("--spec", type=Path, help="desired settings, code or kernels as JSON (file or -)")
+            sub.add_argument("--workload", type=Path, help="deterministic token batch for coverage and timing (JSON file or -)")
+            sub.add_argument("--logprob-ref", type=Path, help="frozen teacher-forced reference (JSON file or -)")
         if name == "try":
             sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
                              help="samples per phase (default 3, 0 for validation only or paired/cold trials)")
@@ -58,6 +60,12 @@ def parse(argv):
     elif args.action == "reload" and ((args.require_gain and not args.trial)
                                      or (args.dry_run and (args.trial or args.request_id))):
         parser.error("unexpected options")
+    if args.action in ("try", "reload"):
+        files = (args.spec, args.workload, args.logprob_ref)
+        if files.count(Path("-")) > 1:
+            parser.error("only one JSON input can use stdin")
+        if getattr(args, "trial", None) and (args.workload or args.logprob_ref):
+            parser.error("a verified trial already freezes its validation inputs")
     return args
 
 
@@ -137,6 +145,12 @@ def compact(reply):
     engine = evidence.get("engine") or evidence
     if engine.get("outcome"):
         out["outcome"] = engine["outcome"]
+    if engine.get("workload"):
+        checks = engine["workload"]
+        out["workload"] = {"id": checks.get("id"), "matched": {
+            k: item.get("matched") for k, item in checks.items() if isinstance(item, dict)}}
+    if engine.get("logprob"):
+        out["reference_checks"] = {stage: row.get("passed") for stage, row in engine["logprob"].items()}
     before, after = engine.get("before"), engine.get("after")
     if isinstance(before, dict) and isinstance(after, dict) and "sample_scores" in after:
         out["matches_before"] = {k: before[k] == after[k] for k in ("tokens", "sample_scores", "logits")
@@ -261,6 +275,15 @@ async def execute(args):
             return {**meta, "code": "WORKSPACE_NOT_ENROLLED", "hint": "start hr serve"}
         fields["worktree"] = status["workspace"]
         fields["auto_resolve" if status.get("auto_resolve") else "restart_equivalent"] = True
+    if args.action in ("try", "reload"):
+        if args.workload:
+            from .workload import validate
+            fields["workload"] = read_spec(args.workload)
+            validate(fields["workload"])
+        if args.logprob_ref:
+            from .reference import validate
+            fields["logprob_ref"] = read_spec(args.logprob_ref)
+            validate(fields["logprob_ref"])
     if args.action == "try":
         samples = args.benchmark
         if samples is None:

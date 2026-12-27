@@ -236,6 +236,79 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(undo["code"], "ROLLED_BACK", undo)
         self.stable(2, False)
 
+    async def test_two_prompts_per_replica_are_frozen_for_trial_publication_and_rollback(self):
+        from copy import deepcopy
+        from vllm_ascend_hotreload.managed import workload
+        self.engines.vllm_config.model_config.get_vocab_size = lambda: 1000
+        custom = {"prompts": [[101, 123], [111, 112, 124]], "max_tokens": 4, "logprob_token_ids": [3]}
+        trial = await self.req("trial", spec=CODE, benchmark=3, workload=custom, request_id="custom")
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:700])
+        result = trial["evidence"]["engine"]
+        report = result["benchmark"]
+        self.assertEqual(report["candidate"]["concurrency"], 4)
+        self.assertEqual(report["candidate"]["prompt_tokens"], 5)
+        self.assertEqual(report["candidate"]["tokens"], 4)
+        self.assertTrue(workload.confirmed(custom, result, "trial", 2, repeats=3))
+        self.assertGreaterEqual(self.engines.waves.count([0, 0, 1, 1]), 12)
+        self.assertFalse(workload.confirmed(custom, result, "trial", 1, repeats=3))
+        bad = deepcopy(result)
+        bad["workload"]["candidate"]["replicas"][1] = "1"*64
+        self.assertFalse(workload.confirmed(custom, bad, "trial", 2, repeats=3))
+        bad = deepcopy(result)
+        bad["workload"]["candidate"]["first_replica"]["token_ids"][0][0] = 42
+        self.assertFalse(workload.confirmed(custom, bad, "trial", 2, repeats=3))
+        bad = deepcopy(result)
+        bad["benchmark"]["before"]["samples"][0]["elapsed_ms"] *= 2
+        self.assertFalse(workload.confirmed(custom, bad, "trial", 2, repeats=3))
+        custom["max_tokens"] = 9
+        self.assertFalse(workload.confirmed(custom, result, "trial", 2, repeats=3))
+        override = await self.req("apply", trial_id="custom", request_id="changed", workload=custom)
+        self.assertEqual(override["code"], "INVALID_FIELDS")
+        published = await self.req("apply", trial_id="custom", request_id="commit-custom")
+        self.assertEqual(published["code"], "COMMITTED", str(published)[:700])
+        self.assertEqual(published["plan"]["workload"]["max_tokens"], 4)
+        restored = await self.req("rollback", request_id="undo-custom")
+        self.assertEqual(restored["code"], "ROLLED_BACK", str(restored)[:700])
+        self.assertTrue(restored["evidence"]["engine"]["workload"]["restored"]["matched"])
+        self.stable(2, False)
+
+    async def test_workload_mismatch_restores_and_rechecks_each_core_before_reopening(self):
+        from vllm_ascend_hotreload.managed import evaluator
+        custom = {"prompts": [[42]], "max_tokens": 4}
+        self.engines.vllm_config.model_config.get_vocab_size = lambda: 1000
+        stream = evaluator._group_stream
+        calls = []
+
+        async def changed(c, tokens, workload):
+            items, metrics = await stream(c, tokens, workload)
+            calls.append(items)
+            if len(calls) == 2:
+                items[1][0][0] = 90
+            return items, metrics
+
+        with patch.object(evaluator, "_group_stream", changed):
+            result = await self.req("apply", spec=CODE, request_id="mismatch", workload=custom)
+        self.assertEqual(result["code"], "REJECTED", str(result)[:750])
+        details = result["evidence"]["engine"]
+        self.assertEqual(details["outcome"], "ACCURACY_FAILED")
+        self.assertTrue(details["baseline_restored"])
+        self.assertFalse(details["workload"]["candidate"]["matched"])
+        self.assertTrue(details["workload"]["restored"]["matched"])
+        self.assertEqual(len(calls), 3)
+        self.stable(0, False)
+
+    async def test_malformed_workload_and_unavailable_vocab_fail_before_install(self):
+        self.engines.vllm_config.model_config.get_vocab_size = lambda: 1000
+        request = dict(prompts=[[3, 1000]], max_tokens=1)
+        planned = await self.req("plan", spec=CODE, workload=request)
+        self.assertEqual(planned["code"], "PLANNED")
+        result = await self.req("trial", plan_id=planned["plan_id"], request_id="outside")
+        self.assertEqual(result["code"], "REJECTED", str(result)[:450])
+        self.assertFalse(self.engines.waves)
+        self.stable(0, False)
+        result = await self.req("trial", spec=CODE, request_id="invalid", workload=dict(request, max_tokens=True))
+        self.assertEqual(result["code"], "INVALID_WORKLOAD")
+
     async def test_benchmark_routes_one_request_per_replica_and_checks_receipts(self):
         from copy import deepcopy
         from vllm_ascend_hotreload.managed.evaluator import confirmed_group

@@ -42,7 +42,7 @@ def _tier(meta, code):
     return "multi_node" if hosts > 1 else "multi_device" if n > 1 else "single_device"
 
 
-def _performance(engine):
+def _performance(engine, plan=None):
     report = engine.get("benchmark") or {}
     if not report:
         return None
@@ -58,7 +58,9 @@ def _performance(engine):
                     or phase["summary"]["tokens_s"] != _summary(speeds)):
                 return None
         if "replica_output_digests" in phases[0]:
-            if not confirmed_group(report, repeats, phases[0]["concurrency"]):
+            workload = (plan or {}).get("workload")
+            dp = plan["topology"].get("dp", 1) if workload else phases[0]["concurrency"]
+            if not confirmed_group(report, repeats, dp, workload):
                 return None
         if evaluate(*phases) == report:
             return report["verdict"]
@@ -148,7 +150,7 @@ def _stages(row, receipt, plan, source, engine):
     if not plan:
         return
     expected = Plan.create({**plan, "revision": plan["base_revision"]}, plan["spec"], plan["runtime"],
-                           plan["max_level"], plan["source"], plan.get("logprob_ref"))
+                           plan["max_level"], plan["source"], plan.get("logprob_ref"), plan.get("workload"))
     if not plan["modify"] or expected.as_dict() != plan:
         raise ValueError("invalid plan or digest")
     row.update(discovered=True, planned=True)
@@ -204,7 +206,13 @@ def _stages(row, receipt, plan, source, engine):
             row["accuracy"] = None
         elif row["restored"] is True:
             row["restored"] = None
-    row["performance"] = _performance(engine)
+    if "workload" in plan:
+        from vllm_ascend_hotreload.managed.workload import confirmed
+        repeats = len(engine["benchmark"]["before"]["samples"]) if "benchmark" in engine else 0
+        if not confirmed(plan["workload"], engine, "trial" if trial else "apply", plan["topology"].get("dp", 1),
+                         repeats=repeats):
+            raise ValueError("incomplete workload evidence")
+    row["performance"] = _performance(engine, plan)
 
 
 def _task(meta, receipt, cases, prior):
@@ -250,6 +258,11 @@ def _task(meta, receipt, cases, prior):
                 and undo["base_revision"] == receipt["revision"] and inner["epoch"] == engine["epoch"] + 1
                 and undo["revision"] == outer["epoch"] == receipt["revision"] + 1):
             raise ValueError("unrelated rollback")
+        if "workload" in plan:
+            from vllm_ascend_hotreload.managed.workload import confirmed, previous_output
+            if not confirmed(plan["workload"], inner, "rollback", plan["topology"].get("dp", 1),
+                             previous_output(receipt, "apply")):
+                raise ValueError("incomplete rollback workload evidence")
         if verified(inner, plan, "rollback", engine):
             row["restored"] = True
     if meta.get("full_restart") is True:

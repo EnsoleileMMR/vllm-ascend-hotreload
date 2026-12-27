@@ -32,6 +32,8 @@ hr rollback
 
 源码模式能把新文件、导入、Python 调用方和多处 Triton 定义放进同一轮更新。已有调用入口从运行中的对象发现。默认要求所有参与者实际命中新实现，取下探针后再跑一次，抽样输出与基线相同。初始化状态、未解析的依赖、无法失效的编译图会阻止整轮发布，不会自动重启。用 `--max-level L1` 等选项可以限制本轮允许的最高影响级别。
 
+**默认输入未命中时**，把能触发目标分支的 token 批次交给 `hr try --workload batch.json`。同一批请求会用于验证和计时。已有数据集脚本也可把 JSON 写到标准输出并传给 `hr try --workload -`。[负载格式、精度参考和读回结果](docs/WORKLOAD.zh-CN.md)
+
 | 修改内容 | Agent 操作 | 如何判断结果 |
 |---|---|---|
 | Python 方法或模块函数 | 改编辑区后运行 `hr try` | 检查 `coverage.hit_workers`、`coverage.workers` 和 `canary_match` |

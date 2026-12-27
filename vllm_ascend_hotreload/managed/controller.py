@@ -13,7 +13,7 @@ from .receipts import Records, valid_id
 WRITES = ("trial", "apply", "rollback", "limits-reference", "restart-reference")
 _VERSION = {"max_level", "expected_revision"}
 _PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref",
-                    "restart_equivalent", "auto_resolve"}
+                    "restart_equivalent", "auto_resolve", "workload"}
 _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
@@ -46,7 +46,7 @@ def _validate(msg):
         if ("worktree" not in msg or "file" in msg or "site" in msg or type(files) is not list
                 or not 2 <= len(files) <= 8 or any(type(f) is not str for f in files) or len(set(files)) != len(files)):
             return "INVALID_FIELDS"
-    if "logprob_ref" in msg and ("plan_id" in msg or "trial_id" in msg):
+    if msg.keys() & {"logprob_ref", "workload"} and ("plan_id" in msg or "trial_id" in msg):
         return "INVALID_FIELDS"
     if "selector" in msg:
         sel = msg["selector"]
@@ -228,6 +228,10 @@ class Controller:
         policy = getattr(self, "restart", {})
         approved = policy.get("mode") in ("approved_cold_target", "cold_directory")
         ref = msg.get("logprob_ref")
+        workload, expected_output = msg.get("workload"), None
+        if "workload" in msg:
+            from .workload import validate
+            validate(workload)
         if "logprob_ref" in msg:
             from .reference import validate
             validate(ref)
@@ -260,6 +264,10 @@ class Controller:
                 raise Rejected("UNKNOWN_REVISION", "missing publication record")
             published = prior["result"]["plan"]
             ref = published.get("logprob_ref")
+            workload = published.get("workload")
+            if workload is not None:
+                from .workload import previous_output
+                expected_output = previous_output(prior["result"], "apply")
             if paired:
                 if await self.companion.plan(path) != published["runtime"].get("pair"):
                     raise Rejected("STALE_PLAN", "P/D peer or KV format changed since publication")
@@ -325,6 +333,10 @@ class Controller:
                 spec = plan.check(state, cap)
                 source = plan.as_dict()["source"]
                 ref = plan.as_dict().get("logprob_ref")
+                workload = plan.as_dict().get("workload")
+                if workload is not None and "trial_id" in msg:
+                    from .workload import previous_output
+                    expected_output = previous_output(record["result"], "trial")
                 if source and source.get("scope") == "native_artifact":
                     await asyncio.to_thread(self.workspace.publish_native, source)
             elif "worktree" not in msg and "desired" not in msg:
@@ -359,7 +371,7 @@ class Controller:
                         if check.get("spec") != spec or digest(check.get("source")) != digest(source):
                             raise Rejected("STALE_PLAN", "runtime bindings changed after discovery")
                 if approved:
-                    if paired or benchmark or ref is not None:
+                    if paired or benchmark or ref is not None or workload is not None:
                         raise Rejected("UNSUPPORTED", "use an independent deployment with one validation policy")
                     from .restart_reference import authorized
                     pin = await asyncio.to_thread(authorized, policy, source["snapshot"], spec["targets"])
@@ -378,7 +390,7 @@ class Controller:
                     raise Rejected("UNSUPPORTED", "paired verification requires a Worker or scheduler plan")
                 runtime["plan"]["pair"] = await self.companion.plan(path)
             fresh = Plan.create(state, spec, runtime["plan"], cap if plan is None else plan.as_dict()["max_level"],
-                                source=source, logprob_ref=ref)
+                                source=source, logprob_ref=ref, workload=workload)
             if plan and plan.id != fresh.id:
                 raise Rejected("STALE_PLAN", "runtime dependencies changed")
             plan = fresh
@@ -397,6 +409,10 @@ class Controller:
             body["benchmark"] = benchmark
         if ref is not None:
             body["logprob_ref"] = ref
+        if workload is not None:
+            body["workload"] = workload
+            if expected_output is not None:
+                body["expected_output"] = expected_output
         if len(encode(body)) > MAX_IN - (2048 if paired else 1024):
             raise Rejected("REQUEST_TOO_LARGE", "reduce the reference or candidate size before submitting")
         fingerprint = digest(msg)
@@ -445,6 +461,11 @@ class Controller:
             from .pd_probe import confirmed
             if not confirmed(reply.get("engine", {}).get("pd"), path.link, action,
                              getattr(path, "previous_pd", None)):
+                code = "RECOVERY_REQUIRED"
+        if code == want and workload is not None:
+            from .workload import confirmed
+            if not confirmed(workload, reply.get("engine", reply), action, state["topology"].get("dp", 1),
+                             expected_output, benchmark):
                 code = "RECOVERY_REQUIRED"
         if code == want and ref is not None:
             from .reference import confirmed
