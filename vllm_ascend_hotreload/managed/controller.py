@@ -273,6 +273,10 @@ class Controller:
         else:
             if sum(k in msg for k in ("spec", "trial_id", "plan_id", "worktree", "desired")) != 1:
                 raise Rejected("INVALID_CANDIDATE", "provide exactly one candidate, plan, or trial")
+
+            async def lookup(identity):
+                return await self.request(path, state, "source_targets", identity)
+
             if "desired" in msg:
                 desired, source = native_manifest(msg["desired"])
                 spec = diff(desired, state)
@@ -297,9 +301,6 @@ class Controller:
                         options["current"] = record["result"]["plan"]
                 else:
                     from .source_plan import resolve
-
-                async def lookup(identity):
-                    return await self.request(path, state, "source_targets", identity)
 
                 proposal = await resolve(self.workspace, msg, state["revision"], lookup, **options)
                 if proposal["code"] != "OK":
@@ -347,6 +348,16 @@ class Controller:
                     frozen = await asyncio.to_thread(freeze, self.workspace, str(self.workspace.root), complete=True)
                     if frozen.id != source["snapshot"]:
                         raise Rejected("STALE_WORKSPACE", "source changed after planning, create a new plan")
+                    if source.get("auto_resolve"):
+                        # Previously absent API, scheduler and Worker references
+                        # can appear between a trial and a later publication.
+                        from .definition_plan import resolve
+                        refresh = {"auto_resolve": True, "worktree": str(self.workspace.root)}
+                        active = parent if source.get("parent_lineage") else None
+                        check = await resolve(self.workspace, refresh, state["revision"], lookup,
+                                              approval=policy if approved else None, current=active, frozen=frozen)
+                        if check.get("spec") != spec or digest(check.get("source")) != digest(source):
+                            raise Rejected("STALE_PLAN", "runtime bindings changed after discovery")
                 if approved:
                     if paired or benchmark or ref is not None:
                         raise Rejected("UNSUPPORTED", "use an independent deployment with one validation policy")

@@ -67,8 +67,9 @@ def _module(candidate):
 
 
 def build_family(plan, sites):
+    from dataclasses import replace
     from ..managed.source import find_targets
-    from .family import FamilyBinding, validate_family
+    from .family import FamilyBinding, local_targets, validate_family
     validate_family(plan.spec())
     grant = approved.resolve(plan.kind, plan.site, plan.variant)
     mod = _module(grant)
@@ -81,20 +82,27 @@ def build_family(plan, sites):
     elif (type(methods) is not tuple or not (1 if definitions else 2) <= len(methods) <= 8
           or hasattr(mod, "__rsi_method__")):
         raise ValueError("invalid forward group")
+    engine = definitions and bool(sites) and all(key.startswith("engine.scheduler.") for key in sites)
+    local = local_targets(plan.targets, engine)
+    if not local or tuple(sorted(key for paths, _ in methods for key in paths)) != plan.targets:
+        raise ValueError("signed receiver set does not match the plan")
     factories = {}
     for paths, prepare in methods:
         if not callable(prepare) or not hasattr(prepare, "identity"):
             raise ValueError("expected a frozen method edit")
+        if paths and not local_targets(paths, engine):
+            continue
         if not paths or tuple(find_targets(sites, prepare.identity, None)) != paths:
             raise ValueError("matching model receivers changed since planning")
         if factories.keys() & set(paths):
             raise ValueError("overlapping model receiver sets")
         factories.update(dict.fromkeys(paths, prepare))
-    if tuple(sorted(factories)) != plan.targets:
+    if tuple(sorted(factories)) != local:
         raise ValueError("signed receiver set does not match the plan")
     if definitions:
         from .definitions import Definitions
-        return Definitions(plan, sites, factories, getattr(mod, "__rsi_bundle__", None))
+        recipe = None if engine else getattr(mod, "__rsi_bundle__", None)
+        return Definitions(replace(plan, targets=local), sites, factories, recipe)
     members = [Binding(sites[key], key, plan.variant, digest=grant.digest,
                        replace=factories[key](sites[key].method))
                for key in plan.targets]

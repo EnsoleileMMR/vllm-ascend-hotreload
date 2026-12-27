@@ -51,6 +51,8 @@ def _memory():
 
 
 class Participant:
+    role = "worker"
+
     def __init__(self, worker):
         self.worker = worker
         self.runner = r = worker.model_runner
@@ -96,7 +98,8 @@ class Participant:
                 lineage.append(patch.digest)
             if a is not None:
                 lineage.append(a.digest)
-        return dict(epoch=self.epoch, stage=self.stage, lineage=lineage,
+        return dict(epoch=self.epoch, stage=self.stage, lineage=lineage, role=self.role, pid=os.getpid(),
+                    receivers=[m.site for m in a.members] if isinstance(a, Definitions) else [],
                     active=None if a is None else {"site": a.site, "variant": a.variant,
                                                    "digest": a.digest, "stats": a.stats()})
 
@@ -149,7 +152,7 @@ class Participant:
                 live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets, bundle=bundle)
                 if resolved is not None:
                     resolved.update(live)
-                scopes = [live[key].in_model for key in targets]
+                scopes = [entry.in_model for entry in live.values()]
             else:
                 live = discover(self.runner)
                 scopes = [self._owner(key, live).in_model for key in targets]
@@ -193,7 +196,7 @@ class Participant:
                         levels.append("L2")
                     result = replace(result, levels=tuple(levels))
                 actions.insert(actions.index("commit"), "remove_probes_and_reverify")
-                graph_targets = tuple(key for key in targets if live[key].in_model and result.recapture)
+                graph_targets = tuple(key for key in targets if result.recapture and key in live and live[key].in_model)
                 result = replace(result, actions=tuple(actions), capture_targets=graph_targets)
         if self.managed and self.active is not None:
             existing = [self.active_plan, *(plan for _, plan, _, _ in self.layers)]
@@ -287,6 +290,13 @@ class Participant:
                 raise ValueError("missing on-stream recording evidence after rebuild")
 
     def run(self, action, data):
+        if action in ("rebuild", "abort"):
+            return self._run(action, data)
+        from ..live_scheduler import _inspection
+        with _inspection():
+            return self._run(action, data)
+
+    def _run(self, action, data):
         if action == "boot_status" and self.managed:
             from ..managed.boot import inspect_worker
             return inspect_worker()

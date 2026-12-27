@@ -39,7 +39,7 @@ def _inactive_profile(node, runner):
             return None
     guard = ast.parse("self.adaptive_verification is not None and not profile_only", mode="eval").body
     for block in ast.walk(node):
-        if not isinstance(block, (ast.With, ast.FunctionDef)):
+        if not isinstance(block, (ast.With, ast.FunctionDef, ast.If)):
             continue
         recorded = False
         for stmt in block.body:

@@ -51,9 +51,10 @@ class Runner:
 class OptionalProfile:
     """Inherited vLLM capture setup lives in a different file from the backend."""
     def capture_model(self, profile_only=False):
-        self.cudagraph_manager.capture()
-        if self.adaptive_verification is not None and not profile_only:
-            self.profile_adaptive_verification()
+        if self.capture_decoder:
+            self.cudagraph_manager.capture()
+            if self.adaptive_verification is not None and not profile_only:
+                self.profile_adaptive_verification()
 
     def profile_adaptive_verification(self):
         self.execute_model(1)
@@ -188,6 +189,16 @@ class Runner(TemporaryCapture):"""))
         self.assertEqual(self.lookup()[1]["diagnostics"][0]["reason"], "UNVERIFIED_RECEIVER")
         self.runner = type("Override", (self.module.Runner,), {"my_custom_function": lambda self, x: x})()
         self.assertEqual(self.lookup()[1]["diagnostics"][0]["reason"], "OVERRIDDEN_METHOD")
+        self.assertTrue(self.lookup()[1]["process"]["incomplete"])
+
+    def test_ambiguous_worker_cannot_certify_a_scheduler_only_edit(self):
+        self.load()
+        empty = discovery.Inventory([], self.identity["module"])
+        self.assertFalse(self.lookup(index=empty)[1]["process"].get("incomplete"))
+        empty.truncated = True
+        _, row = self.lookup(index=empty)
+        self.assertTrue(row["process"]["incomplete"])
+        self.assertEqual(row["process"]["diagnostics"][0]["reason"], "DISCOVERY_LIMIT")
 
     def test_delegating_override_updates_only_the_called_base_definition(self):
         self.load()

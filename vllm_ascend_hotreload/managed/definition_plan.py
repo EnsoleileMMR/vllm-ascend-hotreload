@@ -6,12 +6,12 @@ from .restart import NeedsRebuild, analyze, freeze
 from .source_plan import _ForwardGroup
 
 
-async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None):
+async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None):
     from ..live.family import definition_site
     if workspace is None:
         raise Rejected("WORKSPACE_NOT_ENROLLED", "start the service with --workspace DIR")
-    snapshot = await asyncio.to_thread(freeze, workspace, msg["worktree"], complete=bool(msg.get("auto_resolve")))
     automatic = bool(msg.get("auto_resolve"))
+    snapshot = frozen or await asyncio.to_thread(freeze, workspace, msg["worktree"], complete=automatic)
     parents = {}
     if current:
         # The imported bytecode is now deliberately different from Git HEAD.
@@ -93,7 +93,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         processes = row.get("processes", [])
         role = "worker"
         cores = [p for p in processes if p["role"] == "engine"]
-        if (automatic and not paths and not bundle and not approval and cores
+        if (automatic and not paths and not approval and cores
                 and all(p.get("guard") and p["receivers"] == cores[0]["receivers"] for p in cores)):
             role = "engine"
             paths = tuple(cores[0]["receivers"])
@@ -114,12 +114,24 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         methods.append(f"    ({paths!r}, method_factory({identity!r}, {edit.source!r})),")
         guards = tuple(p["guard"] for p in processes if p["role"] == role)
         bindings.append((identity, paths, guards))
-        members.append({**edit.summary(), "matched_sites": len(paths), "receivers": list(paths),
+        members.append({**edit.summary(), "role": role, "matched_sites": len(paths), "receivers": list(paths),
                         "dependencies": file["dependencies"], "processes": processes})
     if blocked:
         raise NeedsRebuild(snapshot, blocked)
-    if len(owners) != 1:
-        raise NeedsRebuild(snapshot, [{"code": "MIXED_PROCESS_OWNERS"}])
+    owner = "mixed" if len(owners) > 1 else next(iter(owners))
+    if current and previous.get("owner", "worker") != owner:
+        raise error
+    if bundle and "engine" in owners:
+        # Only Workers link module edits. A scheduler method can move in the
+        # same transaction when its module and declarations are independent.
+        engine_modules = {edit["module"] for edit in members if edit["role"] == "engine"}
+        scheduler = {edit["module"] + "." + edit["qualname"] for edit in members if edit["role"] == "engine"}
+        if (owner != "mixed" or any(m["role"] == "worker" and m["module"] in engine_modules for m in members)
+                or any(bundle["modules"][mod][key] for mod in engine_modules for key in ("imports", "definitions"))
+                or any((key in scheduler) != (dep in scheduler)
+                       for key, deps in bundle["dependencies"].items() for dep in deps)):
+            raise NeedsRebuild(snapshot, [{"code": "SHARED_DECLARATION_DEPENDENCY"}])
+        bundle["modules"] = {key: row for key, row in bundle["modules"].items() if key not in engine_modules}
     paths = sorted(targets)
     pin = None
     if approval:
@@ -145,8 +157,10 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
               "strategy": "swap_definition", "definitions": members, "excluded_files": 0,
               "validation": "unchanged_baseline"}
-    if owners == {"engine"}:
-        source["owner"] = "engine"
+    if automatic:
+        source["auto_resolve"] = True
+    if owner != "worker":
+        source["owner"] = owner
     if bundle:
         source.update(strategy="joint_update", changes=bundle["changes"], launches=bundle["launches"],
                       dependencies=bundle["dependencies"])
@@ -154,6 +168,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),
                       parent_definitions=len(parents))
+        if owner == "mixed":
+            source["parent_receivers"] = [m["receivers"] for m in parents.values()]
     if pin:
         source.update(validation="cold_target", approved_pin=pin)
     return {"code": "OK", "spec": spec, "source": source}

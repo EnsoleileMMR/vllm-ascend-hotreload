@@ -344,7 +344,7 @@ def _same(a, b):
 
 
 async def describe(c, spec):
-    from .family import scheduler_source
+    from .family import source_owner
     if spec.get("kind") == "batch":
         from . import batch
         return await batch.describe(c, spec)
@@ -362,11 +362,28 @@ async def describe(c, spec):
         s = await sched(c)
         await sched(c, "plan", expected_epoch=s["epoch"], **limits)
         return classify("scheduler", "scheduler.limits", "limits", in_model=False, graphs=False).to_dict()
-    engine = scheduler_source(spec)
-    plans = await (_cores if engine else ranks)(c, "plan", spec)
-    plans = [{k: v for k, v in p.items() if k not in ("rank", "ms", "ok")} for p in plans]
-    _require(all(p == plans[0] for p in plans), "different rank capabilities")
-    return {**plans[0], "owner": "engine"} if engine else plans[0]
+    owner = source_owner(spec)
+    variants = {}
+    for role, dispatch in _participants(owner).items():
+        replies = await dispatch(c, "plan", spec)
+        plans = [{k: v for k, v in p.items() if k not in ("rank", "ms", "ok")} for p in replies]
+        _require(all(p == plans[0] for p in plans), "different rank capabilities")
+        variants[role] = plans[0]
+    return _combined_plan(owner, variants)
+
+
+def _combined_plan(owner, variants):
+    # Worker plans contain any necessary compilation and graph actions.
+    plan = next(iter(variants.values()))
+    if owner == "mixed":
+        return {**plan, "owner": owner, "levels": sorted({x for p in variants.values() for x in p["levels"]})}
+    return {**plan, "owner": owner} if owner != "worker" else plan
+
+
+def _participants(owner):
+    if owner == "mixed":
+        return {"worker": ranks, "engine": _cores}
+    return {owner: _cores if owner == "engine" else ranks}
 
 
 def _spec(body):
@@ -393,37 +410,109 @@ def _spec(body):
     return body
 
 
+def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
+    from .family import local_targets
+    if plan.get("targets"):
+        plan = {**plan, "targets": local_targets(plan["targets"], engine)}
+    for a, b, w in zip(initial, built, snapshot):
+        if not engine:
+            _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
+                     "unexpected graph rebuild count")
+        if not undo:
+            if w.get("rss_limit_kb"):
+                _require(w["memory"]["rss_kb"] < w["rss_limit_kb"], "Worker RSS limit reached")
+            stats = w["active"]["stats"]
+            _require(not stats.get("errors"), "unsupported output at call site")
+            if "link_revision" in plan["actions"]:
+                joint = stats.get("joint") or {}
+                previous_counts = b["active"]["stats"]["joint"]
+                _require(joint and not joint["retired_calls"], "retired kernel still reached", outcome="NOT_HIT")
+                _require(not joint["unidentified"], "cannot identify a new compiled kernel", outcome="NOT_HIT")
+                for label in ("helpers", "launches"):
+                    for symbol, count in joint[label].items():
+                        if symbol in joint["in_graph"]:
+                            records = joint["recordings"]
+                            hit = (bool(shapes) and set(records) == set(map(str, shapes))
+                                   and all(row.get(symbol, 0) > 0 for row in records.values()))
+                        else:
+                            hit = count > previous_counts[label][symbol]
+                        _require(hit, "new implementation not reached: " + symbol, outcome="NOT_HIT")
+                _require(sum(joint["binaries"].values()) == sum(joint["launches"].values()),
+                         "incomplete compiled kernel evidence")
+            if plan.get("targets"):
+                n = len(plan["targets"])
+                current = stats.get("member_calls", [])
+                prior = b["active"]["stats"].get("member_calls", [])
+                _require(len(current) == len(prior) == n and sum(current) == stats["calls"],
+                         "incomplete model group evidence")
+                if plan["recapture"]:
+                    per_member = stats.get("member_captures", [])
+                    capture = set(plan.get("capture_targets", plan["targets"]))
+                    _require(len(per_member) == n and all(
+                        type(v) is int and v >= len(shapes) if key in capture else y > x
+                        for key, v, x, y in zip(plan["targets"], per_member, prior, current)),
+                             "model group member missed graph capture")
+                else:
+                    missed = [site for site, x, y in zip(plan["targets"], prior, current) if y <= x]
+                    if missed:
+                        raise Refused(f"model group member not reached: missed={len(missed)}, first={missed[0]}",
+                                      outcome="NOT_HIT")
+            if plan["kind"] == "triton":
+                _require(stats.get("jit") and not stats.get("unidentified_jit_launches"),
+                         "cannot identify the running JIT specialization")
+            if plan["recapture"]:
+                _require(w["capture_hits"] > 0, "no candidate calls during capture")
+                captures = stats.get("capture_calls")
+                _require(type(captures) is int and len(shapes) <= captures <= stats["calls"],
+                         "insufficient on-stream graph recording evidence")
+                if w["graph"].get("kind") == "full":
+                    recorded = w.get("recordings") or {}
+                    _require(set(recorded) == set(map(str, shapes))
+                             and all(type(v) is int and v > 0 for v in recorded.values())
+                             and sum(recorded.values()) <= min(captures, w["capture_hits"]),
+                             "candidate missed one or more full graph buckets")
+            else:
+                _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
+
+
 async def _change_code(c, spec, undo, reject_rank, out):
-    from .family import scheduler_source
-    engine = scheduler_source(spec)
-    program = c.engine_code if engine else c
-    owners = _cores if engine else ranks
+    from .family import source_owner
+    owner = source_owner(spec)
+    dispatch = _participants(owner)
+    programs = {role: c.engine_code if role == "engine" else c for role in dispatch}
+    program = next(iter(programs.values()))
     tick = time.perf_counter
-    data = dict(tx=uuid.uuid4().hex, spec=spec, undo=undo, epoch=program.code_epoch)
+    data = dict(tx=uuid.uuid4().hex, spec=spec, undo=undo)
     if reject_rank is not None:
         data["reject_rank"] = reject_rank
     before = await ranks(c, "status")
     _healthy(c, before)
     _graph_scope(c, before)
-    old, baseline = program.active_digest, c.baseline
-    initial = await owners(c, "status") if engine else before
+    old = program.active_digest
+    initial = {"worker": before}
+    if "engine" in dispatch:
+        initial["engine"] = await _cores(c, "status")
 
-    def check(rows, stage, digest, *, committed=False):
-        epoch = program.code_epoch + int(committed)
-        if engine:
-            if [p["pid"] for p in rows] != [p["pid"] for p in initial]:
-                raise Uncertain("scheduler process changed")
-            _check_version(rows, epoch, stage, digest)
-        else:
-            _check(rows, baseline, epoch=epoch, stage=stage, digest=digest)
+    def check(groups, stage, digest, *, committed=False):
+        for role, p in programs.items():
+            epoch = p.code_epoch + int(committed)
+            rows = groups[role]
+            if role == "engine":
+                if [r["pid"] for r in rows] != [r["pid"] for r in initial[role]]:
+                    raise Uncertain("scheduler process changed")
+                _check_version(rows, epoch, stage, digest)
+            else:
+                _check(rows, c.baseline, epoch=epoch, stage=stage, digest=digest)
 
-    if engine:
+    if "engine" in dispatch:
+        _require(all(p.code_stack == program.code_stack for p in programs.values()),
+                 "restore the previous publication before joining process roles")
         check(initial, "clean", old)
-        if any(p["lineage"] != program.code_stack for p in initial):
+        if any(row["lineage"] != program.code_stack for row in initial["engine"]):
             raise Uncertain("scheduler publication lineage mismatch")
     definitions = spec["site"].startswith("definitions.")
     approval = None
-    if definitions and not undo and not engine:
+    if definitions and not undo and owner == "worker":
         from ..managed.restart_reference import expected as cold_target
         approval = cold_target(c, before, spec)
     shapes = before[0]["graph"]["shapes"]
@@ -455,23 +544,45 @@ async def _change_code(c, spec, undo, reject_rank, out):
         progress.mark(c, action)
         t = tick()
         try:
-            return await owners(c, action, data)
+            # Each role owns its epoch, but all acknowledge one tx and revision.
+            # No inference is allowed between roles, even for verification.
+            groups = {}
+            failed = {}
+            for role, call in dispatch.items():
+                payload = {**data, "epoch": programs[role].code_epoch}
+                try:
+                    groups[role] = await call(c, action, payload)
+                except Exception as exc:
+                    if action != "abort":
+                        raise
+                    failed[role] = type(exc).__name__
+            if action == "abort":
+                out["aborted"] = {role: [{k: r.get(k) for k in ("rank", "pid", "stage", "epoch", "lineage")}
+                                         for r in rows] for role, rows in groups.items()}
+                if failed:
+                    out["abort_errors"] = failed
+                    raise Uncertain("cannot verify abort on " + ", ".join(failed))
+            return groups
         finally:
             out["timings"][action] = tick()-t
 
     try:
         prepared = await phase("prepare")
-        digest = prepared[0]["digest"]
-        _require(all(p["digest"] == digest and p["plan"] == prepared[0]["plan"]
-                     for p in prepared), "candidate identity or plan mismatch")
-        proposal = prepared[0]["plan"]
-        _require({k: proposal[k] for k in ("kind", "site", "variant", "targets") if k in proposal} == spec,
-                 "Worker prepared a different change scope")
+        plans = {role: rows[0]["plan"] for role, rows in prepared.items()}
+        digest = next(iter(prepared.values()))[0]["digest"]
+        for role, rows in prepared.items():
+            proposal = plans[role]
+            _require(all(p["digest"] == digest and p["plan"] == proposal for p in rows),
+                     "candidate identity or plan mismatch")
+            _require({k: proposal[k] for k in ("kind", "site", "variant", "targets") if k in proposal} == spec,
+                     "participant prepared a different change scope")
         if undo:
             prior = program.code_stack[-2] if len(program.code_stack) > 1 else "base"
             _require(program.code_stack and digest == prior, "wrong parent publication")
-        out["plan"] = plan = prepared[0]["plan"]
-        c.journal.record("prepared", out["request_id"], digest=digest, ranks=len(prepared), tx=data["tx"])
+        out["plan"] = plan = _combined_plan(owner, plans)
+        c.journal.record("prepared", out["request_id"], digest=digest,
+                         ranks=sum(map(len, prepared.values())), tx=data["tx"],
+                         owners={role: len(rows) for role, rows in prepared.items()})
         await phase("install")
         data["building"] = True
         built = await phase("rebuild")
@@ -486,74 +597,17 @@ async def _change_code(c, spec, undo, reject_rank, out):
         out["validation"].update(matches_baseline=_same(expected, got),
                                  matches_target=_same(wanted, got) if approval else None)
         _require(_same(wanted, got), "canary tokens, probabilities or full logits differ", outcome="ACCURACY_FAILED")
-        snapshot = await owners(c, "status")
+        snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
         check(snapshot, "built", digest)
-        for a, b, w in zip(initial, built, snapshot):
-            if not engine:
-                _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
-                         "unexpected graph rebuild count")
-            if not undo:
-                if w.get("rss_limit_kb"):
-                    _require(w["memory"]["rss_kb"] < w["rss_limit_kb"], "Worker RSS limit reached")
-                stats = w["active"]["stats"]
-                _require(not stats.get("errors"), "unsupported output at call site")
-                if "link_revision" in plan["actions"]:
-                    joint = stats.get("joint") or {}
-                    initial = b["active"]["stats"]["joint"]
-                    _require(joint and not joint["retired_calls"], "retired kernel still reached", outcome="NOT_HIT")
-                    _require(not joint["unidentified"], "cannot identify a new compiled kernel", outcome="NOT_HIT")
-                    for label in ("helpers", "launches"):
-                        for symbol, count in joint[label].items():
-                            if symbol in joint["in_graph"]:
-                                records = joint["recordings"]
-                                hit = (bool(shapes) and set(records) == set(map(str, shapes))
-                                       and all(row.get(symbol, 0) > 0 for row in records.values()))
-                            else:
-                                hit = count > initial[label][symbol]
-                            _require(hit, "new implementation not reached: " + symbol, outcome="NOT_HIT")
-                    _require(sum(joint["binaries"].values()) == sum(joint["launches"].values()),
-                             "incomplete compiled kernel evidence")
-                if plan.get("targets"):
-                    n = len(plan["targets"])
-                    current = stats.get("member_calls", [])
-                    prior = b["active"]["stats"].get("member_calls", [])
-                    _require(len(current) == len(prior) == n and sum(current) == stats["calls"],
-                             "incomplete model group evidence")
-                    if plan["recapture"]:
-                        per_member = stats.get("member_captures", [])
-                        capture = set(plan.get("capture_targets", plan["targets"]))
-                        _require(len(per_member) == n and all(
-                            type(v) is int and v >= len(shapes) if key in capture else y > x
-                            for key, v, x, y in zip(plan["targets"], per_member, prior, current)),
-                                 "model group member missed graph capture")
-                    else:
-                        missed = [site for site, x, y in zip(plan["targets"], prior, current) if y <= x]
-                        if missed:
-                            raise Refused(f"model group member not reached: missed={len(missed)}, first={missed[0]}",
-                                          outcome="NOT_HIT")
-                if plan["kind"] == "triton":
-                    _require(stats.get("jit") and not stats.get("unidentified_jit_launches"),
-                             "cannot identify the running JIT specialization")
-                if plan["recapture"]:
-                    _require(w["capture_hits"] > 0, "no candidate calls during capture")
-                    captures = stats.get("capture_calls")
-                    _require(type(captures) is int and len(shapes) <= captures <= stats["calls"],
-                             "insufficient on-stream graph recording evidence")
-                    if w["graph"].get("kind") == "full":
-                        recorded = w.get("recordings") or {}
-                        _require(set(recorded) == set(map(str, shapes))
-                                 and all(type(v) is int and v > 0 for v in recorded.values())
-                                 and sum(recorded.values()) <= min(captures, w["capture_hits"]),
-                                 "candidate missed one or more full graph buckets")
-                else:
-                    _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
+        for role in dispatch:
+            _check_execution(initial[role], built[role], snapshot[role], plans[role], shapes, role == "engine", undo)
         if not undo and definitions:
             sealed = await phase("seal")
             check(sealed, "built", digest)
-            _require(all(w["active"]["stats"].get("sealed") is True for w in sealed),
+            _require(all(w["active"]["stats"].get("sealed") is True for rows in sealed.values() for w in rows),
                      "temporary receiver probes are still installed")
             if "link_revision" in plan["actions"]:
-                _require(all(w["active"]["stats"]["joint"]["probes"] == 0 for w in sealed),
+                _require(all(w["active"]["stats"]["joint"]["probes"] == 0 for w in sealed["worker"]),
                          "a temporary declaration probe remains installed")
             progress.mark(c, "verify_unwrapped")
             out["unwrapped"] = await verify(c, shapes)
@@ -564,7 +618,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
             c.journal.record("abort", out["request_id"], tx=data["tx"], digest=old)
             restored = await phase("abort")
             check(restored, "clean", old)
-            if c.managed and any(p["lineage"] != program.code_stack for p in restored):
+            if c.managed and any(p["lineage"] != program.code_stack for rows in restored.values() for p in rows):
                 raise Uncertain("parent lineage not restored")
             out["restored"] = await verify(c, shapes)
             _healthy(c, await ranks(c, "status"))
@@ -578,18 +632,22 @@ async def _change_code(c, spec, undo, reject_rank, out):
                      output=got["output"], logits=got["logits"])
     result = await phase("commit")
     check(result, "clean", digest, committed=True)
-    program.code_epoch += 1
-    program.active_digest = digest
+    for state in programs.values():
+        state.code_epoch += 1
+        state.active_digest = digest
+        if undo:
+            state.code_stack.pop()
+        else:
+            state.code_stack.append(digest)
     if definitions:
         c.restart_target = approval["evidence"]["canary"] if approval else None
-    if undo:
-        program.code_stack.pop()
-    else:
-        program.code_stack.append(digest)
-    if engine:
-        if any(p["lineage"] != program.code_stack for p in result):
+    if "engine" in result:
+        if any(p["lineage"] != program.code_stack for p in result["engine"]):
             raise Uncertain("scheduler commit lineage mismatch")
-        out["engines"] = result
+        out["engines"] = result["engine"]
+    if "worker" in result:
+        result = result["worker"]
+    else:
         result = await ranks(c, "status")
         if any(w["graph"]["rebuilds"] != a["graph"]["rebuilds"] for w, a in zip(result, before)):
             raise Uncertain("scheduler change invalidated a Worker graph")

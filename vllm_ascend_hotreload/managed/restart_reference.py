@@ -172,10 +172,9 @@ def confirmed(reply, info):
 
 def verified(engine, plan, action, prior=None):
     """A success code alone cannot certify restored or uninstrumented execution."""
+    from ..live.family import evidence_groups, local_targets, matches_owner, source_owner
     source, spec = plan["source"], plan["spec"]
-    count = len(plan["modify"])
-    core = source.get("owner") == "engine"
-    worker_count = sum(str(label).startswith("worker:") for label in plan.get("verify", [])) if core else count
+    owner = source.get("owner", "worker")
     parents = source.get("parent_lineage", [])
 
     def sample(data):
@@ -208,21 +207,32 @@ def verified(engine, plan, action, prior=None):
                          for row in recordings.values()))))
 
     def workers(result, removed=False):
-        if core:
+        if owner == "engine":
             if (plan["runtime"].get("owner") != "engine" or len(result["workers"]) != worker_count
                     or any(w["rank"] != i or w["ok"] is not True or w["stage"] != "clean"
                            or w["lineage"] or w["active"] is not None for i, w in enumerate(result["workers"]))):
                 return False
-            rows = result["engines"]
-        else:
-            rows = result["workers"]
-        if (not count or not isinstance(rows, list) or len(rows) != count
-                or result["validation"]["snapshot"] != source["snapshot"]):
+        return (result["validation"]["snapshot"] == source["snapshot"] and
+                all(group_ok(result[role], role == "engines", count, size, removed)
+                    for role, (count, size) in groups.items()))
+
+    def group_ok(rows, core, count, size, removed):
+        if not count or not size or not isinstance(rows, list) or len(rows) != count:
             return False
         for rank, row in enumerate(rows):
             if (row["ok"] is not True or type(row["rank"]) is not int or row["rank"] != rank
-                    or row["stage"] != "clean"):
+                    or row["stage"] != "clean" or not matches_owner(plan, row, core, restored=removed)):
                 return False
+            if owner == "mixed" and removed:
+                prior_result = engine if action == "trial" else prior.get("engine", prior)
+                previous = prior_result["engines" if core else "workers"][rank]
+                same_process = (previous["pid"], previous["epoch"] + 1) == (row["pid"], row["epoch"])
+                # Retained successors can have advanced and rolled back between
+                # a publication and an explicit undo. Trials have no such gap.
+                if action == "trial" and not same_process:
+                    return False
+                if row["pid"] != previous["pid"] or row["epoch"] <= previous["epoch"]:
+                    return False
             active = row["active"]
             if removed and not parents:
                 if active is not None or row["lineage"]:
@@ -230,11 +240,18 @@ def verified(engine, plan, action, prior=None):
                 continue
             stats = active["stats"]
             hits = stats["member_calls"]
-            strategy = source.get("strategy", "swap_definition")
+            strategy = "swap_definition" if core else source.get("strategy", "swap_definition")
             expected_site = source["parent_site"] if removed else spec["site"]
             expected_lineage = parents if removed else [*parents, spec["variant"]]
             definitions = source["parent_definitions"] if removed else len(source["definitions"])
-            targets = source["parent_targets"] if removed else len(spec["targets"])
+            targets = source["parent_targets"] if removed else size
+            if owner == "mixed":
+                members = source["parent_receivers"] if removed else [m["receivers"] for m in source["definitions"]]
+                owned = [paths for paths in members if paths and local_targets(paths, core) == tuple(paths)]
+                definitions = len(owned)
+                if not owned or (not removed and sum(map(len, owned)) != size):
+                    return False
+                targets = sum(map(len, owned))
             if (strategy not in ("swap_definition", "joint_update") or stats["strategy"] != strategy
                     or strategy == "joint_update" and not joint_ok(stats, row["graph"])
                     or active["site"] != expected_site or active["digest"] != expected_lineage[-1]
@@ -253,6 +270,11 @@ def verified(engine, plan, action, prior=None):
                 and workers(result, removed=True))
 
     try:
+        if owner != source_owner(spec) or plan["runtime"].get("owner", "worker") != owner:
+            return False
+        groups = evidence_groups(plan)
+        worker_count = (groups["workers"][0] if "workers" in groups else
+                        sum(label.startswith("worker:") for label in plan["verify"]))
         if action == "rollback":
             return restored(engine, sample(prior.get("engine", prior)["before"]))
         baseline, candidate = sample(engine["before"]), sample(engine["after"])
@@ -273,7 +295,7 @@ def verified(engine, plan, action, prior=None):
             restore = engine["restoration"]
             return sample(restore["before"]) == candidate and restored(restore, baseline)
         return action == "apply"
-    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError):
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError, RecursionError):
         return False
 
 

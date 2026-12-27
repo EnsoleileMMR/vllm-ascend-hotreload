@@ -14,6 +14,8 @@ The L0 schedule dispatch sits inside the budget observer. Binding or restoring
 a schedule wrapper changes its own generation and preserves all L4 metrics.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from functools import wraps
 import os
@@ -23,6 +25,17 @@ _LIMITS = ("max_num_active_reqs", "max_num_scheduled_tokens")
 _PREFILL = "long_prefill_token_threshold"
 _FIELDS = (*_LIMITS, _PREFILL)
 _HISTORY_LIMIT = 32
+_inspecting = ContextVar("rsi_inspecting", default=False)
+
+
+@contextmanager
+def _inspection():
+    """Control RPCs may read the same methods we are measuring in inference."""
+    token = _inspecting.set(True)
+    try:
+        yield
+    finally:
+        _inspecting.reset(token)
 
 
 def _limits(scheduler) -> tuple[int, int]:
@@ -43,6 +56,7 @@ def _capacity(scheduler) -> tuple[int, int]:
     )
 
 
+@_inspection()
 def _drained(core) -> bool:
     # Both abort and wait cause PAUSED_NEW. A paused scheduler also excludes
     # some waiting requests from has_work(), including streaming sessions.
@@ -265,6 +279,7 @@ class _LiveLimits:
         if actual != target or any(type(n) is not int for n in actual):
             raise RuntimeError("scheduler did not retain requested settings")
 
+    @_inspection()
     def handle(self, core, payload: dict) -> dict:
         scheduler = core.scheduler
         drained = _drained(core)
@@ -430,6 +445,7 @@ def _install(core_class) -> None:
     pause = core_class.pause_generation
 
     @wraps(pause)
+    @_inspection()
     def record_pause(self, mode="abort", clear_cache=True):
         self._rsi_wait_requested = False
         result = pause(self, mode=mode, clear_cache=clear_cache)

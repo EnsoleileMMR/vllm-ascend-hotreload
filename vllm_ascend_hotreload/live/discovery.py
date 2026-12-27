@@ -11,7 +11,7 @@ import os
 import sys
 import types
 
-from .family import definition_path
+from .family import definition_path, local_targets
 from .sites import Target
 from ..managed.planner import digest
 from ..managed.source import _definition, _installed_node, matches
@@ -313,19 +313,26 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
             info.update(level="L2" if graph and graphs else "L0", guard=_evidence(sites, references))
     if issues:
         info["receivers"] = sorted(sites)[:128]
+        if any(item["reason"] not in ("MODULE_NOT_LOADED", "NO_LIVE_RECEIVER") for item in issues):
+            # An ambiguous Worker is not evidence of sole EngineCore ownership.
+            info.update(incomplete=True, diagnostics=issues[:4])
         return {}, {"matches": [], "diagnostics": issues[:4], "process": info}
     return sites, {"matches": sorted(sites), "process": info}
 
 
 def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=None):
     """Read inert metadata from an authenticated grant, without executing the candidate."""
+    engine = owner_lookup is not None
+    local = local_targets(targets, engine)
+    if not local:
+        raise ValueError("participant has no signed targets")
     statements = ast.parse(grant.payload).body
     changes = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
                and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
                and stmt.targets[0].id == "__rsi_bundle__"]
-    if changes:
-        if owner_lookup is not None:
-            raise ValueError("joint module declarations require Worker ownership")
+    if changes and engine and local == targets:
+        raise ValueError("joint module declarations require Worker ownership")
+    if changes and not engine:
         from .joint import inspect_modules
         declaration, = changes
         recipe = ast.literal_eval(declaration.value)
@@ -338,6 +345,8 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
     bindings = ast.literal_eval(declaration.value)
     if type(bindings) is not tuple or not 1 <= len(bindings) <= 8:
         raise ValueError("invalid definition inventory")
+    if tuple(sorted(key for _, keys, _ in bindings for key in keys)) != targets:
+        raise ValueError("signed inventory does not cover complete scope")
     active = getattr(participant, "active", None)
     if active is not None:
         from .definitions import Definitions
@@ -347,7 +356,10 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
     required = {m.site for m in active.members} if active is not None else set()
     sites = {}
     for identity, keys, guards in bindings:
-        if required.intersection(keys) or "parent" in identity:
+        if not keys or local_targets(keys, engine) not in ((), keys):
+            raise ValueError("a definition must have one owner role")
+        own = keys[0] in local
+        if own and (required.intersection(keys) or "parent" in identity):
             if not required.issuperset(keys) or not active or identity.get("parent") != active.digest:
                 raise ValueError("wrong parent definition")
             required.difference_update(keys)
@@ -356,11 +368,16 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
         else:
             found, row = discover_definition(participant.runner, identity, worker=participant.worker,
                                              compiled=participant.compiled, graphs=participant.graphs.plan)
+        if not own:
+            info = row["process"]
+            if found or any(info.get(k) for k in ("receivers", "references", "module_function", "incomplete")):
+                raise ValueError("unexpected dependency on a different process role")
+            continue
         if (not found or tuple(sorted(found)) != keys or sites.keys() & found.keys()
                 or row["process"]["guard"] not in guards):
             raise ValueError("live definition or dependencies changed since discovery")
         sites.update(found)
-    if required or tuple(sorted(sites)) != targets:
+    if required or tuple(sorted(sites)) != local:
         raise ValueError("incomplete definition inventory")
     return sites
 

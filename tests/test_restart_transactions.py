@@ -292,8 +292,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(f.__func__.__code__, prev)
         self.assert_clean()
 
-    async def test_update_engine_schedule_and_helper_as_one_revision(self):
-        from vllm_ascend_hotreload.managed.quick import compact
+    def scheduler_case(self, shapes=()):
         module = "vllm_ascend.test_schedule"
         path = self.file.with_name("test_schedule.py")
         code = b"""from tests.test_live_scheduler import Scheduler
@@ -307,6 +306,8 @@ class LiveScheduler(Scheduler):
         return super().schedule(requests, tokens)
     def dormant(self):
         return 1
+    def get_request_counts(self):
+        return super().get_request_counts()
 """
         path.write_bytes(code)
         git(self.repo, "add", ".")
@@ -318,7 +319,7 @@ class LiveScheduler(Scheduler):
         spec.loader.exec_module(scheduler)
         sys.modules[module] = scheduler
         self.addCleanup(sys.modules.pop, module, None)
-        service = self.deploy("sched")
+        service = self.deploy("sched", shapes=shapes)
         target = self.client.engine_core.scheduler
         target.__class__ = scheduler.LiveScheduler
         prior = target.schedule
@@ -334,6 +335,12 @@ class LiveScheduler(Scheduler):
         path.write_bytes(code.replace(b"self.make_data(requests,", b"self.make_data(requests + 0,")
                          .replace(b"super().schedule(requests, tokens)", b"super().schedule(requests, tokens + 0)"))
         msg = {"worktree": str(self.repo), "auto_resolve": True}
+        return service, msg, prior, original, path, scheduler
+
+    async def test_update_engine_schedule_and_helper_as_one_revision(self):
+        from vllm_ascend_hotreload.managed.quick import compact
+        service, msg, prior, original, path, scheduler = self.scheduler_case()
+        target = prior.__self__
         trial = await service.handle({**msg, "action": "trial", "request_id": "sched-1"})
         self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:900])
         self.assertEqual(trial["plan"]["modify"], ["engine"])
@@ -354,6 +361,119 @@ class LiveScheduler(Scheduler):
         self.assertEqual(missed["code"], "REJECTED", str(missed)[:500])
         self.assertTrue(missed["evidence"]["baseline_restored"])
         self.assertIs(prior.__func__.__code__, original)
+        self.assert_clean()
+
+    async def test_one_schedule_and_worker_revision_with_graphs(self):
+        from benchmarks.rsi_coverage import _hits
+        from vllm_ascend_hotreload.managed.quick import compact
+        service, msg, prior, original, path, _ = self.scheduler_case((1, 2))
+        self.file.write_bytes(EQUAL)
+        saved = [fn.__func__.__code__ for fn in self.aliases]
+        trial = await service.handle({**msg, "action": "trial", "request_id": "unified"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:1200])
+        self.assertEqual(trial["plan"]["modify"], ["engine", "worker:0", "worker:1"])
+        self.assertTrue(trial["plan"]["runtime"]["recapture"])
+        self.assertEqual(trial["plan"]["runtime"]["levels"], ["L0", "L2"])
+        self.assertIs(_hits(trial["evidence"], trial["plan"]), True)
+        coverage = compact(trial)["coverage"]
+        self.assertEqual((coverage["hit_engines"], coverage["hit_workers"]), (1, 2))
+        self.assertIs(prior.__func__.__code__, original)
+        for role in ("engines", "workers"):
+            for stage in ("candidate", "recovery"):
+                corrupt = deepcopy(trial["evidence"])
+                (corrupt if stage == "candidate" else corrupt["restoration"])[role].pop()
+                self.assertFalse(ref.verified(corrupt, trial["plan"], "trial"))
+            for key, value in (("role", "api"), ("pid", -1), ("receivers", []), ("epoch", 123)):
+                corrupt = deepcopy(trial["evidence"])
+                corrupt[role][0][key] = value
+                self.assertFalse(ref.verified(corrupt, trial["plan"], "trial"))
+        keep = await service.handle({"action": "apply", "trial_id": "unified", "request_id": "keep-all"})
+        self.assertEqual(keep["code"], "COMMITTED", str(keep)[:900])
+        self.assertIsNot(prior.__func__.__code__, original)
+        self.assertTrue(all(fn.__func__.__code__ is not old for fn, old in zip(self.aliases, saved)))
+        self.assertEqual(self.control.code_stack, self.control.engine_code.code_stack)
+        undo = await service.handle({"action": "rollback", "request_id": "undo-all"})
+        self.assertEqual(undo["code"], "ROLLED_BACK", str(undo)[:900])
+        self.assertIs(prior.__func__.__code__, original)
+        self.assertTrue(all(fn.__func__.__code__ is old for fn, old in zip(self.aliases, saved)))
+        self.assert_clean()
+
+    async def test_missed_scheduler_or_failed_worker_restores_both_roles(self):
+        service, msg, prior, original, path, _ = self.scheduler_case()
+        self.file.write_bytes(EQUAL)
+        saved = [fn.__func__.__code__ for fn in self.aliases]
+
+        def fail(action, replies):
+            if action == "seal":
+                replies[1].update(ok=False, error="second rank failed")
+
+        original_inject = self.client.inject
+        for key in ("seal", "miss"):
+            self.client.inject = fail if key == "seal" else original_inject
+            if key == "miss":
+                path.write_bytes(path.read_bytes().replace(b"return 1", b"return 2"))
+            reply = await service.handle({**msg, "action": "trial", "request_id": "failed-" + key})
+            self.assertEqual(reply["code"], "REJECTED", str(reply)[:900])
+            self.assertTrue(reply["evidence"]["baseline_restored"])
+            self.assertEqual(set(reply["evidence"]["aborted"]), {"worker", "engine"})
+            self.assertIs(prior.__func__.__code__, original)
+            self.assertTrue(all(fn.__func__.__code__ is old for fn, old in zip(self.aliases, saved)))
+            self.assert_clean()
+
+    async def test_engine_and_workers_keep_and_revert_same_lineage(self):
+        service, msg, prior, original, path, _ = self.scheduler_case()
+        first = path.read_bytes()
+        publications = []
+        for number in (1, 2):
+            path.write_bytes(first.replace(b"requests + 0", b"requests" + b" + 0" * number))
+            self.file.write_bytes(EQUAL.replace(b".clone()", b".clone()" * number))
+            reply = await service.handle({**msg, "action": "apply", "request_id": f"revision-{number}"})
+            self.assertEqual(reply["code"], "COMMITTED", str(reply)[:750])
+            publications.append(prior.__func__.__code__)
+            self.assertEqual(self.control.code_stack, self.control.engine_code.code_stack)
+            self.assertEqual(len(self.control.code_stack), number)
+        for number, expected in enumerate((publications[0], original)):
+            result = await service.handle({"action": "rollback", "request_id": f"undo-{number}"})
+            self.assertEqual(result["code"], "ROLLED_BACK", str(result)[:750])
+            self.assertIs(prior.__func__.__code__, expected)
+            self.assertEqual(self.control.code_stack, self.control.engine_code.code_stack)
+        self.assert_clean()
+
+    async def test_scheduler_control_calls_cannot_count_as_user_execution(self):
+        service, msg, prior, original, path, _ = self.scheduler_case()
+        path.write_bytes(path.read_bytes().replace(b"return super().get_request_counts()",
+                                                   b"return tuple(super().get_request_counts())"))
+        result = await service.handle({**msg, "action": "trial", "request_id": "control-only"})
+        self.assertEqual(result["code"], "REJECTED", str(result)[:840])
+        self.assertIn("get_request_counts", result["evidence"]["reason"])
+        self.assertIs(prior.__func__.__code__, original)
+        self.assert_clean()
+
+    async def test_truncated_worker_inventory_blocks_scheduler_publication(self):
+        service, msg, *_ = self.scheduler_case()
+        original = self.client.inject
+
+        def truncated(action, replies):
+            original(action, replies)
+            if action == "source_targets":
+                replies[0]["process"].update(incomplete=True, diagnostics=[{"reason": "DISCOVERY_LIMIT"}])
+
+        self.client.inject = truncated
+        plan = await service.handle({**msg, "action": "plan"})
+        self.assertEqual(plan["code"], "COLD_START_REQUIRED", str(plan)[:500])
+        self.assertEqual(self.client.calls["install"], 0)
+        self.assert_clean()
+
+    async def test_new_cross_role_alias_invalidates_saved_plan(self):
+        service, msg, prior, original, *_ = self.scheduler_case()
+        self.file.write_bytes(EQUAL)
+        plan = await service.handle({**msg, "action": "plan"})
+        self.assertEqual(plan["code"], "PLANNED", str(plan)[:500])
+        self.client.workers[0].model_runner.late_alias = prior
+        apply = await service.handle({"action": "apply", "plan_id": plan["plan_id"], "request_id": "late"})
+        self.assertIn(apply["code"], {"STALE_PLAN", "COLD_START_REQUIRED"})
+        self.assertIs(prior.__func__.__code__, original)
+        self.assertEqual(self.client.calls["install"], 0)
         self.assert_clean()
 
     async def test_graphs_capture_once_each_way_and_leave_no_probe(self):

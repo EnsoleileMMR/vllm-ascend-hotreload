@@ -163,14 +163,18 @@ def compact(reply):
             out["canary_match"] = validation[key]
     _schedule_result(out, engine)
     if runtime.get("kind") in ("python", "native", "triton") and plan.get("modify"):
-        roles = "engines" if source.get("owner") == "engine" else "workers"
-        stats = [(w.get("active") or {}).get("stats") or {} for w in engine.get(roles, [])]
-        targets = len(plan["spec"].get("targets") or [runtime.get("site")])
-        hits = [row.get("member_calls", [row.get("calls", 0)]) for row in stats]
-        if hits and all(all(type(v) is int and v >= 0 for v in values) for values in hits):
-            out["coverage"] = {roles: len(plan["modify"]),
-                               "hit_" + roles: sum(len(v) == targets and min(v, default=0) > 0 for v in hits),
-                               "calls": sum(map(sum, hits))}
+        from ..live.family import evidence_groups
+        for role, (count, targets) in evidence_groups(plan).items():
+            stats = [(w.get("active") or {}).get("stats") or {} for w in engine.get(role, [])]
+            hits = [row.get("member_calls", [row.get("calls", 0)]) for row in stats]
+            if not hits or not all(all(type(v) is int and v >= 0 for v in values) for values in hits):
+                continue
+            coverage = out.setdefault("coverage", {"calls": 0})
+            coverage[role] = count
+            coverage["hit_" + role] = sum(len(v) == targets and min(v, default=0) > 0 for v in hits)
+            coverage["calls"] += sum(map(sum, hits))
+            if role == "engines":
+                continue
             if runtime.get("recapture"):
                 out["coverage"]["capture_calls"] = sum(s.get("capture_calls", 0) for s in stats)
             if stats[0].get("rebuilt_chain"):

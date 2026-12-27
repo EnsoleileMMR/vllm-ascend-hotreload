@@ -42,7 +42,9 @@ class Plan:
         affected = set()
         for item in (runtime["actions"] if runtime.get("kind") == "batch" else [runtime]):
             site = item["site"]
-            if site.startswith("api."):
+            if item.get("owner") == "mixed":
+                affected.update(scope[1:])
+            elif site.startswith("api."):
                 affected.add("api")
             elif site.startswith("engine.") or site.startswith("scheduler.") or item.get("owner") == "engine":
                 affected.add("engine")

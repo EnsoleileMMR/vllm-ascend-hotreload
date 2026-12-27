@@ -97,24 +97,30 @@ def _hits(engine, plan):
                                 for k in limits) for a, b in zip(before, metrics))):
             return True
         return None
-    owner = (plan.get("source") or {}).get("owner")
-    workers = engine.get("engines" if owner == "engine" else "workers") or []
-    if len(workers) != len(plan["modify"]):
+    from vllm_ascend_hotreload.live.family import evidence_groups
+    results = [_group_hits(engine.get(role) or [], count, targets, plan, role == "workers")
+               for role, (count, targets) in evidence_groups(plan).items()]
+    return None if None in results else all(results)
+
+
+def _group_hits(workers, count, targets, plan, devices):
+    from vllm_ascend_hotreload.live.family import matches_owner
+    if not count or not targets or len(workers) != count:
         return None
-    targets = len(plan["spec"].get("targets") or [plan["spec"].get("site")])
     for rank, worker in enumerate(workers):
         active = worker.get("active") or {}
         stats = active.get("stats") or {}
         calls = stats.get("member_calls", [stats.get("calls")])
         if (worker.get("ok") is not True or type(worker.get("rank")) is not int or worker["rank"] != rank
                 or worker.get("stage") != "clean" or len(calls) != targets or stats.get("errors")
+                or not matches_owner(plan, worker, not devices)
                 or active.get("site") != plan["spec"].get("site")
                 or plan["spec"].get("variant") not in (active.get("variant"), active.get("digest"))
                 or any(type(n) is not int or n < 0 for n in calls) or sum(calls) != stats.get("calls")):
             return None
         if not all(calls):
             return False
-        if plan["runtime"].get("recapture"):
+        if devices and plan["runtime"].get("recapture"):
             graph = worker.get("graph") or {}
             if (not _positive(stats.get("capture_calls")) or not graph.get("shapes")
                     or not all(_positive(graph["replays"].get(str(s))) for s in graph["shapes"])):

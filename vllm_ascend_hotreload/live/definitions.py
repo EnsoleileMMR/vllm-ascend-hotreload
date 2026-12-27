@@ -6,6 +6,7 @@ import types
 from uuid import uuid4
 
 from ..managed.source import _compile_body, _definition
+from ..live_scheduler import _inspecting
 
 
 class _Member:
@@ -51,6 +52,8 @@ class _Probe:
         self.members[key] = member
 
     def __call__(self, owner=None):
+        if _inspecting.get():
+            return
         member = self.members.get(id(owner) if self.bound else None)
         if member is None or not member.installed:
             # Let every rank finish its canary, then fail the transaction.

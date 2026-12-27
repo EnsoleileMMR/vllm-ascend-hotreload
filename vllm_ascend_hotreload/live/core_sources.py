@@ -1,11 +1,10 @@
 """Use the shared function transaction on live EngineCore scheduler objects."""
 from dataclasses import replace
-import os
 from types import SimpleNamespace
 
 from . import packages
 from .discovery import process, resolve_signed
-from .family import scheduler_source, validate_family
+from .family import source_owner, validate_family
 from .plan import classify
 from .worker import Participant
 
@@ -13,13 +12,15 @@ from .worker import Participant
 class SchedulerOwner(Participant):
     """Serialized by the EngineCore utility loop. No device or per-step hook."""
 
+    role = "engine"
+
     def __init__(self, core):
         self.core = core
         self.worker = SimpleNamespace(rank=getattr(core, "engine_index", 0))
         self._init_code()
 
     def status(self):
-        return {**self._code_status(), "pid": os.getpid()}
+        return self._code_status()
 
     def _check_binding(self, patch):
         if patch and any(member.target.owner is not self.core.scheduler for member in patch.members):
@@ -27,7 +28,7 @@ class SchedulerOwner(Participant):
 
     def _classify(self, spec, *, resolved=None):
         validate_family(spec)
-        if (not self.managed or not spec["site"].startswith("definitions.") or not scheduler_source(spec)
+        if (not self.managed or not spec["site"].startswith("definitions.") or source_owner(spec) == "worker"
                 or len(spec["site"].split(".")) != 3 or len(self.layers) >= 15):
             raise ValueError("expected a complete scheduler definition set")
 

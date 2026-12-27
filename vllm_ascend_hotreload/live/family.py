@@ -25,8 +25,46 @@ def definition_path(path):
     return all(not part.startswith("__") for part in path.split("."))
 
 
-def scheduler_source(spec):
-    return bool(spec.get("targets")) and all(key.startswith("engine.scheduler.") for key in spec["targets"])
+def local_targets(targets, engine):
+    return tuple(key for key in targets if key.startswith("engine.scheduler.") == engine)
+
+
+def source_owner(spec):
+    targets = spec.get("targets", ())
+    if not local_targets(targets, True):
+        return "worker"
+    return "mixed" if local_targets(targets, False) else "engine"
+
+
+def evidence_groups(plan):
+    """Expected process counts and receiver counts for each role in a receipt."""
+    owner = (plan.get("source") or {}).get("owner", "worker")
+    targets = plan["spec"].get("targets") or [plan["spec"].get("site")]
+    total = len(plan["modify"])
+    if owner != "mixed":
+        return {"engines" if owner == "engine" else "workers": (total, len(targets))}
+    cores = sum(key.split(":")[0] == "engine" for key in plan["modify"])
+    return {"engines": (cores, len(local_targets(targets, True))),
+            "workers": (total - cores, len(local_targets(targets, False)))}
+
+
+def matches_owner(plan, row, core, *, restored=False):
+    """Check process identity independently of the digest shared by both roles."""
+    source = plan.get("source") or {}
+    if source.get("owner") != "mixed":
+        return True
+    role = "engine" if core else "worker"
+    if (row.get("role") != role or type(row.get("epoch")) is not int or row["epoch"] <= 0
+            or type(row.get("pid")) is not int or row["pid"] <= 0):
+        return False
+    for method in source["definitions"]:
+        pids = [p["pid"] for p in method["processes"]
+                if p["role"] == role and p["dp" if core else "rank"] == row["rank"]]
+        if pids != [row["pid"]]:
+            return False
+    paths = (sorted(key for keys in source.get("parent_receivers", []) for key in keys)
+             if restored else plan["spec"]["targets"])
+    return row.get("receivers") == list(local_targets(paths, core))
 
 
 def definition_site(targets, snapshot, pin=None):
@@ -35,7 +73,7 @@ def definition_site(targets, snapshot, pin=None):
             or type(targets) is not list or not 1 <= len(targets) <= 128
             or not all(definition_path(s) for s in targets)
             or targets != sorted(set(targets))):
-        raise ValueError("expected all distinct Worker sites for a frozen revision")
+        raise ValueError("expected distinct live sites for a frozen revision")
     body = "\n".join(targets).encode("ascii")
     if len(body) > 8 * 1024:
         raise ValueError("target paths exceed 8 KiB")
@@ -54,8 +92,8 @@ def validate_family(spec):
     if site.startswith("definitions."):
         parts = site.split(".")
         expected = definition_site(spec["targets"], parts[1], parts[3] if len(parts) == 4 else None)
-        if any(key.startswith("engine.") for key in spec["targets"]) and not scheduler_source(spec):
-            raise ValueError("a single owner set must cover the entire revision")
+        if len(parts) != 3 and source_owner(spec) != "worker":
+            raise ValueError("cold Worker receipts cannot authorize scheduler changes")
     else:
         expected = family_site(spec["targets"])
     if site != expected:
