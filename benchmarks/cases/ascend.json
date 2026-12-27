@@ -556,5 +556,162 @@
     "update_s": null,
     "saved_s": null,
     "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-23492",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 23492,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/23492",
+    "base": "85d7ed77cef62544d712fcf8ba3e72e1b16d97e7",
+    "target": "8949320346c229f462ef98b8f13e5f87fe2d6049",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/8949320346c229f462ef98b8f13e5f87fe2d6049.diff",
+    "target_snapshot": "d0c34ac70150d2edf0897316ef5b8d3680a5940c0781dec0b662d7e09d6017ff",
+    "files": [
+      "release_notes/fragments/23492.yaml",
+      "tests/ut/models/test_kimi_k3_pp_sp.py",
+      "tests/ut/models/test_kimi_spec_cpu_length_sync.py",
+      "tests/ut/worker/test_model_runner_v2.py",
+      "tests/ut/worker/test_spec_pp_cpu_counts.py",
+      "tests/ut/worker/v2/test_model_runner_cpu_lengths.py",
+      "vllm_ascend/worker/v2/model_runner.py"
+    ],
+    "symbols": [
+      "NPUModelRunner._prepare_inputs_impl",
+      "NPUModelRunner._update_seq_lens_cpu"
+    ],
+    "purpose": "向量化 CPU 端序列长度镜像的更新，复用已有草稿长度。",
+    "changes": [
+      "修改调用方及方法签名，改用 NumPy 共享视图完成批量原地写入。"
+    ],
+    "levels": [
+      "L0"
+    ],
+    "dependencies": [
+      "请求位置映射和草稿计数",
+      "CPU 张量与 NumPy 共享存储",
+      "从设备向主机复制的完成事件"
+    ],
+    "conditions": "V2，新请求和缓存请求混合，分别验证有无投机步的情况。",
+    "resources": "与原始父提交兼容的 vLLM 及模型。发行版 Qwen4 权重支持在此之后合入。",
+    "support": "完整差异已核对，静态规划阻塞，尚未实机复现。",
+    "gap": "当前不能证明先后两种写入形式指向相同存储，方法形参也有变化。",
+    "verification": "比对逐请求长度、填充区、共享视图数据指针与输出分数，核验 D2H 同步和恢复。",
+    "minimal_case": "V2，新请求和缓存请求混合，分别验证有无投机步的情况。比对逐请求长度、填充区、共享视图数据指针与输出分数，核验 D2H 同步和恢复。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-25183",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 25183,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/25183",
+    "base": "478442304cf604a27c74764fa8a51e066e913084",
+    "target": "cf81dfd2835aa865df7797474e7e7b6b799cf8f7",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/cf81dfd2835aa865df7797474e7e7b6b799cf8f7.diff",
+    "target_snapshot": "ac8db653a1e48b5ae7cd989fa08316ddc6b06fb62bfef600f7685ee6625b148c",
+    "files": [
+      "tests/ut/worker/test_model_runner_v2_mamba.py",
+      "vllm_ascend/worker/v2/attn_utils.py",
+      "vllm_ascend/worker/v2/model_states/mamba_hybrid.py"
+    ],
+    "symbols": [
+      "build_attn_metadata",
+      "_partition_gdn_groups",
+      "_build_attn_metadata_for_batch"
+    ],
+    "purpose": "在存在 QSA 步骤钩子时复用 GDN 组元数据。",
+    "changes": [
+      "新增可选的步骤前回调并将组内各层的物理块表写回移到 QSA 处理之前。"
+    ],
+    "levels": [
+      "L0",
+      "L2"
+    ],
+    "dependencies": [
+      "物理块表和层槽位",
+      "局部回调及闭包",
+      "捕图前的元数据写入顺序"
+    ],
+    "conditions": "V2、PCP 关闭、至少两个可共享布局且允许更新块表的 GDN 组，同时存在 QSA 钩子。",
+    "resources": "Qwen4Exp，兼容的 Ascend 950 运行环境。",
+    "support": "完整差异已核对，静态规划阻塞，尚未实机复现。",
+    "gap": "新增回调、签名及共享状态写入超出现有直接替换范围。",
+    "verification": "核对复用的组数非零、每组块表与层槽位、写回顺序、捕图与普通路径的输出及恢复。",
+    "minimal_case": "V2、PCP 关闭、至少两个可共享布局且允许更新块表的 GDN 组，同时存在 QSA 钩子。核对复用的组数非零、每组块表与层槽位、写回顺序、捕图与普通路径的输出及恢复。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-25143",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 25143,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/25143",
+    "base": "8e48dfb6dea9395bcdda568977219cd7b673642a",
+    "target": "4a155ed8bbbfed15b13b0b73cc1b43dbb93e5acb",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/4a155ed8bbbfed15b13b0b73cc1b43dbb93e5acb.diff",
+    "target_snapshot": "3d38c2436481b2f7506bea8559b39a0fa192bdec0ecafaca690c85502267e03c",
+    "files": [
+      "release_notes/fragments/25143.yaml",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc.py",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_core.py",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_fused.py",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_moe_tiling.py",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_shared_expert_gate_add.py",
+      "tests/ut/_310p/fused_moe/test_shared_experts_overlap_310.py",
+      "tests/ut/models/test_qwen4_exp_ple_sleep.py",
+      "tests/ut/ops/test_fused_moe.py",
+      "tests/ut/ops/test_hc_combine_rowpair_cpu.py",
+      "tests/ut/ops/test_hc_compile_scope.py",
+      "tests/ut/ops/test_linear.py",
+      "tests/ut/ops/test_qwen4_exp_hc.py",
+      "tests/ut/ops/test_shared_activation_overlap.py",
+      "tests/ut/ops/test_shared_gate_add_compile.py",
+      "tests/ut/ops/test_shared_mxfp_activation.py",
+      "tests/ut/ops/test_textgr_decomposed_cpu.py",
+      "tests/ut/quantization/methods/w4a8/test_situ_device_integration.py",
+      "vllm_ascend/_310p/fused_moe/fused_moe.py",
+      "vllm_ascend/_310p/fused_moe/shared_experts.py",
+      "vllm_ascend/models/qwen4_exp/hc_fused.py",
+      "vllm_ascend/ops/fused_moe/fused_moe.py",
+      "vllm_ascend/ops/fused_moe/shared_experts.py",
+      "vllm_ascend/ops/register_custom_ops.py",
+      "vllm_ascend/ops/triton/docs/qwen4_exp_hc_combine_final.md",
+      "vllm_ascend/ops/triton/docs/shared_expert_gate_add.md",
+      "vllm_ascend/ops/triton/qwen4_exp/hc.py",
+      "vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py",
+      "vllm_ascend/quantization/methods/w4a8/w4a8.py"
+    ],
+    "symbols": [
+      "_hc_combine_final_rowpair_kernel",
+      "_hc_combine_norm_impl",
+      "_shared_expert_gate_add_kernel",
+      "shared_expert_gate_add"
+    ],
+    "purpose": "优化 HC 小批路径并融合共享专家输出。",
+    "changes": [
+      "增加 Triton 分解和融合实现，修改模型、算子注册、共享专家和量化路径。"
+    ],
+    "levels": [
+      "L0",
+      "L1",
+      "L2",
+      "L4"
+    ],
+    "dependencies": [
+      "派生的 NZ 权重和注册信息",
+      "图中的分支选择和多流顺序",
+      "TP 归约和共享专家并行布局"
+    ],
+    "conditions": "Qwen4Exp BF16 小批解码及预填充。共享专家融合还依赖并行和归约配置。",
+    "resources": "Ascend 950，多卡推理及可构建派生权重的兼容基线。",
+    "support": "完整差异已核对，静态规划阻塞，尚未实机复现。",
+    "gap": "结构、注册和派生状态存在依赖，单独重捕 HC 无法覆盖整份差异。",
+    "verification": "检查 HC 在 1、16、17、33、80 行的实际分支，验证融合前后归约顺序、各层输出误差和回滚。",
+    "minimal_case": "Qwen4Exp BF16 小批解码及预填充。共享专家融合还依赖并行和归约配置。检查 HC 在 1、16、17、33、80 行的实际分支，验证融合前后归约顺序、各层输出误差和回滚。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
   }
 ]
