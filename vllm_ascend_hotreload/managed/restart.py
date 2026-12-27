@@ -30,6 +30,8 @@ class File:
             return "support"
         if root in PACKAGES and path.endswith(".py"):
             return "python"
+        if self.path.startswith("hr-ops/") and self.path.endswith(".json"):
+            return "extension"
         if path.endswith((".cpp", ".hpp", ".cc", ".c", ".h", ".cu", ".asc", ".so", ".cuh")):
             return "native"
         return "build"
@@ -309,6 +311,9 @@ def analyze(snapshot, *, allow_triton=False):
     for f in snapshot.files:
         if f.role == "support":
             continue
+        if f.role == "extension":
+            blockers.append({"path": f.path, "code": "EXTENSION_IMPORT_REQUIRED"})
+            continue
         if f.role in ("native", "build") and not f.path.endswith(".py"):
             blockers.append({"path": f.path, "code": "NATIVE_PACKAGE_REQUIRED" if f.role == "native" else
                              "BUILD_REQUIRED"})
@@ -354,7 +359,7 @@ def analyze(snapshot, *, allow_triton=False):
     return edits
 
 
-def materialize(snapshot, dest):
+def materialize(snapshot, dest, *, workspace=None):
     """Overlay changed Python files on an independent, regular installed package.
 
     Mirror the paths to the edits. Link unchanged siblings to their installed
@@ -364,8 +369,15 @@ def materialize(snapshot, dest):
     if not snapshot.files:
         raise Rejected("NO_SOURCE_CHANGE", "a cold target requires a non-empty source delta")
     roots, changed = {}, {}
+    extensions = any(f.role == "extension" for f in snapshot.files)
+    if extensions:
+        from .extensions import checked_image, manifests
+        if workspace is None:
+            raise Rejected("NATIVE_NOT_ENROLLED", "cold extension needs a trusted build directory")
+        for name, row in manifests(snapshot).items():
+            changed[Path(name + ".so")] = checked_image(workspace, row)
     for row in snapshot.files:
-        if row.role == "support":
+        if row.role in ("support", "extension") or row.role == "native" and extensions:
             continue
         if row.role != "python":
             raise Rejected("BUILD_REQUIRED", f"an installed build is needed for {row.path}")

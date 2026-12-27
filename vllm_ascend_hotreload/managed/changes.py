@@ -284,7 +284,7 @@ async def resolve_group(snapshot, workspace, lookup):
 def _group(snapshot):
     files, old, new = {}, {}, {}
     for row in snapshot.files:
-        if row.role == "support":
+        if row.role in ("support", "extension", "native"):
             continue
         if row.role != "python" or row.operation == "delete":
             raise Rejected("BUILD_REQUIRED" if row.role != "python" else "REMOVE_MODULE", row.path)
@@ -371,6 +371,8 @@ def _group(snapshot):
     if touched & registered.keys():
         raise Rejected("DISPATCHER_DEPENDENCY", "registered implementation must retain the same call interface")
     covered = _closure(after, roots) | _closure(before, roots)
+    from .extensions import bind
+    artifacts = bind(snapshot, new, binds, _closure(after, roots))
     if set(changes) - covered:
         raise Rejected("UNREACHED_DEFINITION", sorted(set(changes) - covered)[0])
     if len(changes) + len(binds) > 128:
@@ -390,7 +392,8 @@ def _group(snapshot):
             continue
         if name in binds:
             group["imports"][key] = (a.imports.get(key), b.imports.get(key))
-            summary.append({"symbol": name, "operation": binds[name], "kind": "import"})
+            summary.append({"symbol": name, "operation": binds[name],
+                            "kind": "native" if name in artifacts else "import"})
             continue
         fn = b.defs.get(key)
         op = changes.get(name, "observe")
@@ -431,6 +434,7 @@ def _group(snapshot):
         raise Rejected("UNOBSERVABLE_JIT", "a changed kernel has no observable launch")
     edges = {k: sorted(v & (touched | roots)) for k, v in sorted(after.items()) if k in touched | roots}
     return entries, {"modules": modules, "changes": summary, "launches": sorted(terminals),
+                     **({"artifacts": artifacts} if artifacts else {}),
                      "parameters": parameters,
                      "dependencies": {k: v for k, v in edges.items() if v},
                      "jit": any(kinds[k] == "triton" for k in changes)}

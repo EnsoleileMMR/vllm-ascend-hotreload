@@ -68,10 +68,12 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         try:
             edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval)
         except NeedsRebuild as exc:
-            if (not automatic or any(row.role not in ("python", "support") for row in snapshot.files)
-                    or any(item["code"] in ("INITIALIZER_DEPENDENCY", "PERSISTENT_WRITE", "REQUIRES_RESTART",
-                                            "NATIVE_PACKAGE_REQUIRED", "BUILD_REQUIRED")
-                           for item in exc.report["blockers"])):
+            fatal = {"INITIALIZER_DEPENDENCY", "PERSISTENT_WRITE", "REQUIRES_RESTART", "BUILD_REQUIRED"}
+            if not any(row.role == "extension" for row in snapshot.files):
+                fatal.add("NATIVE_PACKAGE_REQUIRED")
+            if (not automatic or any(row.role not in ("python", "support", "extension", "native")
+                                     for row in snapshot.files)
+                    or any(item["code"] in fatal for item in exc.report["blockers"])):
                 raise
             from .changes import resolve_group
             edits, bundle = await resolve_group(snapshot, workspace, lookup)
@@ -183,6 +185,9 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     ]).encode()
     if len(payload) > 256 * 1024:
         raise NeedsRebuild(snapshot, [{"code": "PACKAGE_TOO_LARGE"}])
+    if bundle and bundle.get("artifacts"):
+        from .extensions import publish
+        await asyncio.to_thread(publish, workspace, bundle["artifacts"])
     spec = {"kind": "python", "site": site, "variant": workspace.publish(_ForwardGroup(payload), site),
             "targets": paths}
     source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
@@ -197,12 +202,16 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                       dependencies=bundle["dependencies"])
         if bundle.get("parameters"):
             source["parameters"] = bundle["parameters"]
+        if bundle.get("artifacts"):
+            source["artifacts"] = bundle["artifacts"]
     if current:
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),
                       parent_definitions=len(parents), parent_strategy=previous["strategy"])
         if previous["strategy"] == "joint_update":
             source["parent_parameters"] = previous.get("parameters", {})
+            if previous.get("artifacts"):
+                source["parent_artifacts"] = previous["artifacts"]
         if owner == "mixed":
             source["parent_receivers"] = [m["receivers"] for m in parents.values()]
     if pin:

@@ -31,7 +31,7 @@ def _launch(argv):
     return digest(values)
 
 
-def configure(env, session, native, boot, profile, receipt, workspace):
+def configure(env, session, native, boot, profile, receipt, workspace, *, native_dir=None):
     from .boot import MANIFEST, enroll
     for key in (_BOOT, _PROFILE, _LAUNCH, _APPROVED, _DIRECTORY, MANIFEST):
         env.pop(key, None)
@@ -51,17 +51,22 @@ def configure(env, session, native, boot, profile, receipt, workspace):
         from .source import Workspace
         from .restart import NeedsRebuild, analyze, freeze, materialize
         tree = Workspace(boot, session, {})
+        if native_dir is not None:
+            tree.enroll_native(native_dir)
         frozen = freeze(tree, str(tree.root), complete=True)
-        dest = materialize(frozen, session / "cold")
+        dest = materialize(frozen, session / "cold", workspace=tree)
         files = enroll(env, frozen)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(dest), env.get("PYTHONPATH"))))
         blockers = []
+        artifacts = {}
         try:
             edits = analyze(frozen)
         except NeedsRebuild as exc:
             from .changes import analyze_group
             try:
-                edits, _ = analyze_group(frozen)
+                edits, bundle = analyze_group(frozen)
+                artifacts = {symbol: {k: v for k, v in row.items() if k != "inputs"}
+                             for symbol, row in bundle.get("artifacts", {}).items()}
             except NeedsRebuild:
                 blockers = exc.report["blockers"]
                 edits = []
@@ -69,7 +74,8 @@ def configure(env, session, native, boot, profile, receipt, workspace):
                        "dependencies": file["dependencies"]}
                       for edit, file in edits]
         if identities and profile:
-            env[_BOOT] = encode({"snapshot": frozen.id, "identities": identities}).decode()
+            env[_BOOT] = encode({"snapshot": frozen.id, "identities": identities,
+                                 **({"artifacts": artifacts} if artifacts else {})}).decode()
         return {"mode": "cold_boot", "snapshot": frozen.id, "profile": profile, "_files": files,
                 **({"blockers": blockers} if blockers else {}),
                 "calibratable": _BOOT in env, "launch": launch}
@@ -210,6 +216,12 @@ def verified(engine, plan, action, prior=None):
         roots = {d["module"] + "." + d["qualname"] for d in source["definitions"]}
         helpers = {d["symbol"] for d in source["changes"]
                    if d["kind"] == "python" and d["operation"] in ("add", "modify")} - roots
+        artifacts = source.get("parent_artifacts" if removed else "artifacts", {})
+        if (item.get("native", {}) != {k: row["sha256"] for k, row in artifacts.items()}
+                or {d["symbol"] for d in source["changes"] if d["kind"] == "native"} != artifacts.keys()
+                or bool(artifacts) != ("L3" in plan["runtime"]["levels"])):
+            return False
+        helpers.update(artifacts)
         calls = item["launches"]
         parameters = source["parent_parameters"] if removed else source.get("parameters", {})
         if (set(item["helpers"]) != helpers or set(calls) != set(source["launches"])
@@ -385,6 +397,18 @@ def boot_targets(runner, worker=None, *, compiled=False, graphs=False):
     import inspect
     root = Path(os.environ[MANAGED]) / "cold"
     data = decode(os.environ[_BOOT].encode())
+    if data.get("artifacts"):
+        from .boot import inspect_worker
+        from ..live.extensions import entry_point
+        import sys
+        status = inspect_worker()
+        for symbol, row in data["artifacts"].items():
+            owner, _, alias = symbol.rpartition(".")
+            name = row["module"]
+            if (status["snapshot"] != data["snapshot"] or status["modules"].get(name) != "loaded"
+                    or status["modules"].get(owner) != "loaded"
+                    or vars(sys.modules[owner]).get(alias) is not entry_point(sys.modules[name], row, symbol)):
+                raise ValueError("cold extension differs from the pinned snapshot: " + symbol)
     targets = set()
     checked = set()
     for identity in data["identities"]:

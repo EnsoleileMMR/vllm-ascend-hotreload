@@ -13,7 +13,13 @@ MANIFEST = "ASCEND_HOTRELOAD_BOOT_MANIFEST"
 def enroll(env, snapshot):
     files = []
     for item in snapshot.files:
-        if item.role == "support":
+        if item.role in ("support", "native"):
+            continue
+        if item.role == "extension":
+            from .extensions import parse
+            data = parse(item.after)
+            name = data["module"]
+            files.append({"module": name, "path": name + ".so", "sha256": data["sha256"]})
             continue
         path = item.path.removeprefix("src/")
         module = path[:-3].replace("/", ".").removesuffix(".__init__")

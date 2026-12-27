@@ -7,26 +7,22 @@ only for an isolated device, and does not measure model latency.
 
 from dataclasses import replace
 from functools import lru_cache, partial
-from hashlib import sha256
 from math import prod
 import os
 from pathlib import Path
 import re
-import tempfile
-import threading
 from time import perf_counter
 from types import MappingProxyType
 
 from ..triton_live import KernelPatch, NumericalMismatch, private_caller
 from ..triton_variants import layout
+from .extensions import _RESIDENT as _resident, load_image
 
 SITE = "qwen4.hc_combine_final"
 KINDS = {"hc256": 256, "hc512": 512}
 _MAX_BYTES = 64 * 1024**2
 _MAX_ELEMENTS = 1 << 26
 _MAX_IMAGES = 8
-_resident = {}
-_loading = threading.Lock()
 
 
 @lru_cache(maxsize=1)
@@ -45,25 +41,11 @@ def _materialize(abi, digest, payload):
     """Verify even resident images. Never unload code referenced by a graph."""
     if abi not in KINDS or not isinstance(payload, bytes) or len(payload) > _MAX_BYTES:
         raise ValueError("invalid HC native package")
-    if not payload.startswith(b"\x7fELF") or sha256(payload).hexdigest() != digest:
-        raise ValueError("HC image format or digest mismatch")
-    with _loading:
-        if digest not in _resident:
-            if len(_resident) >= _MAX_IMAGES:
-                raise ValueError("HC native residency budget reached, recycle Worker")
-            from ..artifacts import load
-
-            with tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / "rsi_hc.so"
-                path.write_bytes(payload)
-                # CPython may retain an extension even after an import failure.
-                _resident[digest] = None
-                _resident[digest] = load("live_" + digest + ".rsi_hc", path)
-        module = _resident[digest]
-        if (getattr(module, "abi", None) != 1 or getattr(module, "kind", None) != "hc_combine_final"
-                or getattr(module, "tile", None) != KINDS[abi] or not callable(getattr(module, "apply_into", None))):
-            raise ValueError("unexpected HC native ABI")
-        return module
+    module = load_image("rsi_hc", digest, payload, cache=_resident, limit=_MAX_IMAGES)
+    if (getattr(module, "abi", None) != 1 or getattr(module, "kind", None) != "hc_combine_final"
+            or getattr(module, "tile", None) != KINDS[abi] or not callable(getattr(module, "apply_into", None))):
+        raise ValueError("unexpected HC native ABI")
+    return module
 
 
 def _resolve(site, variant, payload, abi):

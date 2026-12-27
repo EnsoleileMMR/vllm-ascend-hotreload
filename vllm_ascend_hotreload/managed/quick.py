@@ -135,9 +135,12 @@ def compact(reply):
     if runtime.get("levels"):
         out["levels"] = runtime["levels"]
         out["route"] = ("graph_recapture" if runtime.get("recapture") else
+                        "native_load" if "L3" in out["levels"] else
                         "jit_rebuild" if "L1" in out["levels"] else "in_place")
     if source.get("scope") == "native_artifact":
         out["artifact"] = {k: source[k] for k in ("site", "abi", "sha256")}
+    if source.get("artifacts"):
+        out["artifacts"] = {name: row["sha256"] for name, row in source["artifacts"].items()}
     if reply["code"] == "PLANNED":
         out.update(affected=len(plan["modify"]), recapture=bool(runtime.get("recapture")),
                    invalidate_prefix_cache=plan["invalidate_prefix_cache"])
@@ -206,6 +209,10 @@ def compact(reply):
                 out["coverage"]["launches"] = {
                     name: [s.get("joint", {}).get("launches", {}).get(name, 0) for s in stats]
                     for name in source.get("launches", [])}
+                if source.get("artifacts"):
+                    coverage["native_calls"] = {
+                        name: [s.get("joint", {}).get("helpers", {}).get(name, 0) for s in stats]
+                        for name in source["artifacts"]}
                 out["coverage"]["retired_calls"] = sum(s.get("joint", {}).get("retired_calls", 0) for s in stats)
                 reused = [s.get("joint", {}).get("reused_jit", []) for s in stats]
                 if any(reused):

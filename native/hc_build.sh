@@ -31,5 +31,9 @@ for tile in "${tiles[@]}"; do
     printf '{"kernels":[{"site":"qwen4.hc_combine_final","package":"%s","abi":"%s"}]}\n' \
         "$digest" "$name" > "$manifest"
     mv "$manifest" "$name.json"
+    manifest=$(mktemp ".$name.XXXXXX")
+    printf '{"module":"rsi_hc","entry":"apply_into","abi":1,"kind":"hc_combine_final","tile":%s,"sha256":"%s"}\n' \
+        "$tile" "$digest" > "$manifest"
+    mv "$manifest" "$digest.json"
     printf '%s %s\n' "$name" "$digest"
 done

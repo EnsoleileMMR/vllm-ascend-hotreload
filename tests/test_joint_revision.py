@@ -1,7 +1,9 @@
 """Synthetic whole-revision cases. No vendor kernels, imports or hardware required."""
 import asyncio
 from contextlib import ExitStack
+from hashlib import sha256
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -130,6 +132,157 @@ class Revision(unittest.TestCase):
                     paths, paths if capture else ())
         self.current = {**proposal, "runtime": plan.to_dict(), "base_revision": 0}
         return packages.build_family(plan, self.sites, standby=standby, prior=prior.joint if prior else None)
+
+    def extension(self, *, inputs=None):
+        self.install("class Layer:\n    def forward(self, x):\n        return x[0]\n")
+        folder = self.repo / "hr-ops"
+        folder.mkdir()
+        root = self.repo.parent / "private"
+        self.ws.enroll_native(root)
+        payload = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00" + bytes(62)
+        self.digest = sha256(payload).hexdigest()
+        self.manifest = folder / "rsi_example.json"
+        spec = {"module": "rsi_example", "entry": "op", "abi": 1, "kind": "example", "sha256": self.digest}
+        if inputs:
+            spec["inputs"] = inputs
+        self.manifest.write_text(json.dumps(spec))
+        self.image = root / (self.digest + ".so")
+        self.image.write_bytes(payload)
+        receipt = root / (self.digest + ".json")
+        receipt.write_bytes(self.manifest.read_bytes())
+        receipt.chmod(0o600)
+        self.image.chmod(0o600)
+        return ("from rsi_example import op as launch\nclass Layer:\n    def forward(self, x):\n"
+                "        return launch(x[0])\n")
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_joint_extension_prepared_only_after_plan_and_removed_after_use(self):
+        source = b"// local input"
+        target = self.extension(inputs={"ops/code.asc": sha256(source).hexdigest()})
+        (self.repo / "ops").mkdir()
+        (self.repo / "ops/code.asc").write_bytes(source)
+        with patch("vllm_ascend_hotreload.live.extensions.prepare", return_value=abs) as loader:
+            self.assertEqual(self.plan(target)["code"], "OK")
+            loader.assert_not_called()
+            rev = self.build(target, capture=True)
+            loader.assert_called_once()
+        self.assertFalse(hasattr(self.module, "launch"))
+        rev.install()
+        self.capture = True
+        probe = rev.joint
+        before = probe.capture_vector()
+        self.assertEqual(self.alias([-2]), 2)
+        probe.record(2, before, probe.capture_vector())
+        self.assertEqual(probe.stats()["native"], {NAME + ".launch": self.digest})
+        rev.seal()
+        self.assertIs(self.module.launch, abs)
+        self.assertEqual(self.alias([-3]), 3)
+        self.assertEqual(probe.stats()["helpers"], {NAME + ".launch": 1})
+        rev.restore()
+        self.assertFalse(hasattr(self.module, "launch"))
+        self.assertEqual(self.alias([-2]), -2)
+        frozen = restart.freeze(self.ws, str(self.repo), complete=True)
+        with patch.object(restart, "_locate", return_value=self.src / "vllm_ascend"):
+            cold = restart.materialize(frozen, self.repo.parent / "cold", workspace=self.ws)
+        self.assertEqual((cold / "rsi_example.so").read_bytes(), self.image.read_bytes())
+        self.assertFalse((cold / "ops").exists())
+        (self.repo / "ops/code.asc").write_bytes(b"// changed")
+        with self.assertRaises(restart.NeedsRebuild):
+            self.plan(target)
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_native_owner_matters_even_when_abi_matches(self):
+        from vllm_ascend_hotreload.live.extensions import entry_point
+        from vllm_ascend_hotreload.managed import boot, restart_reference, ipc
+        self.extension()
+        row = json.loads(self.manifest.read_bytes())
+        module = ModuleType(row["module"])
+        module.abi, module.kind, module.op = 1, "example", abs
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            entry_point(module, row, "example")
+        artifact = NAME + ".launch"
+        policy = {"snapshot": "f" * 64, "identities": [], "artifacts": {artifact: row}}
+        cold = self.session / "cold"
+        (cold / PATH).parent.mkdir(parents=True)
+        python = (self.repo / PATH).read_bytes()
+        (cold / PATH).write_bytes(python)
+        (cold / "rsi_example.so").write_bytes(self.image.read_bytes())
+        self.module.__file__ = str(cold / PATH)
+        module.__file__ = str(self.image)
+        manifest = {"snapshot": policy["snapshot"], "files": [
+            {"module": NAME, "sha256": sha256(python).hexdigest(), "path": PATH},
+            {"module": "rsi_example", "sha256": row["sha256"], "path": "rsi_example.so"}]}
+        with patch.dict(os.environ, {ipc.MANAGED: str(self.session),
+                                     boot.MANIFEST: ipc.encode(manifest).decode(),
+                                     restart_reference._BOOT: ipc.encode(policy).decode()}), \
+             patch.dict(sys.modules, rsi_example=module), \
+             patch("vllm_ascend_hotreload.live.extensions.entry_point", return_value=abs):
+            self.module.launch = abs
+            with self.assertRaisesRegex(ValueError, "pinned snapshot"):
+                restart_reference.boot_targets(None)
+            module.__file__ = str(cold / "rsi_example.so")
+            self.module.launch = len
+            with self.assertRaisesRegex(ValueError, "pinned snapshot"):
+                restart_reference.boot_targets(None)
+            self.module.launch = abs
+            self.assertEqual(restart_reference.boot_targets(None)["snapshot"], policy["snapshot"])
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_same_extension_retains_ownership_through_new_root_revisions(self):
+        target = self.extension()
+        chain = []
+        with patch("vllm_ascend_hotreload.live.extensions.prepare", return_value=abs):
+            for n in (1, 2, 3):
+                rev = self.build(target.replace("launch(x[0])", f"launch(x[0]) + {n}"),
+                                 prior=chain[-1] if chain else None)
+                rev.install()
+                self.assertEqual(self.alias([-2]), n + 2)
+                rev.seal()
+                self.assertTrue(rev.joint.sealed)
+                chain.append(rev)
+        self.module.launch = len
+        self.assertFalse(chain[-1]._owned())
+        self.module.launch = abs
+        for rev in reversed(chain):
+            rev.restore()
+        self.assertFalse(hasattr(self.module, "launch"))
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_escaped_native_probe_prevents_reopening(self):
+        target = self.extension()
+        with patch("vllm_ascend_hotreload.live.extensions.prepare", return_value=abs):
+            rev = self.build(target)
+        rev.install()
+        self.module.untracked = self.module.launch
+        with self.assertRaisesRegex(RuntimeError, "probe escaped"):
+            rev.seal()
+        with self.assertRaisesRegex(RuntimeError, "probe escaped"):
+            rev.restore()
+        del self.module.untracked
+        rev.restore()
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_unpinned_unreached_and_corrupt_extensions_are_refused(self):
+        from vllm_ascend_hotreload.managed.planner import Rejected
+        target = self.extension()
+        for bad in (target.replace("launch(x[0])", "x[0]"), target.replace("launch(x[0])", "launch"),
+                    target.replace("import op", "import other")):
+            with self.assertRaises(restart.NeedsRebuild):
+                self.plan(bad)
+        original = self.manifest.read_bytes()
+        self.manifest.write_bytes(original.replace(b"example\"", b"untrusted\"", 1))
+        with self.assertRaises(Rejected):
+            self.plan(target)
+        self.manifest.write_bytes(original)
+        with patch("vllm_ascend_hotreload.live.extensions.load_image",
+                   return_value=SimpleNamespace(abi=2, kind="example", op=abs)):
+            with self.assertRaisesRegex(ValueError, "ABI"):
+                self.build(target)
+        self.image.write_bytes(b"corrupt")
+        with self.assertRaises(Rejected) as skipped:
+            self.plan(target)
+        self.assertEqual(skipped.exception.code, "ARTIFACT_MISMATCH")
+        self.assertFalse(hasattr(self.module, "launch"))
 
     def test_retained_new_module_can_be_tuned_and_restores_exact_prior_launcher(self):
         self.install(BASE)

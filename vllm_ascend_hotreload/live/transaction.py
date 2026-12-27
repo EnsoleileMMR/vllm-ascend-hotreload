@@ -41,7 +41,7 @@ def _resource_delta(before, after):
     if not before or len(before) != len(after):
         return {}
     result = {}
-    for key in ("rss_kb", "fds", "allocated", "reserved"):
+    for key in ("rss_kb", "fds", "allocated", "reserved", "resident_extensions"):
         if all(type(w.get("memory", {}).get(key)) is int for w in (*before, *after)):
             result[key] = sum(b["memory"][key] - a["memory"][key] for a, b in zip(before, after))
     return result

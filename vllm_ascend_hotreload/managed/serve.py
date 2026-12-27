@@ -56,7 +56,7 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue
         if len(os.fsencode(session / "api-2147483647.sock")) >= 108:
             raise ValueError("use a shorter ASCEND_HOTRELOAD_HOME or deployment name")
         cmd, env = invocation(native, session, os.environ)
-        if native_dir is not None and not (auto_workspace or workspace):
+        if native_dir is not None and not (auto_workspace or workspace or boot_worktree):
             raise ValueError("--native-dir requires a private development workspace")
         if auto_workspace:
             from .checkout import initialize, PACKAGES
@@ -70,7 +70,7 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue
         configure(env, limits_profile, limits_pins, receipt=limits_ref, workspace=workspace or boot_worktree)
         from . import restart_reference
         restart = restart_reference.configure(env, session, native, boot_worktree, restart_profile,
-                                              restart_ref, workspace)
+                                              restart_ref, workspace, native_dir=native_dir)
         env.update(ASCEND_HOTRELOAD_QUEUE_CAPACITY=str(queue_capacity),
                    ASCEND_HOTRELOAD_QUEUE_TIMEOUT=str(queue_timeout))
         source = None

@@ -26,7 +26,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 
 _DOMAIN = b"vllm-ascend-hotreload/live/approval/v1\0"
-_ABIS = {"python": ("python-v1",), "triton": ("triton-v1",), "native": ("copy", "copy_small", "add", "hc256", "hc512")}
+_ABIS = {"python": ("python-v1",), "triton": ("triton-v1",),
+         "native": ("copy", "copy_small", "add", "hc256", "hc512", "extension-v1")}
 _LIMIT = {"python": 256 * 1024, "triton": 256 * 1024, "native": 64 * 1024**2}
 _HEX = re.compile("[0-9a-f]{64}")
 _SITE = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*")

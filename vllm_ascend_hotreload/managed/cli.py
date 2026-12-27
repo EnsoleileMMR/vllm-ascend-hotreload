@@ -35,7 +35,7 @@ async def request(target, action, *, timeout=1550, **fields):
 def serve_arguments(parser, *, quick=False):
     parser.add_argument("--name", required=not quick, default="dev" if quick else None)
     if quick:
-        parser.add_argument("--native-dir", help="trust reviewed digest-named HC builds in a private directory")
+        parser.add_argument("--native-dir", help="trust reviewed digest-named native builds in a private directory")
     parser.add_argument("--enable-reconfigure", action="store_true",
                         help="serve RFC-compatible HTTP methods on a private admin.sock")
     parser.add_argument("--workspace", help="isolated Git checkout (created if missing)" if quick else

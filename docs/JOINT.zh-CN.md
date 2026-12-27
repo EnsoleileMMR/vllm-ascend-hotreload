@@ -88,3 +88,33 @@ hr rollback --target exp
 反复验证相同版本时，未公开接单、没有执行额外负载且验证回滚成功的图外试跑可以复用独立的 `@triton.jit` 内核。每个 Worker 最多暂存 4 个，只保留单设备且最多 8 个特化的内核。包含 JIT 辅助函数依赖、环境或目标版本变化时重新准备。复用仍走 Triton 的参数特化和实际发射，在 `coverage.reused_jit` 中按 Worker 列出命中的内核。
 
 每轮默认用固定输入的 token 与 logits 摘要验证。允许改变输出时请遵循[独立启动对照](RESTART_EQUIVALENCE.zh-CN.md)，不要放宽校验来消除差异。
+
+## 联动原生扩展和调用方
+
+适用于受信任的单文件 CPython 扩展。先在独立的私有目录构建和审阅代码。服务通过 `--native-dir` 信任该目录内的同名摘要文件对。仅在需要原生扩展的隔离开发服务上开启该选项。每次编辑后，Agent 用同一条 `hr try` 提交调用方、算子和依赖的完整变化。
+
+```bash
+# 服务终端，编辑区与构建目录分开
+hr serve --workspace "$EDIT" --native-dir "$BUILDS" -- vllm serve "$MODEL" "${NATIVE_ARGS[@]}"
+
+# 开发终端，在热加载仓库根目录。此例使用随仓库提供的 HC 扩展。
+bash native/hc_build.sh "$BUILDS" 512
+KEY=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["kernels"][0]["package"])' "$BUILDS/hc512.json")
+mkdir -p "$EDIT/hr-ops"
+cp "$BUILDS/$KEY.json" "$EDIT/hr-ops/rsi_hc.json"
+# 在 $EDIT 中加入下述导入和实际调用后执行
+hr reload --dry-run
+hr try --request-id hc-joint
+```
+
+在修改的 Python 文件顶层加入 `from rsi_hc import apply_into as hc_native_into`，在真实函数中直接调用 `hc_native_into(x, block, scales, result)`。HC 示例的输入和输出均是当前 NPU 上连续、32 字节对齐的 FP32 张量。形状分别是 `[R,C,P]`、`[R,P]`、`[R,C]`、`[R,C,P]`，P 是 8 的倍数。输出独立分配，结果按原逻辑转换到残差类型。保留不符合条件时的原有实现。
+
+其他算子可自行提供 `rsi_` 前缀的独立模块和任意直接入口，无需修改插件。构建端在 `$BUILDS` 放置仅所有者可读写的 `<sha256>.so` 与 `<sha256>.json`。编辑区 `hr-ops/<模块名>.json` 保存相同的清单。示例中要将占位值换为二进制的 64 位小写十六进制 SHA256。
+
+```json
+{"module":"rsi_hc","entry":"apply_into","abi":1,"kind":"hc_combine_final","tile":512,"sha256":"<sha256>"}
+```
+
+模块应导出 `abi=1`、`kind` 和所声明的原生函数。可选的 `tile` 必须与模块值一致。若本轮在编辑区新增或修改了 C++、Ascend C 文件，构建端还需在两份清单的 `inputs` 对象中记录每个变更文件的仓库相对路径和内容 SHA256。所有实际变更须与该集合吻合。构建端负责确认编译输入、工具链、设备架构、依赖库与输出的关系。摘要验证不替代这一步。工作区里的动态库、删除原生输入、修改全局算子注册或改动未关联的构建文件会阻止热更新。
+
+计划阶段核查所有文件与签名，准备阶段才在 Worker 载入。每个 Rank 的 `coverage.native_calls` 统计验证期间成功返回的原生入口调用。完整回执还列出制品摘要、录制时各尺寸的调用及图回放。主机入口计数不能当成设备指令计数。签发独立新版参考时，给 `--boot-worktree` 同时指定同一份 `--native-dir`，工具核对冷进程实际加载的模块路径、摘要及 Python 绑定。撤销会恢复原代码和图，不强制卸载映像。

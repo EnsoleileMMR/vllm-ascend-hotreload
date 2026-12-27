@@ -44,11 +44,13 @@ def _resources(runner):
 
 def _memory():
     import torch
+    from .extensions import _RESIDENT
     status = Path("/proc/self/status").read_text()
     rss = int(status.split("VmRSS:")[1].split()[0])
     return {"rss_kb": rss, "fds": len(os.listdir("/proc/self/fd")),
             "rss_anon_kb": int(status.split("RssAnon:")[1].split()[0]) if "RssAnon:" in status else None,
             "resident_sources": len(packages._sources),
+            "resident_extensions": len(_RESIDENT),
             "allocated": torch.npu.memory_allocated(), "reserved": torch.npu.memory_reserved(),
             "peak": torch.npu.max_memory_allocated()}
 
@@ -185,7 +187,8 @@ class Participant:
                 python_binding(self.sites[site], site, variant, testing=self.testing)
         if signed and not site.startswith("definitions."):
             grant = packages.approved.resolve(kind, site, variant)
-            if kind == "native" and (grant.abi in hc_native.KINDS) != (site == hc_native.SITE):
+            if kind == "native" and (grant.abi == "extension-v1" or
+                                     (grant.abi in hc_native.KINDS) != (site == hc_native.SITE)):
                 raise ValueError("wrong approved native ABI for site")
         result = classify(kind, site, variant, in_model=in_model, graphs=self.graphs.plan,
                           compiled=self.compiled, dispatched=dispatched)
@@ -199,6 +202,9 @@ class Participant:
                     if bundle["jit"]:
                         actions.insert(actions.index("swap_definition"), "rebuild_changed_jit")
                         levels.append("L1")
+                    if bundle.get("artifacts"):
+                        actions.insert(actions.index("link_revision"), "load_extensions")
+                        levels.append("L3")
                     if result.recapture:
                         levels.append("L2")
                     result = replace(result, levels=tuple(levels))

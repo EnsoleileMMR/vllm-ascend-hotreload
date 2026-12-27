@@ -42,6 +42,7 @@ hr rollback
 | Python 调用方与 Triton 算子联合修改 | 同一编辑区中新增、替换或拆分算子，运行 `hr try` | 联合路径看 `changes`、`coverage.launches` 和 `retired_calls`。已有适配的单 JIT 路径看 `rebuilt_chain` |
 | 编译图中由 PyTorch 调度的独立算子 | 保持注册和调用接口不变，修改设备实现及其内核，运行 `hr try --full` | [检查设备实现边界和各形状的录制与回放](docs/JOINT.zh-CN.md#编译图中的独立算子) |
 | 受信任的 HC 算子 | 按下方步骤编译，运行 `hr try --spec "$BUILDS/hc512.json"` | 对照 `artifact.sha256`、`coverage` 和 `canary_match` |
+| 新增 Ascend C 扩展和 Python 调用方 | 构建目录放入审阅过的映像和清单，源码区加入 `hr-ops/<模块名>.json`，运行 `hr try` | [核对每个 Worker 的原生入口次数、图回放与精度](docs/JOINT.zh-CN.md#联动原生扩展和调用方) |
 | 调度上限 | `echo '{"settings":{"max_num_seqs":7}}' \| hr try --benchmark 0 --spec -` | 看 `observed` 中各 EngineCore 的峰值。输出变化时检查 `limit_difference` 和 `baseline_restored` |
 
 ### 调度变化后如何验证
@@ -66,7 +67,7 @@ hr reload --trial hc-01
 hr rollback
 ```
 
-当前开发目录入口只支持 `qwen4.hc_combine_final` 的 `hc256` 和 `hc512`。清单指定调用点、ABI 和内容摘要。运行中的 Worker 不编译源码，不从 RPC 接收任意文件路径。新版本使用新摘要，回滚保留进程内已加载的库。每个 Worker 的 HC 驻留上限是 8 个不同映像。
+上例的 `--spec` 适用于已有 HC 调用点。要新增自定义扩展或同时修改 Python、Triton 和原生源码，使用[联合更新](docs/JOINT.zh-CN.md#联动原生扩展和调用方)。Worker 按摘要加载获准的二进制，不执行工作区的构建脚本。回滚保留映像，每个 Worker 的 HC 和联合扩展共用 8 个映像的上限。
 
 **独立控制器（实验功能）**　使用 `ascend-hotreload serve --name dev -- vllm serve ...` 保留原生业务端口，另开私有 Unix 套接字。通过 `--target dev` 执行计划、试验、正式提交和回滚。[使用方法、能力限制和事务语义](docs/MANAGED.md)
 

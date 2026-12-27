@@ -166,6 +166,11 @@ def _same_layout(a, b):
 def inspect_modules(bundle, prior=None):
     """Dry-run validation. Do not import lazy modules or create a JIT object."""
     loaded = {}
+    if bundle.get("artifacts"):
+        from .extensions import authenticate, _LIMIT, _RESIDENT
+        images = {authenticate(k, row).digest for k, row in bundle["artifacts"].items()}
+        if len(images | _RESIDENT.keys()) > _LIMIT:
+            raise ValueError("native residency budget reached, recycle Worker")
     if prior and (not prior.sealed or not prior.owned() or prior.live.keys() != bundle["modules"].keys()):
         raise ValueError("joint predecessor changed")
     for name, change in bundle["modules"].items():
@@ -227,6 +232,7 @@ class Joint:
         self.live = inspect_modules(recipe, prior)
         self.prior = prior
         self.sealed = False
+        self.installed = False
         self.guards = {}
         self.recipe = recipe
         self.slots = _Slots()
@@ -235,6 +241,8 @@ class Joint:
         self.launches = dict.fromkeys(recipe["launches"], 0)
         self.captures = dict.fromkeys(recipe["launches"], 0)
         self.helpers = {}
+        self.native = {}
+        self.entries = {}
         self.binaries = Counter()
         self.parameters = {}
         self.parameter_misses = 0
@@ -315,9 +323,21 @@ class Joint:
                 for key, (old, new) in change["imports"].items():
                     if self.prior:
                         old = new
-                    if _read(owner, key) is not imported(old, False):
+                    symbol = name + "." + key
+                    artifact = self.recipe.get("artifacts", {}).get(symbol)
+                    previous = self.prior.entries[symbol] if self.prior and artifact else imported(old, False)
+                    if _read(owner, key) is not previous:
                         raise ValueError("stale import: " + name + "." + key)
-                    value = imported(new, True)
+                    if artifact:
+                        from .extensions import prepare
+                        if tuple(new) != (artifact["module"], artifact["entry"]):
+                            raise ValueError("extension binding differs from declaration")
+                        value = prepare(symbol, artifact)
+                        if self.prior and value is not previous:
+                            replaced[id(previous)] = previous, value, symbol
+                        self._watch_native(owner, key, symbol, artifact["sha256"], value)
+                    else:
+                        value = imported(new, True)
                     if linked:
                         self.slots.add(owner, key, value)
                     if value is _MISSING:
@@ -402,6 +422,24 @@ class Joint:
         fresh.__qualname__ = key
         return staticmethod(fresh) if static else fresh
 
+    def _watch_native(self, owner, key, symbol, digest, entry):
+        import torch
+        capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        self.entries[symbol] = entry
+        self.helpers[symbol] = self.captures[symbol] = 0
+
+        def observed(*args, **kwargs):
+            in_graph = capture and capture()
+            result = entry(*args, **kwargs)
+            self.helpers[symbol] += 1
+            if in_graph:
+                self.captures[symbol] += 1
+            self.native[symbol] = digest
+            return result
+
+        # The module slot first receives the built-in, then its temporary probe.
+        self.probes.entries[id(owner), key] = owner, key, entry, observed
+
     def _watch_helper(self, raw, full, source, module, key):
         import torch
         capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
@@ -483,10 +521,13 @@ class Joint:
                 created.add(new)
             if not isinstance(owner, ModuleType) or new is _MISSING:
                 continue
-            if type(new) is FunctionType or isinstance(new, ModuleType) or callable(getattr(type(new), "run", None)):
+            if (type(new) is FunctionType or isinstance(new, ModuleType) or callable(getattr(type(new), "run", None))
+                    or any(new is v for v in self.entries.values())):
                 previous = prior.setdefault(id(new), old)
                 if previous is _MISSING and old is not _MISSING:
                     prior[id(new)] = old
+        for value in self.entries.values():
+            prior.setdefault(id(value), _MISSING)
         if not prior:
             return
         for name, module in tuple(sys.modules.items()):
@@ -506,21 +547,33 @@ class Joint:
     def owned(self):
         if not self.slots.owned(self.probes.written) or self.probes.written and not self.probes.owned():
             return False
-        if self.sealed and self.slots.written:
+        if self.sealed and self.installed:
             return all(_read(obj, key) is expected for obj, key, expected in self.guards.values())
         return True
 
     def install(self, observe):
         self.slots.write(True)
+        self.installed = True
         if observe:
             self.probes.write(True)
 
     def seal(self):
         self.probes.write(False)
+        if self.entries and self.probes.entries:
+            # A late from-import during verification can retain an observer
+            # even when the declaring module already has its built-in back.
+            # Never reopen if the previous owner of that alias is unknown.
+            escaped = {id(value) for obj, _, _, value in self.probes.entries.values()
+                       if isinstance(obj, ModuleType)}
+            for name, module in tuple(sys.modules.items()):
+                if isinstance(module, ModuleType) and name.partition(".")[0] in ("vllm", "vllm_ascend"):
+                    for key, value in tuple(vars(module).items()):
+                        if id(value) in escaped:
+                            raise RuntimeError(f"native probe escaped to {name}.{key}")
         # Observers close over this revision. Release their references as
         # soon as all slots have been restored, even if cyclic GC is frozen.
         self.probes.entries.clear()
-        if self.sealed or not self.slots.written:
+        if self.sealed or not self.installed:
             return
         # Freeze the exact installed version, including declarations in a
         # newly added module and unchanged aliases inherited from any parent.
@@ -545,6 +598,7 @@ class Joint:
         if self.slots.written:
             self._late_aliases()
         self.slots.write(False)
+        self.installed = False
 
     def retire_trial(self):
         """Exclusively lend back bounded programs after verified immediate undo."""
@@ -568,6 +622,7 @@ class Joint:
 
     def stats(self):
         return {"helpers": dict(self.helpers), "launches": dict(self.launches),
+                **({"native": dict(self.native)} if self.entries else {}),
                 "reused_jit": list(self.reused),
                 "parameters": self.parameters.copy(), "parameter_misses": self.parameter_misses,
                 "captures": dict(self.captures), "binaries": dict(self.binaries),
