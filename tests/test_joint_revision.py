@@ -19,6 +19,11 @@ from vllm_ascend_hotreload.live.sites import Target
 from vllm_ascend_hotreload.managed import definition_plan, restart
 from vllm_ascend_hotreload.managed.source import Workspace, lookup_targets
 
+try:
+    import torch as tensor_backend
+except ImportError:
+    tensor_backend = None
+
 
 class Kernel:
     """Model the dispatch interface, not a device compilation."""
@@ -127,6 +132,8 @@ class Revision(unittest.TestCase):
         self.assertEqual(proposal["code"], "OK")
         self.source = proposal["source"]
         spec = proposal["spec"]
+        from vllm_ascend_hotreload.live.family import source_owner
+        self.assertEqual(self.source.get("owner", "worker"), source_owner(spec))
         paths = tuple(spec["targets"])
         plan = Plan("python", spec["site"], spec["variant"], ("L0", "L1"), (), capture,
                     paths, paths if capture else ())
@@ -519,6 +526,76 @@ class Revision(unittest.TestCase):
         self.assertIs(late.cached, original[1])
         self.assertEqual(self.alias([7]), 9)
         self.assertEqual((self.module.first, self.module.second, self.module.transform), original)
+
+    def private_layer(self, text):
+        self.install(text)
+        self.sites = {"runner." + key: Target(self.layer, key, False) for key in ("forward", "_compute")}
+
+    def test_private_signature_requires_all_callers_and_no_escape(self):
+        src = ("class Layer:\n    def _compute(self, a):\n        return a\n"
+               "    def forward(self, x):\n        return self._compute(x)\n")
+        self.private_layer(src)
+        new = src.replace("self, a", "self, x, b").replace("return a", "return x + b")
+        for bad in (new, new.replace("self._compute(x)", "self._compute(x=x, b=1)"),
+                    new.replace("return self._compute(x)", "f = self._compute\n        return f(x, 1)")):
+            with self.assertRaises(restart.NeedsRebuild):
+                self.plan(bad)
+        rev = self.build(new.replace("self._compute(x)", "self._compute(x, 1)"))
+        rev.install()
+        self.assertEqual(self.alias(4), 5)
+        rev.seal()
+        self.assertEqual(self.alias(7), 8)
+        rev.restore()
+        self.assertEqual(self.alias(7), 7)
+
+    @unittest.skipIf(tensor_backend is None, "requires PyTorch CPU")
+    def test_mirror_checkpoint_covers_tensor_and_numpy_vectorization(self):
+        src = """class Layer:
+    def _compute(self, lengths: list[int]):
+        for i, x in enumerate(lengths):
+            self.input_buffers.seq_lens_cpu[i] = x
+            self.req_states.computed_cpu[i] = x
+    def forward(self, x):
+        self._compute(x)
+"""
+        target = """class Layer:
+    def _compute(self, batch: tuple):
+        counts = self.req_states.computed_cpu.numpy()
+        counts[:len(batch)] = batch
+        self.input_buffers.seq_lens_np[:len(batch)] = batch
+    def forward(self, x):
+        self._compute(tuple(x))
+"""
+        self.private_layer(src)
+        real = tensor_backend
+        with patch.dict(sys.modules, torch=real):
+            x = real.tensor([1, 2, 3, 4], dtype=real.int32)
+            self.layer.input_buffers = SimpleNamespace(seq_lens_cpu=x, seq_lens_np=x.numpy().copy())
+            self.layer.req_states = SimpleNamespace(computed_cpu=x.clone())
+            with self.assertRaisesRegex(ValueError, "alias"):
+                self.build(target)
+            self.layer.input_buffers.seq_lens_np = x.numpy()
+            rev = self.build(target)
+            self.assertEqual(len(rev.joint.view_evidence), 2)
+            rev.install()
+            self.alias([6, 7])
+            self.assertEqual(x.tolist(), [6, 7, 3, 4])
+            self.assertEqual(self.layer.req_states.computed_cpu.tolist(), x.tolist())
+            rev.seal()
+            self.assertIs(self.layer._compute.__annotations__["batch"], tuple)
+            saved = self.layer.input_buffers.seq_lens_np
+            self.layer.input_buffers.seq_lens_np = saved.copy()
+            self.assertFalse(rev._owned())
+            self.layer.input_buffers.seq_lens_np = saved
+            rev.restore()
+            self.assertEqual(self.layer._compute.__annotations__, {"lengths": list[int]})
+            self.assertEqual(x.tolist(), [1, 2, 3, 4])
+            self.assertEqual(self.layer.req_states.computed_cpu.tolist(), x.tolist())
+            with self.assertRaises(restart.NeedsRebuild):
+                self.plan(target.replace("seq_lens_np", "different_np"))
+            for extra in ("tmp = self.other\n        tmp[0] = 0", "counts.fill(0)", "counts[:] += 1"):
+                with self.subTest(extra=extra), self.assertRaises(restart.NeedsRebuild):
+                    self.plan(target.replace("counts[:len(batch)]", extra + "\n        counts[:len(batch)]"))
 
     def test_modified_signature_and_cached_helper_update_together(self):
         before = """def add(x, offset=1):

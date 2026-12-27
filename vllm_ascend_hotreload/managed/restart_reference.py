@@ -222,6 +222,14 @@ def verified(engine, plan, action, prior=None):
                 or bool(artifacts) != ("L3" in plan["runtime"]["levels"])):
             return False
         helpers.update(artifacts)
+        expected_views = [(key.rpartition(".")[0], view["tensor"], view["array"])
+                          for method in source.get("private_methods", {}).values()
+                          for key in method["receivers"] for view in method["views"]]
+        views = item.get("cpu_mirrors", [])
+        if ([(v["owner"], v["tensor"], v["array"]) for v in views] != expected_views
+                or any(v["dtype"] not in ("int32", "int64") or type(v["nbytes"]) is not int or v["nbytes"] <= 0
+                       for v in views) or sum(v["nbytes"] for v in views) > 4 * 1024**2):
+            return False
         calls = item["launches"]
         parameters = source["parent_parameters"] if removed else source.get("parameters", {})
         if (set(item["helpers"]) != helpers or set(calls) != set(source["launches"])

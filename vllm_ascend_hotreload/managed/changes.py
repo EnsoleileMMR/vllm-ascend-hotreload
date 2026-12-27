@@ -198,10 +198,10 @@ def _header(fn):
     return ast.dump(node)
 
 
-def _check_new(fn, module, symbol):
+def _check_new(fn, module, symbol, *, checked_views=False):
     if not plain_jit(fn):
         _validate_method(fn, module, symbol)
-        if _state_writes(fn):
+        if not checked_views and _state_writes(fn):
             raise Rejected("PERSISTENT_WRITE", symbol)
     defaults = [x for x in fn.args.defaults + fn.args.kw_defaults if x is not None]
     for node in defaults:
@@ -299,6 +299,7 @@ def _group(snapshot):
         raise Rejected("DISPATCHER_DEPENDENCY", "custom operator registrations changed")
     startup = _closure(before, init_a) | _closure(after, init_b)
     changes, binds, roots, kinds, parameters = {}, {}, set(), {}, {}
+    private = {}
     for full, (module, key) in sorted(owners.items()):
         a, b = old[module], new[module]
         f, g = a.defs.get(key), b.defs.get(key)
@@ -331,12 +332,15 @@ def _group(snapshot):
         if key.rsplit(".", 1)[-1] in _STARTUP or full in startup:
             raise Rejected("INITIALIZER_DEPENDENCY", full)
         if f and g and kinds[full] == "python":
-            if _state_writes(f) != _state_writes(g):
+            same_header = _header(f) == _header(g)
+            changed_writes = _state_writes(f) != _state_writes(g)
+            if "." in key and not same_header:
+                from .local_methods import analyze
+                private[full] = analyze(a, b, key)
+            elif changed_writes:
                 raise Rejected("PERSISTENT_WRITE", full)
-            if _header(f) == _header(g):
+            elif same_header:
                 roots.add(full)
-            elif "." in key:
-                raise Rejected("METHOD_ABI_CHANGED", full)
         if f and not g and not plain_jit(f):
             _validate_method(f, module, key)
         changes[full] = "delete" if not g else "add" if not f else "modify"
@@ -366,6 +370,10 @@ def _group(snapshot):
         touched.update(extra)
     if not roots or len(roots) > 8:
         raise Rejected("NO_LAUNCHER" if not roots else "RECEIVER_BUDGET", "no complete Python entry scope")
+    for symbol, method in private.items():
+        if not roots.issuperset(method["callers"]) or any(
+                symbol in deps and key not in method["callers"] for key, deps in after.items()):
+            raise Rejected("METHOD_ABI_CHANGED", "need complete entry points for " + symbol)
     if (touched | roots) & startup:
         raise Rejected("INITIALIZER_DEPENDENCY", sorted((touched | roots) & startup)[0])
     if touched & registered.keys():
@@ -411,7 +419,7 @@ def _group(snapshot):
             entries.append((edit, {**row.manifest(), "dependencies": info}))
         else:
             if fn:
-                _check_new(fn, module, key)
+                _check_new(fn, module, key, checked_views=bool(private.get(name, {}).get("views")))
             group["definitions"][key] = {
                 "kind": kinds[name], "operation": op, "source": ast.unparse(fn) if fn else None,
                 "before": _tree_hash(a.defs[key]) if key in a.defs else None,
@@ -434,6 +442,7 @@ def _group(snapshot):
         raise Rejected("UNOBSERVABLE_JIT", "a changed kernel has no observable launch")
     edges = {k: sorted(v & (touched | roots)) for k, v in sorted(after.items()) if k in touched | roots}
     return entries, {"modules": modules, "changes": summary, "launches": sorted(terminals),
+                     **({"private_methods": private} if private else {}),
                      **({"artifacts": artifacts} if artifacts else {}),
                      "parameters": parameters,
                      "dependencies": {k: v for k, v in edges.items() if v},

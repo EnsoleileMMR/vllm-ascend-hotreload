@@ -199,6 +199,8 @@ class Participant:
                 if bundle:
                     actions.insert(actions.index("swap_definition"), "link_revision")
                     levels = ["L0"]
+                    if any(m["views"] for m in bundle.get("private_methods", {}).values()):
+                        actions.insert(actions.index("link_revision"), "checkpoint_cpu_mirrors")
                     if bundle["jit"]:
                         actions.insert(actions.index("swap_definition"), "rebuild_changed_jit")
                         levels.append("L1")

@@ -228,8 +228,12 @@ def _leaf_scope(node, code, env):
 
 
 class Joint:
-    def __init__(self, recipe, graph_roots, *, standby=None, revision=None, prior=None):
+    def __init__(self, recipe, graph_roots, *, standby=None, revision=None, prior=None, sites=None):
         self.live = inspect_modules(recipe, prior)
+        self.mirrors, self.view_evidence = [], []
+        if recipe.get("private_methods"):
+            from .mirrors import capture
+            self.mirrors, self.view_evidence = capture(recipe, sites)
         self.prior = prior
         self.sealed = False
         self.installed = False
@@ -545,6 +549,8 @@ class Joint:
                 self.slots.written.add(slot)
 
     def owned(self):
+        if not all(row.valid() for row in self.mirrors):
+            return False
         if not self.slots.owned(self.probes.written) or self.probes.written and not self.probes.owned():
             return False
         if self.sealed and self.installed:
@@ -597,6 +603,9 @@ class Joint:
         self.seal()
         if self.slots.written:
             self._late_aliases()
+        if self.installed:
+            for row in self.mirrors:
+                row.restore()
         self.slots.write(False)
         self.installed = False
 
@@ -622,6 +631,7 @@ class Joint:
 
     def stats(self):
         return {"helpers": dict(self.helpers), "launches": dict(self.launches),
+                **({"cpu_mirrors": self.view_evidence} if self.mirrors else {}),
                 **({"native": dict(self.native)} if self.entries else {}),
                 "reused_jit": list(self.reused),
                 "parameters": self.parameters.copy(), "parameter_misses": self.parameter_misses,

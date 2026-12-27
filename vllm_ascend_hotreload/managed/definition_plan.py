@@ -1,6 +1,7 @@
 """Resolve a frozen source revision to all live receivers that must move together."""
 import asyncio
 
+from ..live.family import source_owner
 from .planner import Rejected
 from .restart import NeedsRebuild, analyze, freeze
 from .source_plan import _ForwardGroup
@@ -94,8 +95,9 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         from .changes import resolve_group
         edits, bundle = await resolve_group(snapshot, workspace, lookup)
     blocked, methods, members, targets, bindings = [], [], [], set(), []
-    owners = set()
     if bundle:
+        if current and (bundle.get("private_methods") or previous.get("private_methods")):
+            raise error
         # Auxiliary Python bindings can be used in another process even if
         # the changed launch site itself only exists on the Worker.
         for module, group in bundle["modules"].items():
@@ -105,6 +107,15 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                 identity = {"module": module, "qualname": key, "kind": "python", "before": item["before"],
                             "file_hash": group["base"]}
                 row = await lookup({"identity": identity, "checkout": str(workspace.root)})
+                method = bundle.get("private_methods", {}).get(module + "." + key)
+                if method:
+                    processes = row.get("processes", [])
+                    checked = [p for p in processes if p["role"] == "worker"]
+                    if (not row.get("matches") or any(p.get("references") or p.get("graph_sensitive")
+                                                       or not p.get("guard") for p in checked)):
+                        blocked.append({"path": group["path"], "symbol": key, "code": "METHOD_OWNER_UNVERIFIED"})
+                    method.update(identity=identity, receivers=sorted(row.get("matches", [])),
+                                  guards=[p["guard"] for p in checked if p.get("guard")])
                 if row.get("code") != "OK" or any(
                         p.get("incomplete") or p["role"] != "worker" and
                         (p["receivers"] or p["references"] or p.get("module_function"))
@@ -132,7 +143,6 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             paths = tuple(cores[0]["receivers"])
         if parent and list(paths) != parent["receivers"]:
             raise error
-        owners.add(role)
         prefixes = ("engine.scheduler.",) if role == "engine" else ("model.", "runner.", "worker.")
         foreign = _foreign_dependency(processes, role)
         if foreign or not paths or not all(p.startswith(prefixes) for p in paths):
@@ -150,10 +160,18 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                         "dependencies": file["dependencies"], "processes": processes})
     if blocked:
         raise NeedsRebuild(snapshot, blocked)
-    owner = "mixed" if len(owners) > 1 else next(iter(owners))
+    if bundle and bundle.get("private_methods"):
+        for name, method in bundle["private_methods"].items():
+            rows = [row for row in members if row["module"] + "." + row["qualname"] in method["callers"]]
+            receivers = {path.rpartition(".")[0] for path in method["receivers"]}
+            if (len(rows) != len(method["callers"]) or any(r["role"] != "worker" or
+                    {p.rpartition(".")[0] for p in r["receivers"]} != receivers for r in rows)):
+                raise Rejected("METHOD_OWNER_UNVERIFIED", name)
+    paths = sorted(targets)
+    owner = source_owner({"targets": paths})
     if current and previous.get("owner", "worker") != owner:
         raise error
-    if bundle and "engine" in owners:
+    if bundle and owner != "worker":
         # Only Workers link module edits. A scheduler method can move in the
         # same transaction when its module and declarations are independent.
         engine_modules = {edit["module"] for edit in members if edit["role"] == "engine"}
@@ -165,7 +183,6 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                        for key, deps in bundle["dependencies"].items() for dep in deps)):
             raise NeedsRebuild(snapshot, [{"code": "SHARED_DECLARATION_DEPENDENCY"}])
         bundle["modules"] = {key: row for key, row in bundle["modules"].items() if key not in engine_modules}
-    paths = sorted(targets)
     pin = None
     if approval:
         from .restart_reference import authorized
@@ -204,6 +221,9 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             source["parameters"] = bundle["parameters"]
         if bundle.get("artifacts"):
             source["artifacts"] = bundle["artifacts"]
+        if bundle.get("private_methods"):
+            source["private_methods"] = {k: {x: row[x] for x in ("callers", "receivers", "views")}
+                                         for k, row in bundle["private_methods"].items()}
     if current:
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),

@@ -408,10 +408,12 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
         if (not isinstance(active, Definitions) or active.joint and not changes
                 or not active.sealed or not active.installed or not active._owned()):
             raise ValueError("cannot continue from this publication")
-    if changes and not engine:
-        from .joint import inspect_modules
+    recipe = {}
+    if changes:
         declaration, = changes
         recipe = ast.literal_eval(declaration.value)
+    if changes and not engine:
+        from .joint import inspect_modules
         inspect_modules(recipe, active.joint if active else None)
         if bundle is not None:
             bundle.update(recipe)
@@ -449,6 +451,21 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
         sites.update(found)
     if required or tuple(sorted(sites)) != local:
         raise ValueError("incomplete definition inventory")
+    for method in recipe.get("private_methods", {}).values():
+        identity = method["identity"]
+        if engine:
+            found, row = owner_lookup(identity)
+            if found or any(row["process"].get(k) for k in ("receivers", "references", "incomplete")):
+                raise ValueError("private Worker method also used in scheduler")
+            continue
+        found, row = discover_definition(participant.runner, identity, worker=participant.worker,
+                                         compiled=participant.compiled, graphs=participant.graphs.plan)
+        if (not found or sorted(found) != method["receivers"] or row["process"]["references"]
+                or row["process"]["guard"] not in method["guards"] or any(t.in_model for t in found.values())):
+            raise ValueError("private method has unverified consumers")
+    if not engine and recipe.get("private_methods"):
+        from .mirrors import inspect
+        inspect(recipe, sites)
     return sites
 
 

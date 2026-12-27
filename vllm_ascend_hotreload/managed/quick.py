@@ -213,6 +213,12 @@ def compact(reply):
                     coverage["native_calls"] = {
                         name: [s.get("joint", {}).get("helpers", {}).get(name, 0) for s in stats]
                         for name in source["artifacts"]}
+                if source.get("private_methods"):
+                    coverage["private_calls"] = {
+                        name: [s.get("joint", {}).get("helpers", {}).get(name, 0) for s in stats]
+                        for name in source["private_methods"]}
+                    coverage["checkpoint_bytes"] = [
+                        sum(r["nbytes"] for r in s.get("joint", {}).get("cpu_mirrors", [])) for s in stats]
                 out["coverage"]["retired_calls"] = sum(s.get("joint", {}).get("retired_calls", 0) for s in stats)
                 reused = [s.get("joint", {}).get("reused_jit", []) for s in stats]
                 if any(reused):

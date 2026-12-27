@@ -153,7 +153,7 @@ class Definitions:
             graph_roots = {f.identity["module"] + "." + f.identity["qualname"] for key, f in factories.items()
                            if key in plan.capture_targets}
             self.joint = Joint(bundle, graph_roots, standby=None if plan.recapture else standby,
-                               revision=plan.variant, prior=prior)
+                               revision=plan.variant, prior=prior, sites=sites)
 
     @property
     def calls(self):

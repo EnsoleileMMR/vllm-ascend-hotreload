@@ -593,8 +593,57 @@
     ],
     "conditions": "V2，新请求和缓存请求混合，分别验证有无投机步的情况。",
     "resources": "与原始父提交兼容的 vLLM 及模型。发行版 Qwen4 权重支持在此之后合入。",
-    "support": "完整差异已核对，静态规划阻塞，尚未实机复现。",
-    "gap": "当前不能证明先后两种写入形式指向相同存储，方法形参也有变化。",
+    "support": "在 b5af8db03 兼容基线上重放完整 7 文件补丁。Qwen4 TP2 启用编译和 FULL_DECODE_ONLY，试跑、发布和撤销通过。每卡命中新私有方法 12 次，备份 64 字节，首次试跑更新 0.545 秒。未复现原始父提交。",
+    "gap": "原基线缺少当前权重适配。未在实机覆盖投机解码、PCP 和 PP 分支，吞吐差异不显著。",
+    "compatible": {
+      "label": "vllm-ascend-b5af8db03-reverse-23492",
+      "patch_sha256": "b705aef9ac8a6d8819451f3dcc099238fb18ebf789199e1344ab0a4cee29b059",
+      "files": [
+        {
+          "path": "release_notes/fragments/23492.yaml",
+          "base": null,
+          "target": "ac8ae0759b693d84a2e87cfa851650a329585dd7bdb3f466be809e42ba2aafd0",
+          "operation": "add",
+          "role": "support"
+        },
+        {
+          "path": "tests/ut/models/test_kimi_k3_pp_sp.py",
+          "base": "73c948d6f9d4e05e122250bd38e2819a59b0e364beebe2013ed85d3862b64afa",
+          "target": "c95279cca6aca7503b2211d1016fa716a5ff1aed53594a02e772d8d928da4436",
+          "role": "support"
+        },
+        {
+          "path": "tests/ut/models/test_kimi_spec_cpu_length_sync.py",
+          "base": "d68233f21296538c0cbcb8b73e4939d8fb8670d834a91f32e430318f47481721",
+          "target": "c6fbca73ab4d770f475060cdbb62cf94aca49bbd638ff970a36d90227c3e9c7e",
+          "role": "support"
+        },
+        {
+          "path": "tests/ut/worker/test_model_runner_v2.py",
+          "base": "5c6707381054fa2f81824cde23bb44f4db281d84adf4509c8fdb603e64f9e564",
+          "target": "b8d08fd61ddb99ec646808812dd2c7cc15ffe66b211a2fbb57e75b8c182817a3",
+          "role": "support"
+        },
+        {
+          "path": "tests/ut/worker/test_spec_pp_cpu_counts.py",
+          "base": "4c580cbff29ac3256f40ae14cb539d77dd6cec55158ea6d79d4fc7bcc392aa8d",
+          "target": "a28bf96e7ea49156d8bc51dfebf83aee297a76a594784aa9689a20ff2fe31b89",
+          "role": "support"
+        },
+        {
+          "path": "tests/ut/worker/v2/test_model_runner_cpu_lengths.py",
+          "base": null,
+          "target": "ba848fed2734e94f4da98d34dfc195a0580a589efebd2c74f74de9dde787e3e6",
+          "operation": "add",
+          "role": "support"
+        },
+        {
+          "path": "vllm_ascend/worker/v2/model_runner.py",
+          "base": "096b64946d548a65453037fbad87d1366bf990b11466f58d58e7855103e565f3",
+          "target": "9116e9251d6cab195ed787bac9052cc88678e5c54790923411881ccd8fc65e31"
+        }
+      ]
+    },
     "verification": "比对逐请求长度、填充区、共享视图数据指针与输出分数，核验 D2H 同步和恢复。",
     "minimal_case": "V2，新请求和缓存请求混合，分别验证有无投机步的情况。比对逐请求长度、填充区、共享视图数据指针与输出分数，核验 D2H 同步和恢复。",
     "update_s": null,
