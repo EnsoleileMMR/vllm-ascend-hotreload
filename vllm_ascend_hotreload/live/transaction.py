@@ -319,6 +319,8 @@ async def verify(c, shapes, *, long_prefill=False):
         missing = [n for n in shapes if not w["graph"]["replays"].get(str(n))]
         _require(not missing, f"rank {w['rank']} did not replay shapes {missing}")
     return {"output": _digest(answers), "logits": [_digest(w["scores"]) for w in seen],
+            "tokens": _digest([[answer[0] for answer in wave] for wave in answers]),
+            "sample_scores": _digest([[answer[1] for answer in wave] for wave in answers]),
             "waves": [_digest(a) for a in answers], "steps": [w["scores"] for w in seen],
             "replay": [w["graph"]["replays"] for w in seen]}
 
@@ -476,7 +478,7 @@ def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
                 _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
 
 
-async def _change_code(c, spec, undo, reject_rank, out):
+async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None):
     from .family import source_owner
     owner = source_owner(spec)
     dispatch = _participants(owner)
@@ -521,10 +523,22 @@ async def _change_code(c, spec, undo, reject_rank, out):
         _check_shapes(c, shapes, await sched(c))
     start = tick()
     progress.mark(c, "verify_baseline")
-    try:
-        base = await verify(c, shapes)
-    except Refused as exc:
-        raise Uncertain("baseline probe failed") from exc
+    # Immediate trial reversal is still inside the original closed gate.
+    # With no intervening inference the sealed, uninstrumented sample is
+    # already the before-undo sample. Still check the committed participants
+    # above and always measure the actual restored version below.
+    if immediate is not None:
+        if (not undo or not definitions or c.gate.open or old != spec["variant"]
+                or immediate["request_id"] != out["request_id"]
+                or not _same(immediate["after"], immediate["unwrapped"])):
+            raise Uncertain("trial version changed before immediate undo")
+        base = immediate["unwrapped"]
+        out["before_source"] = "trial_unwrapped"
+    else:
+        try:
+            base = await verify(c, shapes)
+        except Refused as exc:
+            raise Uncertain("baseline probe failed") from exc
     out["before"] = base
     if undo and getattr(c, "restart_target", None) is not None:
         expected = c.golden
@@ -871,7 +885,7 @@ async def _confirm_drain(c):
         raise Uncertain("not drained at decision")
 
 
-async def _transition(c, spec, undo, reject_rank, out, settings):
+async def _transition(c, spec, undo, reject_rank, out, settings, *, immediate=None):
     """One verified transition with admission owned by the enclosing operation."""
     progress.mark(c, "inspect", phase="restore" if undo else "candidate")
     if spec["kind"] == "batch":
@@ -887,7 +901,7 @@ async def _transition(c, spec, undo, reject_rank, out, settings):
     elif spec["site"].startswith("api."):
         await host.change(c, spec, undo, out)
     else:
-        await _change_code(c, spec, undo, reject_rank, out)
+        await _change_code(c, spec, undo, reject_rank, out, immediate=immediate)
     await _confirm_drain(c)
 
 
@@ -974,7 +988,9 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         c.journal.record("gate_restore" if rejected else "trial_restore", rid, epoch=c.epoch)
         restore = {"request_id": rid, "timings": {}}
         try:
-            await _transition(c, spec, True, None, restore, await sched(c))
+            immediate = (trial and not (benchmark or ref or paired) and "unwrapped" in out
+                         and spec.get("site", "").startswith("definitions."))
+            await _transition(c, spec, True, None, restore, await sched(c), immediate=out if immediate else None)
             _healthy(c, await ranks(c, "status"))
         except Refused as exc:
             raise Uncertain("cannot prove restoration after trial") from exc

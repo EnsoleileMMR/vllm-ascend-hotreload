@@ -19,6 +19,13 @@ class Quick(unittest.TestCase):
         self.assertIn("seconds", result)
         return result
 
+    def test_distinguishes_score_drift_from_changed_tokens_or_logits(self):
+        sample = {"tokens": "t", "sample_scores": "s", "logits": ["a", "b"]}
+        out = quick.compact({"code": "REJECTED", "evidence": {
+            "before": sample, "after": dict(sample, sample_scores="new"), "outcome": "ACCURACY_FAILED"}})
+        self.assertEqual(out["matches_before"], {"tokens": True, "sample_scores": False, "logits": True})
+        self.assertNotIn("reused_unwrapped", out)
+
     def test_launch_passes_native_argv_unmodified(self):
         native = ["vllm", "serve", "/model with spaces", "--data-parallel-size", "2",
                   "--some-future-option", "yes", "--"]

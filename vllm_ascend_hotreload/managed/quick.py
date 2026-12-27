@@ -137,6 +137,13 @@ def compact(reply):
     engine = evidence.get("engine") or evidence
     if engine.get("outcome"):
         out["outcome"] = engine["outcome"]
+    before, after = engine.get("before"), engine.get("after")
+    if isinstance(before, dict) and isinstance(after, dict) and "sample_scores" in after:
+        out["matches_before"] = {k: before[k] == after[k] for k in ("tokens", "sample_scores", "logits")
+                                 if k in before and k in after}
+    if (isinstance(engine.get("restoration"), dict)
+            and engine["restoration"].get("before_source") == "trial_unwrapped"):
+        out["reused_unwrapped"] = True
     if "executor_fence_s" in engine:
         out["executor_fence_s"] = round(engine["executor_fence_s"], 4)
     if engine.get("resource_delta"):

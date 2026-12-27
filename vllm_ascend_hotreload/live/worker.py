@@ -44,8 +44,11 @@ def _resources(runner):
 
 def _memory():
     import torch
-    rss = Path("/proc/self/status").read_text().split("VmRSS:")[1].split()[0]
-    return {"rss_kb": int(rss), "fds": len(os.listdir("/proc/self/fd")),
+    status = Path("/proc/self/status").read_text()
+    rss = int(status.split("VmRSS:")[1].split()[0])
+    return {"rss_kb": rss, "fds": len(os.listdir("/proc/self/fd")),
+            "rss_anon_kb": int(status.split("RssAnon:")[1].split()[0]) if "RssAnon:" in status else None,
+            "resident_sources": len(packages._sources),
             "allocated": torch.npu.memory_allocated(), "reserved": torch.npu.memory_reserved(),
             "peak": torch.npu.max_memory_allocated()}
 

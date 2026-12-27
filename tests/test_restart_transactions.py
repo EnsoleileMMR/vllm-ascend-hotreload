@@ -267,6 +267,10 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             trial = await service.handle({**msg, "action": "trial", "request_id": f"try-{depth}"})
             self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:800])
             self.assertEqual(trial["plan"]["source"].get("parent_lineage", []), lineage)
+            restored = trial["evidence"]["restoration"]
+            self.assertEqual(restored["before_source"], "trial_unwrapped")
+            self.assertEqual(restored["before"], trial["evidence"]["unwrapped"])
+            self.assertEqual(restored["after"]["output"], trial["evidence"]["before"]["output"])
             for f, prev in zip(self.aliases, versions[-1]):
                 self.assertIs(f.__func__.__code__, prev)
             keep = await service.handle({"action": "apply", "trial_id": f"try-{depth}",
@@ -288,6 +292,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             back = await service.handle({"action": "rollback", "request_id": f"undo-{idx}"})
             self.assertEqual(back["code"], "ROLLED_BACK", str(back)[:500])
             self.assertEqual(back["evidence"]["validation"]["basis"], "previous" if idx else "startup")
+            self.assertNotIn("before_source", back["evidence"])
             for f, prev in zip(self.aliases, versions[idx]):
                 self.assertIs(f.__func__.__code__, prev)
         self.assert_clean()
