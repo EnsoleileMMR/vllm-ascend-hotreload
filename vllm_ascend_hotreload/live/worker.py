@@ -444,7 +444,11 @@ class Participant:
             self.recordings = self.old_recordings
             if data.get("building") and self.plan.recapture:
                 # A restored candidate needs fresh evidence from the new graph.
-                self._recapture()
+                if isinstance(self.active, Definitions):
+                    with self.active.observe_recovery():
+                        self._recapture()
+                else:
+                    self._recapture()
         else:
             raise RuntimeError("action out of order")
         self.tx = self.before = self.pending = self.plan = None

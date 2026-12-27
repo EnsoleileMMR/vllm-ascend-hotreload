@@ -186,6 +186,15 @@ class Revision(unittest.TestCase):
         self.assertEqual(self.alias([-3]), 3)
         self.assertEqual(probe.stats()["helpers"], {NAME + ".launch": 1})
         rev.restore()
+        rev.install()
+        with rev.observe_recovery():
+            self.assertEqual(probe.capture_vector(), (0,))
+            self.assertEqual(self.alias([-3]), 3)
+            self.assertEqual(probe.capture_vector(), (1,))
+        self.assertTrue(rev._owned())
+        self.assertIs(self.module.launch, abs)
+        self.assertEqual(probe.stats()["native"], {NAME + ".launch": self.digest})
+        rev.restore()
         self.assertFalse(hasattr(self.module, "launch"))
         self.assertEqual(self.alias([-2]), -2)
         frozen = restart.freeze(self.ws, str(self.repo), complete=True)
@@ -489,6 +498,54 @@ class Revision(unittest.TestCase):
         probe.record(2, before, probe.capture_vector())
         self.assertEqual(set(probe.recordings["2"].values()), {1})
         rev.restore()
+
+    def test_failed_undo_recaptures_the_sealed_candidate_with_fresh_evidence(self):
+        from vllm_ascend_hotreload.live.graph import Graphs
+        from vllm_ascend_hotreload.live.worker import Participant
+
+        self.install(BASE)
+        rev = self.build(FUSED, capture=True)
+        self.capture = True
+        rev.install()
+        before = rev.joint.capture_vector()
+        self.alias([2])
+        rev.joint.record(8, before, rev.joint.capture_vector())
+        rev.seal()
+        rev.restore()
+        graphs = Graphs.__new__(Graphs)
+        graphs.manager = SimpleNamespace(_capture_stream=lambda desc: None)
+        graphs.plan = [SimpleNamespace(num_tokens=n) for n in (1, 4)]
+        graphs.breakable = None
+
+        def rebuild():
+            for desc in graphs.plan:
+                graphs.manager._capture_stream(desc)
+                self.assertEqual(self.alias([3]), 8)
+
+        graphs.recapture = rebuild
+        worker = Participant.__new__(Participant)
+        worker.tx, worker.stage, worker.before = "undo", "built", rev
+        worker.plan, worker.graphs = SimpleNamespace(recapture=True), graphs
+        worker.active = worker.pending = None
+        worker.old_capture_hits, worker.old_recordings = 1, {"8": 1}
+        worker.status = lambda: {}
+        worker.transition("abort", {"tx": "undo", "building": True})
+        self.assertIs(worker.active, rev)
+        self.assertEqual(worker.recordings, {"1": 1, "4": 1})
+        self.assertEqual(set(rev.joint.recordings), {"1", "4"})
+        self.assertEqual(worker.capture_hits, 2)
+        self.assertEqual(rev.joint.retired_calls, 0)
+        self.assertTrue(rev.sealed and rev._owned() and not rev.observed)
+        self.assertFalse(rev.joint.probes.entries)
+        self.assertEqual(self.alias([3]), 8)
+        self.assertEqual(rev.capture_calls, 2)
+        with self.assertRaisesRegex(ValueError, "missing joint capture"):
+            with rev.observe_recovery():
+                v = rev.joint.capture_vector()
+                rev.joint.record(1, v, v)
+        self.assertTrue(rev._owned() and not rev.observed and not rev.joint.probes.entries)
+        rev.restore()
+        self.assertEqual(self.alias([3]), 8)
 
     def test_removed_function_still_used_is_rejected(self):
         self.install(BASE)

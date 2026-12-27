@@ -41,7 +41,7 @@ def _resource_delta(before, after):
     if not before or len(before) != len(after):
         return {}
     result = {}
-    for key in ("rss_kb", "fds", "allocated", "reserved", "resident_extensions"):
+    for key in ("rss_kb", "rss_anon_kb", "fds", "allocated", "reserved", "resident_extensions"):
         if all(type(w.get("memory", {}).get(key)) is int for w in (*before, *after)):
             result[key] = sum(b["memory"][key] - a["memory"][key] for a, b in zip(before, after))
     return result
@@ -638,6 +638,21 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             c.journal.record("abort", out["request_id"], tx=data["tx"], digest=old)
             restored = await phase("abort")
             check(restored, "clean", old)
+            if undo and definitions and data.get("building") and plan["recapture"]:
+                out["recovery_capture"] = []
+                for a, w in zip(before, restored["worker"]):
+                    stats = w["active"]["stats"]
+                    joint = stats.get("joint", {})
+                    graph, records = w["graph"], w["recordings"] or {}
+                    if (not stats["sealed"] or not stats["current"] or stats["errors"] or joint.get("probes")
+                            or not graph["ready"] or graph["rebuilds"] <= a["graph"]["rebuilds"]
+                            or not records or set(records) != set(map(str, shapes)) or min(records.values()) < 1
+                            or sum(records.values()) > min(w["capture_hits"], stats["capture_calls"])):
+                        raise Uncertain("cannot verify the recovered graph")
+                    out["recovery_capture"].append({
+                        "rank": w["rank"], "epoch": w["epoch"], "rebuilds": graph["rebuilds"],
+                        "recordings": records, "joint": joint.get("recordings", {}), "sealed": True,
+                    })
             if c.managed and any(p["lineage"] != program.code_stack for rows in restored.values() for p in rows):
                 raise Uncertain("parent lineage not restored")
             out["restored"] = await verify(c, shapes)

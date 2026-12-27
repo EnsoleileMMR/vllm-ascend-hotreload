@@ -255,6 +255,7 @@ class Joint:
         self.revision = revision
         self.leaves = {}
         self.reused = []
+        self.recording_specs = [] if graph_roots else None
         self._build()
         from ..managed.changes import _closure
         self.in_graph = sorted((self.launches.keys() | self.helpers.keys())
@@ -339,7 +340,7 @@ class Joint:
                         value = prepare(symbol, artifact)
                         if self.prior and value is not previous:
                             replaced[id(previous)] = previous, value, symbol
-                        self._watch_native(owner, key, symbol, artifact["sha256"], value)
+                        self._observe(Joint._watch_native, owner, key, symbol, artifact["sha256"], value)
                     else:
                         value = imported(new, True)
                     if linked:
@@ -358,9 +359,9 @@ class Joint:
                     if item["kind"] == "triton":
                         if old is not _MISSING:
                             replaced[id(old)] = (old, fresh, full)
-                            self._watch_kernel(old, full, retired=True)
+                            self._observe(Joint._watch_kernel, old, full, True)
                         if full in self.launches:
-                            self._watch_kernel(fresh, full)
+                            self._observe(Joint._watch_kernel, fresh, full)
                     elif fresh is not _MISSING:
                         if old is not _MISSING:
                             if type(old) is not FunctionType or type(fresh) is not FunctionType or old.__closure__:
@@ -368,7 +369,7 @@ class Joint:
                             for attr in ("__code__", "__defaults__", "__kwdefaults__", "__annotations__", "__doc__"):
                                 self.slots.add(old, attr, getattr(fresh, attr))
                             fresh = old
-                        self._watch_helper(fresh, full, item["source"], name, key)
+                        self._observe(Joint._watch_helper, fresh, full, item["source"], name, key)
                     elif old is not _MISSING:
                         replaced[id(old)] = (old, fresh, full)
                     if linked:
@@ -425,6 +426,26 @@ class Joint:
         fresh.__kwdefaults__, fresh.__annotations__ = fn.__kwdefaults__, fn.__annotations__
         fresh.__qualname__ = key
         return staticmethod(fresh) if static else fresh
+
+    def _observe(self, watch, *args):
+        # Keep the recipe for an interrupted undo, never the probe closures.
+        if self.recording_specs is not None:
+            self.recording_specs.append((watch, args))
+        watch(self, *args)
+
+    def reprobe(self):
+        if (not self.sealed or not self.installed or not self.owned() or self.recording_specs is None
+                or self.probes.entries):
+            raise RuntimeError("cannot observe recovered graph bindings")
+        self.binaries.clear()
+        self.recordings.clear()
+        self.parameters.clear()
+        self.native.clear()
+        self.launches = dict.fromkeys(self.launches, 0)
+        self.captures = dict.fromkeys(self.captures, 0)
+        for watch, args in self.recording_specs:
+            watch(self, *args)
+        self.probes.write(True)
 
     def _watch_native(self, owner, key, symbol, digest, entry):
         import torch
@@ -554,7 +575,8 @@ class Joint:
         if not self.slots.owned(self.probes.written) or self.probes.written and not self.probes.owned():
             return False
         if self.sealed and self.installed:
-            return all(_read(obj, key) is expected for obj, key, expected in self.guards.values())
+            return all(slot in self.probes.written or _read(obj, key) is expected
+                       for slot, (obj, key, expected) in self.guards.items())
         return True
 
     def install(self, observe):

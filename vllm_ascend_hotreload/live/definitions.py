@@ -1,5 +1,6 @@
 """Reversible function-code swaps, with receiver probes only while admission is shut."""
 import ast
+from contextlib import contextmanager
 import inspect
 from pathlib import Path
 import types
@@ -228,6 +229,41 @@ class Definitions:
         self.sealed = True
         if not self._owned():
             raise RuntimeError("definition owner changed while removing probes")
+
+    @contextmanager
+    def observe_recovery(self):
+        """Measure the recovered graph after an interrupted rollback, under drain."""
+        if not self.installed or not self.sealed or not self._owned() or self.observed:
+            raise RuntimeError("recovery requires an intact sealed publication")
+        try:
+            if self.joint:
+                self.joint.reprobe()
+            for member in self.members:
+                member.calls = member.capture_calls = member.errors = 0
+                member.install()
+            for fn, probe in self.probes.items():
+                probe.install()
+                self.observed.add(fn)
+                fn.__code__ = probe.code
+            yield
+            j = self.joint
+            if (any(m.errors for m in self.members) or j and
+                    (j.unidentified or j.retired_calls or j.parameter_misses
+                     or sum(j.binaries.values()) != sum(j.launches.values()))):
+                raise RuntimeError("invalid execution while recovering graph")
+        finally:
+            for member in self.members:
+                member.restore()
+            for fn in tuple(self.observed):
+                if fn.__code__ is not self.probes[fn].code:
+                    raise RuntimeError("recovery probe ownership lost")
+                fn.__code__ = self.changes[fn][1]
+                self.probes[fn].remove()
+                self.observed.remove(fn)
+            if self.joint:
+                self.joint.seal()
+            if not self._owned():
+                raise RuntimeError("definition drift during recovery")
 
     def restore(self):
         if not self._owned():
