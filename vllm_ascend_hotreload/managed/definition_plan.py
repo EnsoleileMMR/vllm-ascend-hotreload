@@ -27,22 +27,29 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     edits = await asyncio.to_thread(analyze, snapshot)
     if not edits:
         return {"code": "NOOP", "revision": revision, "snapshot": snapshot.id}
-    blocked, methods, members, targets = [], [], [], set()
+    blocked, methods, members, targets, bindings = [], [], [], set(), []
     for edit, file in edits:
-        identity = {**edit.identity(), "file_hash": file["base"]}
+        identity = {**edit.identity(), "file_hash": file["base"], "dependencies": file["dependencies"]}
         row = await lookup({"identity": identity, "checkout": str(workspace.root)})
         if row["code"] != "OK":
             return {**row, "source": edit.summary()}
         paths = tuple(sorted(row["matches"]))
-        if not paths or not all(p.startswith(("model.", "runner.")) for p in paths):
+        processes = row.get("processes", [])
+        foreign = any(p["role"] != "worker" and (p["receivers"] or p["references"]
+                      or p.get("module_function") or p.get("incomplete")) for p in processes)
+        if foreign or not paths or not all(p.startswith(("model.", "runner.", "worker.")) for p in paths):
             blocked.append({"path": edit.path, "symbol": edit.qualname, "code": "NO_COMPLETE_WORKER_SCOPE",
-                            "diagnostics": row.get("diagnostics", [])})
+                            "diagnostics": ([{"reason": "NON_WORKER_DEPENDENCY"}] if foreign else [])
+                                           + row.get("diagnostics", []), "processes": processes})
             continue
         if targets.intersection(paths):
             raise Rejected("OVERLAPPING_TARGETS", "a receiver belongs to more than one definition")
         targets.update(paths)
         methods.append(f"    ({paths!r}, method_factory({identity!r}, {edit.source!r})),")
-        members.append({**edit.summary(), "matched_sites": len(paths)})
+        guards = tuple(p["guard"] for p in processes if p["role"] == "worker")
+        bindings.append((identity, paths, guards))
+        members.append({**edit.summary(), "matched_sites": len(paths), "receivers": list(paths),
+                        "dependencies": file["dependencies"], "processes": processes})
     if blocked:
         raise NeedsRebuild(snapshot, blocked)
     paths = sorted(targets)
@@ -57,6 +64,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     payload = "\n".join([
         "from vllm_ascend_hotreload.managed.source import method_factory",
         f"__rsi_snapshot__ = {snapshot.id!r}",
+        f"__rsi_bindings__ = {tuple(bindings)!r}",
         "__rsi_methods__ = (", *methods, ")",
         "def replace(original, *args, **kwargs):",
         "    raise RuntimeError('definition scope requires full Worker preparation')", "",

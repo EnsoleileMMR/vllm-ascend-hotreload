@@ -87,14 +87,15 @@ def _validate_method(node, module, qualname):
     if not isinstance(node, ast.FunctionDef):
         raise Rejected("UNSUPPORTED_METHOD", "expected a synchronous method")
     decorators = [ast.unparse(d) for d in node.decorator_list]
-    static = decorators == ["staticmethod"]
+    standalone = "." not in qualname
+    static = not standalone and decorators == ["staticmethod"]
     guarded = ((decorators == ["runtime_guard_sample_tokens"] and (module, qualname) == _GUARDED)
                or (decorators == ["torch.inference_mode()", "runtime_guard_step"]
                    and (module, qualname) == _STEP))
-    if (decorators and not static and not guarded) or (static and _uses_class(node)):
+    if (decorators and not static and not guarded) or ((static or standalone) and _uses_class(node)):
         raise Rejected("UNSUPPORTED_METHOD", "expected a synchronous instance method or staticmethod")
     positional = node.args.posonlyargs + node.args.args
-    if (not static and (not positional or positional[0].arg != "self")) or node.name.startswith("__"):
+    if (not (static or standalone) and (not positional or positional[0].arg != "self")) or node.name.startswith("__"):
         raise Rejected("REQUIRES_RESTART", "initialization, special methods and non-instance targets need an adapter")
     forbidden = (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.FunctionDef,
                  ast.Yield, ast.YieldFrom, ast.Lambda, ast.Await, ast.Import, ast.ImportFrom)
@@ -103,7 +104,7 @@ def _validate_method(node, module, qualname):
             continue
         if isinstance(part, forbidden):
             raise Rejected("UNSUPPORTED_METHOD", "nested code, imports, generators or static class access need review")
-    return static, guarded
+    return static or standalone, guarded
 
 
 @dataclass(frozen=True)
@@ -154,7 +155,7 @@ def analyze(path, before, after):
     return edits[0] if edits else None
 
 
-def analyze_all(path, before, after):
+def analyze_all(path, before, after, *, complete=False):
     """Validate the whole file before choosing any eligible method bodies."""
     suffix = Path(path).suffix
     if suffix in (".so", ".cpp", ".h", ".cc", ".cu", ".asc", ".hpp", ".c"):
@@ -175,7 +176,7 @@ def analyze_all(path, before, after):
     if len(changed) > 8:
         raise Rejected("MULTIPLE_EDITS", "select at most eight changed definitions per revision")
     module = path[:-3].replace("/", ".").removeprefix("src.").removesuffix(".__init__")
-    edits = [_definition_edit(path, module, old, new, key) for key in changed]
+    edits = [_definition_edit(path, module, old, new, key, complete=complete) for key in changed]
     if sum(e.kind == "triton" for e in edits) > 1:
         # Two JIT edits can invalidate the same caller. Their dependency graphs
         # must be coalesced before either one can safely own the launch cache.
@@ -183,7 +184,7 @@ def analyze_all(path, before, after):
     return edits
 
 
-def _definition_edit(path, module, old, new, key):
+def _definition_edit(path, module, old, new, key, *, complete=False):
     node = new[key]
     decorators = [ast.unparse(d) for d in node.decorator_list]
     kind = "python"
@@ -192,8 +193,8 @@ def _definition_edit(path, module, old, new, key):
             raise Rejected("TRITON_RECIPE_REQUIRED", "autotuned or nested kernels require a separate adapter")
         kind = "triton"
     else:
-        if "." not in key:
-            raise Rejected("UNMAPPED_SOURCE", "module functions require a registered adapter")
+        if "." not in key and not complete:
+            raise Rejected("UNMAPPED_SOURCE", "use --restart-equivalent to discover module functions")
         _validate_method(node, module, key)
         if _uses_class(node) != _uses_class(old[key]):
             raise Rejected("UNSUPPORTED_METHOD", "cannot add or remove the class closure of a live method")
@@ -318,6 +319,23 @@ def matches(original, identity, checkout=None):
         return False
 
 
+def _compile_body(node, identity, filename):
+    # Compile in the original class's lexical scope. This preserves Python's
+    # name mangling and zero-argument super(). Never execute a new class body.
+    parts = identity["qualname"].split(".")
+    if parts[-1] != node.name or not all(p.isidentifier() for p in parts):
+        raise ValueError("unknown definition scope")
+    wrapper = ast.Module(body=[node], type_ignores=[])
+    if len(parts) > 1:
+        wrapper = ast.parse("class " + parts[-2] + ": pass")
+        wrapper.body[0].body = [node]
+    scope = compile(wrapper, filename, "exec", dont_inherit=True)
+    if len(parts) > 1:
+        scope, = (k for k in scope.co_consts if isinstance(k, types.CodeType) and k.co_name == parts[-2])
+    code, = (k for k in scope.co_consts if isinstance(k, types.CodeType) and k.co_name == node.name)
+    return code
+
+
 def method_factory(identity, source):
     """Compile without executing updated defaults, annotations or any module code."""
     tree = ast.parse(source)
@@ -325,16 +343,7 @@ def method_factory(identity, source):
         raise ValueError("expected exactly one method")
     node = tree.body[0]
     _, guarded = _validate_method(node, identity["module"], identity["qualname"])
-    # Compile in the original class's lexical scope. This preserves Python's
-    # name mangling and zero-argument super(). Never execute a new class body.
-    parts = identity["qualname"].split(".")
-    if len(parts) < 2 or not parts[-2].isidentifier():
-        raise ValueError("unknown class scope")
-    wrapper = ast.parse("class " + parts[-2] + ": pass")
-    wrapper.body[0].body = [node]
-    module = compile(wrapper, "<ascend-hr-" + _hash(source.encode()) + ">", "exec", dont_inherit=True)
-    scope, = (k for k in module.co_consts if isinstance(k, types.CodeType) and k.co_name == parts[-2])
-    code, = (k for k in scope.co_consts if isinstance(k, types.CodeType) and k.co_name == node.name)
+    code = _compile_body(node, identity, "<ascend-hr-" + _hash(source.encode()) + ">")
 
     def prepare(original):
         if not matches(original, identity):
@@ -416,22 +425,53 @@ def lookup_targets(sites, identity, checkout):
 
 def worker_targets(rows):
     """Report alternate definitions only when the same ones were seen on every Worker."""
+    inventory = {}
+    if any("process" in row for row in rows):
+        if not all("process" in row for row in rows):
+            return {"code": "OWNER_MISMATCH"}
+        inventory["processes"] = [{**row["process"], "rank": row["rank"]} for row in rows]
     if not rows or any(row["matches"] != rows[0]["matches"] for row in rows):
-        return {"code": "OWNER_MISMATCH"}
-    result = {"code": "OK", "matches": rows[0]["matches"]}
+        return {"code": "OWNER_MISMATCH", **inventory}
+    result = {"code": "OK", "matches": rows[0]["matches"], **inventory}
     hints = rows[0].get("diagnostics")
     if hints and all(row.get("diagnostics") == hints for row in rows):
         result["diagnostics"] = hints
+    elif inventory and not result["matches"]:
+        result["diagnostics"] = [{"rank": row["rank"], **issue} for row in rows
+                                 for issue in row.get("diagnostics", ())][:8]
     return result
 
 
 def joined_targets(api, workers):
+    processes = api.get("processes", []) + workers.get("processes", [])
     if workers["code"] != "OK":
-        return workers
+        return {**workers, **({"processes": processes} if processes else {})}
     result = {"code": "OK", "matches": api["matches"] + workers["matches"]}
+    if processes:
+        result["processes"] = processes
     hints = api.get("diagnostics", []) + workers.get("diagnostics", [])
     if hints and not result["matches"]:
         result["diagnostics"] = hints[:4]
+    return result
+
+
+def frontend_targets(client, body):
+    from ..live import host
+    identity = body["identity"]
+    if "file_hash" not in identity:
+        return lookup_targets(host.discover(client), identity, body["checkout"])
+    from ..live.discovery import process
+    roots = [("api", client)] + [("api." + name, attr) for name in ("input_processor", "output_processor")
+                                 if (attr := getattr(client, name, None)) is not None]
+    return {"matches": [], "processes": [process("api", identity, roots)]}
+
+
+async def engine_targets(controller, body):
+    from ..live.transaction import ranks, sched
+    result = worker_targets(await ranks(controller, "source_targets", body))
+    if "file_hash" in body["identity"]:
+        cores = await sched(controller, "source_inventory", identity=body["identity"])
+        result["processes"] = cores["processes"] + result.get("processes", [])
     return result
 
 

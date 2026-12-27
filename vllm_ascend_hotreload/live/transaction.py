@@ -453,8 +453,9 @@ async def _change_code(c, spec, undo, reject_rank, out):
                              "incomplete model group evidence")
                     if plan["recapture"]:
                         per_member = stats.get("member_captures", [])
+                        capture = set(plan.get("capture_targets", plan["targets"]))
                         _require(len(per_member) == n and all(
-                            type(v) is int and v >= len(shapes) if key.startswith("model.") else y > x
+                            type(v) is int and v >= len(shapes) if key in capture else y > x
                             for key, v, x, y in zip(plan["targets"], per_member, prior, current)),
                                  "model group member missed graph capture")
                     else:

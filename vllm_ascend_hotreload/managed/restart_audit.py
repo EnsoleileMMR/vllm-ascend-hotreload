@@ -50,12 +50,12 @@ def _wave(data, shapes, count):
              "logit steps or per-rank graph replays are incomplete")
 
 
-def _capture(worker, targets, shapes):
+def _capture(worker, targets, shapes, capture):
     stats = worker["active"]["stats"]
     by_site = stats["member_captures"]
     recorded = worker["recordings"]
-    _require(shapes and len(by_site) == len(targets)
-             and all(type(n) is int and 0 <= n <= calls and (n >= len(shapes) if key.startswith("model.") else n == 0)
+    _require(shapes and capture and capture <= set(targets) and len(by_site) == len(targets)
+             and all(type(n) is int and 0 <= n <= calls and (n >= len(shapes) if key in capture else n == 0)
                      for n, key, calls in zip(by_site, targets, stats["member_calls"]))
              and _positive(worker["capture_hits"]) and _coverage(recorded, shapes)
              and sum(recorded.values()) <= min(worker["capture_hits"], stats["capture_calls"])
@@ -98,7 +98,9 @@ def _execution(meta, plan, trial, live, undo):
                      and type(graph["rebuilds"]) is int and graph["rebuilds"] >= int(inner["recapture"]),
                      "Worker graph state disagrees with cold configuration or final probe")
             if active and inner["recapture"]:
-                _capture(row, plan["spec"]["targets"], shapes)
+                targets = plan["spec"]["targets"]
+                capture = set(inner.get("capture_targets", [s for s in targets if s.startswith("model.")]))
+                _capture(row, targets, shapes, capture)
             if previous:
                 prior = previous[i]
                 # Additional completed or rejected trials may precede publication.

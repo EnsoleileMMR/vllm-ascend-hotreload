@@ -84,7 +84,7 @@ class ApiMember:
 
     async def handle(self, action, body):
         from ..live import host
-        from .source import lookup_targets
+        from .source import frontend_targets
         if self.lock.locked():
             return {"code": "BUSY"}
         async with self.lock:
@@ -131,8 +131,7 @@ class ApiMember:
                             if k.startswith(body.get("prefix", "")) and k > body.get("after", "")}
                     return {"code": "OK", "api": keys}
                 if action == "source_targets":
-                    return {"code": "OK", **lookup_targets(
-                        host.discover(self.client), body["identity"], body["checkout"])}
+                    return {"code": "OK", **frontend_targets(self.client, body)}
                 if action == "plan":
                     _check(self.record is None, "a group publication is already active")
                     return {"code": "OK", "plan": self._plan(body)}
@@ -321,6 +320,12 @@ class FrontendGroup:
         rows = await self.send(action, body)
         if any(not isinstance(r, dict) for r in rows):
             return {"code": "UNAVAILABLE"}
+        if action == "source_targets" and "file_hash" in body["identity"]:
+            if not all(r.get("code") == "OK" and len(r.get("processes", [])) == 1 for r in rows):
+                return {"code": "UNAVAILABLE"}
+            # Process-local paths and PIDs are observations, not consensus fields.
+            observations = [{**r["processes"][0], "index": i} for i, r in enumerate(rows)]
+            rows = [{"code": "OK", "matches": [], "processes": observations}]
         if not all(r == rows[0] for r in rows):
             return {"code": "OWNER_MISMATCH"}
         if self.engines and action in ("sites", "source_targets") and rows[0]["code"] == "OK":

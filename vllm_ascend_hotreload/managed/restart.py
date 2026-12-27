@@ -78,13 +78,36 @@ class NeedsRebuild(Rejected):
                        "next_action": "serve --boot-worktree DIR"}
 
 
-_STARTUP = {"__init__", "__new__", "__post_init__", "init_device", "load_model",
-            "initialize_cache", "initialize_from_config", "compile_or_warm_up_model"}
+_STARTUP = {"<module>", "__init__", "__new__", "__post_init__", "init_device", "load_model",
+            "initialize_cache", "initialize_kv_cache", "initialize_from_config", "compile_or_warm_up_model",
+            "load_weights", "process_weights_after_loading"}
+# These are lifecycle boundaries for reachability, not editable sites. A helper
+# called by both a step and a graph inherits the stronger obligation.
+_GRAPH = {"forward", "capture_model", "_capture_stream", "capture_graph", "capture_graphs"}
+_STEP = {"execute_model", "sample_tokens", "sample", "step", "process_inputs", "process_outputs", "schedule"}
 
 
 def _methods(tree):
-    return {cls.name + "." + method.name: method for cls in tree.body if isinstance(cls, ast.ClassDef)
-            for method in cls.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    result = {n.name: n for n in tree.body if isinstance(n, functions)}
+    result.update({cls.name + "." + method.name: method for cls in tree.body if isinstance(cls, ast.ClassDef)
+                   for method in cls.body if isinstance(method, functions)})
+    return result
+
+
+def _eager_expressions(nodes):
+    """Expressions evaluated at import, including class bodies and default arguments."""
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield from node.decorator_list
+            yield node.args
+        elif isinstance(node, ast.ClassDef):
+            yield from node.decorator_list
+            yield from node.bases
+            yield from node.keywords
+            yield from _eager_expressions(node.body)
+        else:
+            yield node
 
 
 def _startup_edges(tree):
@@ -107,28 +130,32 @@ def _startup_edges(tree):
         return isinstance(node, ast.Name) and node.id in ("self", "cls")
 
     # Saving self.forward does not evaluate its body. Calling the saved alias does.
-    aliases, saved = {}, set()
+    aliases, saved, functions = {}, set(), {k for k in methods if "." not in k}
     for key, method in methods.items():
         cls = key.split(".")[0]
         for assignment in ast.walk(method):
             if not isinstance(assignment, ast.Assign) or len(assignment.targets) != 1:
                 continue
             target, value = assignment.targets[0], assignment.value
-            if (isinstance(target, ast.Attribute) and local(target.value)
+            if (cls in related and isinstance(target, ast.Attribute) and local(target.value)
                     and isinstance(value, ast.Attribute) and local(value.value)
                     and any(c + "." + value.attr in methods for c in related[cls])):
                 aliases.setdefault((cls, target.attr), set()).add(value.attr)
                 saved.add(value)
     edges = {}
-    for key, fn in methods.items():
+    bodies = {k: fn.body for k, fn in methods.items()}
+    bodies["<module>"] = list(_eager_expressions(tree.body))
+    for key, body in bodies.items():
         cls = key.split(".")[0]
         reads = set()
-        for node in ast.walk(fn):
+        for node in (x for stmt in body for x in ast.walk(stmt)):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions:
+                reads.add(node.func.id)
             if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load) or node in saved:
                 continue
             owner = node.value
-            if local(owner) or (isinstance(owner, ast.Call)
-                                and isinstance(owner.func, ast.Name) and owner.func.id == "super"):
+            if cls in related and (local(owner) or (isinstance(owner, ast.Call)
+                                   and isinstance(owner.func, ast.Name) and owner.func.id == "super")):
                 names = related[cls]
             elif isinstance(owner, ast.Name) and owner.id in related:
                 names = {owner.id}
@@ -142,11 +169,12 @@ def _startup_edges(tree):
     return edges
 
 
-def _initialized_by(edges):
-    paths = {k: [k] for k in edges if k.rsplit(".", 1)[1] in _STARTUP}
+def call_paths(edges, roots):
+    """One shortest dependency chain per definition. Cycles are visited only once."""
+    paths = {k: [k] for k in sorted(edges) if k.rsplit(".", 1)[-1] in roots}
     queue = list(paths)
     for key in queue:
-        for target in edges[key]:
+        for target in edges.get(key, ()):
             if target not in paths:
                 paths[target] = paths[key] + [target]
                 queue.append(target)
@@ -192,29 +220,32 @@ def analyze(snapshot):
     edits, blockers = [], []
     for f in snapshot.files:
         try:
-            changes = analyze_all(f.path, f.before, f.after)
+            changes = analyze_all(f.path, f.before, f.after, complete=True)
         except Rejected as exc:
             blockers.append(_blocker(f, exc))
             continue
         old = ast.parse(f.before)
         new = ast.parse(f.after)
-        paths = {**_initialized_by(_startup_edges(old)), **_initialized_by(_startup_edges(new))}
+        original, edited = _startup_edges(old), _startup_edges(new)
+        impact = {kind: {**call_paths(original, roots), **call_paths(edited, roots)}
+                  for kind, roots in (("startup", _STARTUP), ("graph", _GRAPH), ("step", _STEP))}
         before, after = _methods(old), _methods(new)
         for edit in changes:
             key = edit.qualname
             item = {"path": f.path, "symbol": key}
             if edit.kind != "python":
                 blockers.append({**item, "code": "NON_PYTHON_DEFINITION"})
-            elif key.count(".") != 1 or key not in before or key not in after:
+            elif key.count(".") > 1 or key not in before or key not in after:
                 blockers.append({**item, "code": "NESTED_OWNER"})
-            elif key in paths:
-                blockers.append({**item, "code": "INITIALIZER_DEPENDENCY", "chain": paths[key]})
+            elif key in impact["startup"]:
+                blockers.append({**item, "code": "INITIALIZER_DEPENDENCY", "chain": impact["startup"][key]})
             elif ast.get_docstring(before[key], clean=False) != ast.get_docstring(after[key], clean=False):
                 blockers.append({**item, "code": "METHOD_METADATA"})
             elif _state_writes(before[key]) != _state_writes(after[key]):
                 blockers.append({**item, "code": "PERSISTENT_WRITE"})
             else:
-                edits.append((edit, f.manifest()))
+                dependencies = {kind: paths[key] for kind, paths in impact.items() if key in paths}
+                edits.append((edit, {**f.manifest(), "dependencies": dependencies}))
     if len(edits) > 8:
         blockers.append({"code": "TOO_MANY_DEFINITIONS"})
     if blockers:

@@ -12,9 +12,14 @@ class Plan:
     actions: tuple[str, ...]
     recapture: bool
     targets: tuple[str, ...] = ()
+    capture_targets: tuple[str, ...] = ()
 
     def to_dict(self):
         result = asdict(self)
+        if self.capture_targets:
+            result["capture_targets"] = list(self.capture_targets)
+        else:
+            result.pop("capture_targets")
         if self.targets:
             result["targets"] = list(self.targets)
         else:

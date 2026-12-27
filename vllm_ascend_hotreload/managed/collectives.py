@@ -14,7 +14,7 @@ from ..live.transaction import Refused, Uncertain
 _READS = frozenset(("status", "sites", "source_targets", "plan", "kv_format", "boot_status"))
 _WORKER_ACTIONS = _READS | {"probe", "scores", "boot_targets", "prepare", "install", "rebuild", "seal", "commit",
                            "abort"}
-_SCHEDULER_ACTIONS = frozenset(("status", "end_verification", "plan", "reset_metrics"))
+_SCHEDULER_ACTIONS = frozenset(("status", "end_verification", "plan", "reset_metrics", "source_inventory"))
 
 
 def eligible(client, info):
@@ -146,6 +146,15 @@ class AllCores:
         if action not in _SCHEDULER_ACTIONS:
             raise Refused("unsupported operation on the grouped scheduler")
         rows = await self._call("scheduler", action, options)
+        if action == "source_inventory":
+            processes = []
+            for row in rows:
+                value = row["result"]
+                if (value.get("ok") is not True or len(value.get("processes", [])) != 1
+                        or value["processes"][0].get("dp") != row["dp"]):
+                    raise Uncertain("incomplete EngineCore inventory")
+                processes.extend(value["processes"])
+            return {"ok": True, "code": "OK", "processes": processes}
         return self.consensus([row["result"] for row in rows])
 
     async def transfer(self, action, **fields):

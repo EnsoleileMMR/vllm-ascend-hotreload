@@ -1,0 +1,306 @@
+"""Demand-driven discovery for *one frozen edit*. Never import the edited package.
+
+Only management RPCs construct an inventory. Paths in receipts are labels, never
+instructions for getattr. Do not traverse devices, arbitrary iterators or properties.
+"""
+from collections import Counter, deque
+from functools import partial
+import os
+import sys
+import types
+
+from .family import definition_path
+from .sites import Target
+from ..managed.planner import digest
+from ..managed.source import _definition, matches
+
+_PACKAGES = ("vllm.", "vllm_ascend.")
+# Bound traversal by the size of the host object graph, independent of tensor size.
+_MAX_OBJECTS, _MAX_ENTRIES, _MAX_DEPTH = 65536, 1000000, 12
+
+
+def _mapping(obj):
+    """Read plain storage without invoking a user-defined __dict__ property."""
+    cls = type(obj)
+    for base in type.__getattribute__(cls, "__mro__"):
+        descriptor = vars(base).get("__dict__")
+        if descriptor is not None:
+            if type(descriptor) in (types.GetSetDescriptorType, types.MemberDescriptorType):
+                try:
+                    value = descriptor.__get__(obj, cls)
+                except (AttributeError, TypeError):
+                    break
+                if type(value) is dict:
+                    return value
+            break
+    return {}
+
+
+def _fields(obj):
+    if type(obj) in (tuple, list):
+        return enumerate(obj)
+    if type(obj) is dict:
+        return obj.items()
+    return _mapping(obj).items()
+
+
+def _function(value):
+    if type(value) in (classmethod, staticmethod, types.MethodType):
+        value = value.__func__
+    return value if type(value) is types.FunctionType else None
+
+
+def _symbol(func):
+    return (func.__module__, func.__qualname__) if func is not None else None
+
+
+def _name(value):
+    if type(value) is int and value >= 0:
+        return str(value)
+    if type(value) is str and not value.startswith("__") and value.isascii() and value.isidentifier():
+        return value
+    return None
+
+
+def _supported(obj, module):
+    cls = type(obj)
+    if cls in (dict, tuple, list, types.SimpleNamespace):
+        return True
+    name = type.__getattribute__(cls, "__module__")
+    return type(name) is str and (name == module or name.startswith(_PACKAGES))
+
+
+def _descriptor(cls, name):
+    for base in type.__getattribute__(cls, "__mro__"):
+        if name in vars(base):
+            return vars(base)[name]
+    return None
+
+
+def _owner(obj, symbol):
+    module, qualname = symbol
+    owner, _, name = qualname.rpartition(".")
+    if not owner:
+        return False
+    return any(c.__module__ == module and c.__qualname__ == owner for c in type(obj).__mro__)
+
+
+class Inventory:
+    """Anchor a bounded walk at live engines, not every object in the interpreter."""
+
+    def __init__(self, roots, module, *, shared=()):
+        self.owners = {}
+        self.shared = shared
+        self.aliases = []
+        self.truncated = False
+        queue = deque()
+        seen = set()
+        size = 0
+
+        def visit(path, obj, depth):
+            if id(obj) in seen or obj is None:
+                return
+            if depth > _MAX_DEPTH or len(seen) >= _MAX_OBJECTS:
+                self.truncated = True
+                return
+            seen.add(id(obj))
+            if type(obj) not in (tuple, list, dict):
+                self.owners[path] = obj
+            queue.append((path, obj, depth))
+
+        # Register all native module labels first. An alternate attribute pointing
+        # to a layer cannot silently win over its canonical named_modules() path.
+        for path, obj in roots:
+            visit(path, obj, 0)
+        while queue:
+            path, obj, depth = queue.popleft()
+            for key, value in _fields(obj):
+                size += 1
+                if size > _MAX_ENTRIES:
+                    self.truncated = True
+                    return
+                field = _name(key)
+                if field is None or (path.startswith("model") and field in ("_parameters", "_buffers", "_modules")):
+                    continue
+                # Never traverse the participant itself or its approval/probe objects.
+                if field == "_live_participant":
+                    continue
+                label = path + "." + field
+                ref = value.func if type(value) is partial else value
+                func = _function(ref)
+                if func is not None:
+                    if func.__module__ == module:
+                        self.aliases.append((label, ref))
+                elif id(value) not in seen and _supported(value, module):
+                    visit(label, value, depth + 1)
+
+    @classmethod
+    def worker(cls, runner, module, worker=None):
+        paths = [(("model." + key) if key else "model", obj)
+                 for key, obj in runner.get_model().named_modules(remove_duplicate=False)]
+        counts = Counter(id(obj) for _, obj in paths)
+        shared = [(path, obj) for path, obj in paths if counts[id(obj)] > 1]
+        return cls([("runner", runner), ("worker", worker), *paths], module, shared=shared)
+
+    def receivers(self, identity):
+        """Find original descriptors, shadowed methods and saved references."""
+        symbol = identity["module"], identity["qualname"]
+        name = symbol[1].rsplit(".", 1)[-1]
+        sites, issues, refs = {}, [], []
+        matched_classes = {}
+        for path, obj in self.shared:
+            if _owner(obj, symbol):
+                issues.append({"site": (path + "." + name)[:512], "reason": "UNVERIFIED_RECEIVER"})
+        for path, obj in self.owners.items():
+            cls = type(obj)
+            if cls not in matched_classes:
+                matched_classes[cls] = _owner(obj, symbol)
+            if not matched_classes[cls]:
+                continue
+            key = path + "." + name
+            descriptor = _descriptor(cls, name)
+            func = _function(descriptor)
+            if name in _mapping(obj):
+                issues.append({"site": key, "reason": "INSTANCE_OVERRIDE"})
+            elif type(descriptor) not in (types.FunctionType, staticmethod) or _symbol(func) != symbol:
+                issues.append({"site": key, "reason": "OVERRIDDEN_METHOD",
+                               "qualname": func.__qualname__ if func else None})
+            elif _descriptor(cls, "__getattribute__") is not object.__getattribute__:
+                issues.append({"site": key, "reason": "DYNAMIC_DISPATCH"})
+            else:
+                sites[key] = Target(obj, name, path == "model" or path.startswith("model."))
+                for base in cls.__mro__:
+                    for attr, value in vars(base).items():
+                        if attr != name and _function(value) is func:
+                            refs.append(path + "." + attr)
+        covered = {id(t.owner) for t in sites.values()}
+        for label, ref in self.aliases:
+            if _symbol(_function(ref)) != symbol:
+                continue
+            refs.append(label)
+            if type(ref) is types.MethodType and id(ref.__self__) not in covered:
+                issues.append({"site": label, "reason": "UNVERIFIED_RECEIVER"})
+        return sites, issues, sorted(set(refs))
+
+
+def process(role, identity, roots):
+    """A loaded module is evidence of import, not evidence of an active receiver."""
+    module, name = identity["module"], identity["qualname"]
+    mod = sys.modules.get(module)
+    info = {"role": role, "pid": os.getpid(), "loaded": mod is not None, "receivers": [], "references": []}
+    if mod is None:
+        return info
+    index = Inventory(roots, module)
+    sites, issues, refs = index.receivers(identity)
+    info.update(receivers=sorted(sites)[:128], references=refs[:64])
+    if "." not in name and _function(vars(mod).get(name)) is not None:
+        info["module_function"] = True
+    if index.truncated or issues or len(sites) > 128 or len(refs) > 64:
+        info["incomplete"] = True
+    return info
+
+
+def _evidence(sites, references):
+    # Private per-process guard. No object addresses leave the Worker.
+    rows = [(key, t.in_model, id(t.owner), id(_definition(t.method)), id(_definition(t.method).__code__))
+            for key, t in sorted(sites.items())]
+    return digest([os.getpid(), rows, references])
+
+
+def discover_definition(runner, identity, checkout=None, *, worker=None, compiled=False, graphs=False, index=None):
+    """Return the concrete local targets and a serializable explanation for the controller."""
+    from .reachability import dependencies
+    module, qualname = identity["module"], identity["qualname"]
+    index = index or Inventory.worker(runner, module, worker)
+    sites, issues, references = index.receivers(identity)
+    mod = sys.modules.get(module)
+    info = {"role": "worker", "pid": os.getpid(), "loaded": bool(sites) or mod is not None,
+            "compiled": bool(compiled), "graphs": bool(graphs), "references": references[:64]}
+    if index.truncated:
+        issues.append({"reason": "DISCOVERY_LIMIT"})
+    if len(references) > 64:
+        issues.append({"reason": "REFERENCE_LIMIT"})
+    if "." not in qualname and mod is not None:
+        func = _function(vars(mod).get(qualname))
+        if _symbol(func) == (module, qualname):
+            sites["runner.function." + module + "." + qualname] = Target(mod, qualname, False)
+    if not sites and not issues:
+        issues.append({"reason": "NO_LIVE_RECEIVER" if info["loaded"] else "MODULE_NOT_LOADED"})
+    if len(sites) > 128:
+        issues.append({"reason": "RECEIVER_LIMIT"})
+    if not issues:
+        originals = set()
+        for key, target in sites.items():
+            if not definition_path(key):
+                issues.append({"site": key[:512], "reason": "INVALID_RECEIVER_PATH"})
+                continue
+            fn = _function(target.method)
+            if fn not in originals and not matches(target.method, identity, checkout):
+                issues.append({"site": key, "reason": "BASELINE_NOT_VERIFIED"})
+                break
+            originals.add(fn)
+        if len(originals) > 1:
+            issues.append({"reason": "DUPLICATE_DEFINITION"})
+        for label, ref in index.aliases:
+            fn = _function(ref)
+            if _symbol(fn) == (module, qualname) and fn not in originals:
+                issues.append({"site": label, "reason": "DETACHED_REFERENCE"})
+    if not issues:
+        impact = dependencies(index, identity, sites, references)
+        if "startup" in impact:
+            issues.append({"reason": "INITIALIZER_DEPENDENCY", "chain": impact["startup"]})
+        if "." not in qualname and not (impact.keys() & {"graph", "step"} or references):
+            issues.append({"reason": "NO_RUNTIME_REFERENCE"})
+        graph = "graph" in impact or any(t.in_model for t in sites.values())
+        if graph:
+            sites = {key: Target(t.owner, t.name, True) for key, t in sites.items()}
+        if compiled and graph:
+            issues.append({"reason": "COMPILED_DEPENDENCY"})
+        elif (compiled or graphs) and not graph and "step" not in impact:
+            issues.append({"reason": "UNKNOWN_GRAPH_SCOPE"})
+        info.update(dependencies=impact, graph_sensitive=graph)
+        if not issues:
+            info.update(level="L2" if graph and graphs else "L0", guard=_evidence(sites, references))
+    if issues:
+        info["receivers"] = sorted(sites)[:128]
+        return {}, {"matches": [], "diagnostics": issues[:4], "process": info}
+    return sites, {"matches": sorted(sites), "process": info}
+
+
+def resolve_signed(grant, participant, targets):
+    """Read inert metadata from an authenticated grant, without executing the candidate."""
+    import ast
+    statements = ast.parse(grant.payload).body
+    declaration, = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                    and stmt.targets[0].id == "__rsi_bindings__"]
+    bindings = ast.literal_eval(declaration.value)
+    if type(bindings) is not tuple or not 1 <= len(bindings) <= 8:
+        raise ValueError("invalid definition inventory")
+    sites = {}
+    for identity, keys, guards in bindings:
+        found, row = discover_definition(participant.runner, identity, worker=participant.worker,
+                                         compiled=participant.compiled, graphs=participant.graphs.plan)
+        if (not found or tuple(sorted(found)) != keys or sites.keys() & found.keys()
+                or row["process"]["guard"] not in guards):
+            raise ValueError("live definition or dependencies changed since discovery")
+        sites.update(found)
+    if tuple(sorted(sites)) != targets:
+        raise ValueError("incomplete definition inventory")
+    return sites
+
+
+def check_owners(runner, worker, members):
+    """During activation code and probes can change, but object owners must not."""
+    indices = {}
+    for member in members:
+        obj = member.target.owner
+        if type(obj) is types.ModuleType:
+            current = sys.modules.get(obj.__name__)
+        else:
+            module = type(obj).__module__
+            if module not in indices:
+                indices[module] = Inventory.worker(runner, module, worker)
+            current = indices[module].owners.get(member.site.rpartition(".")[0])
+        if current is not obj:
+            raise ValueError("discovered owner replaced or removed")

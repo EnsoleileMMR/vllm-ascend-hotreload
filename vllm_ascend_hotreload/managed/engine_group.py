@@ -70,9 +70,8 @@ class EnginePeer:
                 from .boot import check
                 return await check(c)
             if operation == "source_targets":
-                from .source import worker_targets
-                rows = await ranks(c, "source_targets", body)
-                return worker_targets(rows)
+                from .source import engine_targets
+                return await engine_targets(c, body)
             if operation == "sites":
                 status, data = await c.handle("sites", body)
                 return {"code": "OK" if status == 200 else "REJECTED",

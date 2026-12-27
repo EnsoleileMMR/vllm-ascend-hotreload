@@ -9,7 +9,7 @@ import time
 
 from .graph import Graphs
 from .family import FamilyBinding, validate_family
-from .definitions import Definitions, missing_receivers
+from .definitions import Definitions
 from . import hc_native, packages
 from .sites import Binding, discover, python_binding
 from .native import catalog, native_binding
@@ -107,7 +107,10 @@ class Participant:
     def _check_binding(self, patch):
         if isinstance(patch, Binding):
             self._owner(patch.site)
-        elif isinstance(patch, (FamilyBinding, Definitions)):
+        elif isinstance(patch, Definitions):
+            from .discovery import check_owners
+            check_owners(self.runner, self.worker, patch.members)
+        elif isinstance(patch, FamilyBinding):
             live = discover(self.runner)
             for member in patch.members:
                 self._owner(member.site, live)
@@ -119,7 +122,7 @@ class Participant:
             raise ValueError("call owner missing, shared or replaced")
         return expected
 
-    def _classify(self, spec):
+    def _classify(self, spec, *, resolved=None):
         from vllm_ascend_hotreload.triton_live import active_variants, in_model as model_kernel
         site, kind, variant = spec["site"], spec["kind"], spec["variant"]
         signed = packages.signed(variant)
@@ -129,15 +132,17 @@ class Participant:
             if not self.managed or self.graphs.breakable:
                 raise ValueError("model group requires managed eager execution or full graphs")
             targets = tuple(spec["targets"])
-            live = discover(self.runner)
-            scopes = [self._owner(key, live).in_model for key in targets]
             if site.startswith("definitions."):
-                registered = [live[key].method for key in targets]
-                identities = {(f.__module__, f.__qualname__) for f in registered}
-                if missing_receivers(self.runner, identities, targets):
-                    raise ValueError("a shared, overridden or newly added receiver is outside the complete plan")
-            if not site.startswith("definitions.") and not all(scopes):
-                raise ValueError("model group contains a non-model target")
+                from .discovery import resolve_signed
+                live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets)
+                if resolved is not None:
+                    resolved.update(live)
+                scopes = [live[key].in_model for key in targets]
+            else:
+                live = discover(self.runner)
+                scopes = [self._owner(key, live).in_model for key in targets]
+                if not all(scopes):
+                    raise ValueError("model group contains a non-model target")
             in_model = any(scopes)
         elif kind == "native" and site == hc_native.SITE:
             if site not in active_variants() or (not signed and variant not in hc_native.catalog()):
@@ -156,7 +161,7 @@ class Participant:
                 raise ValueError("native package not pinned")
             if kind == "python" and not signed:
                 python_binding(self.sites[site], site, variant, testing=self.testing)
-        if signed:
+        if signed and not site.startswith("definitions."):
             grant = packages.approved.resolve(kind, site, variant)
             if kind == "native" and (grant.abi in hc_native.KINDS) != (site == hc_native.SITE):
                 raise ValueError("wrong approved native ABI for site")
@@ -167,7 +172,8 @@ class Participant:
             if site.startswith("definitions."):
                 actions = ["swap_definition" if a == "bind_method" else a for a in result.actions]
                 actions.insert(actions.index("commit"), "remove_probes_and_reverify")
-                result = replace(result, actions=tuple(actions))
+                graph_targets = tuple(key for key in targets if live[key].in_model and result.recapture)
+                result = replace(result, actions=tuple(actions), capture_targets=graph_targets)
         if self.managed and self.active is not None:
             existing = [self.active_plan, *(plan for _, plan, _, _ in self.layers)]
             occupied = {key for plan in existing for key in (plan.targets or (plan.site,))}
@@ -193,9 +199,9 @@ class Participant:
             raise ValueError("Worker RSS too high for a new trial")
         return result
 
-    def _candidate(self, plan):
+    def _candidate(self, plan, resolved=None):
         if plan.targets:
-            return packages.build_family(plan, discover(self.runner))
+            return packages.build_family(plan, resolved or discover(self.runner))
         if plan.kind == "native" and plan.site == hc_native.SITE and not packages.signed(plan.variant):
             return hc_native.prepare(plan.site, plan.variant)
         if packages.signed(plan.variant):
@@ -259,20 +265,18 @@ class Participant:
         import torch
         if action == "boot_targets" and self.managed:
             from ..managed.restart_reference import boot_targets
-            return boot_targets(discover(self.runner), self.runner)
+            return boot_targets(self.runner, self.worker, compiled=self.compiled, graphs=self.graphs.plan)
         if action == "source_targets":
             if data["identity"].get("kind") == "triton":
                 from ..managed.triton_edit import find_kernels
                 return {"matches": find_kernels(data["identity"], data["checkout"])}
             from ..managed.source import lookup_targets
             identity = data["identity"]
-            found = lookup_targets(self.sites, identity, data["checkout"])
-            if "file_hash" in identity and found["matches"]:
-                names = {(identity["module"], identity["qualname"])}
-                missing = missing_receivers(self.runner, names, found["matches"])
-                if missing:
-                    return {"matches": [], "diagnostics": missing}
-            return found
+            if self.managed and "file_hash" in identity:
+                from .discovery import discover_definition
+                return discover_definition(self.runner, identity, data["checkout"], worker=self.worker,
+                                           compiled=self.compiled, graphs=self.graphs.plan)[1]
+            return lookup_targets(self.sites, identity, data["checkout"])
         if action == "sites":
             return self.describe(data["prefix"], data.get("after", ""))
         if action == "plan":
@@ -295,14 +299,15 @@ class Participant:
             undo = data["undo"]
             if (undo and self.active is None) or (not undo and self.active is not None and not self.managed):
                 raise ValueError("rollback the active change first")
+            resolved = {}
             if undo:
                 # An expired or revoked grant must never prevent restoration.
                 plan = self.active_plan
                 if plan is None or data["spec"] != plan.spec():
                     raise ValueError("wrong rollback target")
             else:
-                plan = self._classify(data["spec"])
-            patch = None if undo else self._candidate(plan)
+                plan = self._classify(data["spec"], resolved=resolved)
+            patch = None if undo else self._candidate(plan, resolved)
             self.plan, self.before, self.pending = plan, self.active, patch
             self.tx, self.stage = data["tx"], "prepared"
             self.old_capture_hits = self.capture_hits
@@ -322,6 +327,8 @@ class Participant:
                 self.before.restore()
                 self.active = self.layers[-1][0] if self.layers else None
             else:
+                if isinstance(self.pending, Definitions):
+                    self._check_binding(self.pending)
                 self.pending.install()
                 self.active = self.pending
             self.stage = "installed"

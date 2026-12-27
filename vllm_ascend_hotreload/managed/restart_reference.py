@@ -61,7 +61,8 @@ def configure(env, session, native, boot, profile, receipt, workspace):
         except NeedsRebuild as exc:
             blockers = exc.report["blockers"]
             edits = []
-        identities = [{**edit.identity(), "before": edit.after, "file_hash": file["target"]}
+        identities = [{**edit.identity(), "before": edit.after, "file_hash": file["target"],
+                       "dependencies": file["dependencies"]}
                       for edit, file in edits]
         if identities and profile:
             env[_BOOT] = encode({"snapshot": frozen.id, "identities": identities}).decode()
@@ -275,9 +276,10 @@ def expected(c, workers, spec):
     return {"pin": data["pin"], "evidence": meta}
 
 
-def boot_targets(sites, runner):
-    from ..live.definitions import _compiled_body, missing_receivers
-    from .source import _definition, find_targets
+def boot_targets(runner, worker=None, *, compiled=False, graphs=False):
+    from ..live.definitions import _compiled_body
+    from ..live.discovery import discover_definition
+    from .source import _definition
     from .ipc import MANAGED
     import inspect
     root = Path(os.environ[MANAGED]) / "cold"
@@ -285,10 +287,10 @@ def boot_targets(sites, runner):
     targets = set()
     checked = set()
     for identity in data["identities"]:
-        keys = find_targets(sites, identity, None)
-        name = (identity["module"], identity["qualname"])
-        if not keys or targets.intersection(keys) or missing_receivers(runner, {name}, keys):
-            raise ValueError("missing or ambiguous cold Worker method")
+        sites, row = discover_definition(runner, identity, worker=worker, compiled=compiled, graphs=graphs)
+        keys = row["matches"]
+        if not keys or targets.intersection(keys):
+            raise ValueError(f"missing or ambiguous cold Worker method: {row.get('diagnostics', [])[:1]}")
         for key in keys:
             f = _definition(sites[key].method)
             if f in checked:

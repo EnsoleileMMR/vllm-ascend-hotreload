@@ -147,9 +147,8 @@ class ManagedEndpoint:
             from .boot import check
             return await check(c)
         if action == "source_targets":
-            from ..live import host
-            from ..live.transaction import ranks, Refused, Uncertain
-            from .source import joined_targets, lookup_targets, worker_targets
+            from ..live.transaction import Refused, Uncertain
+            from .source import engine_targets, frontend_targets, joined_targets
             if c.lock.locked() or c.quarantined:
                 return {"code": "RECOVERY_REQUIRED" if c.quarantined else "BUSY"}
             async with c.lock:
@@ -157,12 +156,12 @@ class ManagedEndpoint:
                 if blocked:
                     return {"code": "BUSY", "reason": blocked}
                 body = msg["body"]
-                api = lookup_targets(host.discover(c.client), body["identity"], body["checkout"])
+                api = frontend_targets(c.client, body)
                 try:
-                    workers = await ranks(c, "source_targets", body)
+                    workers = await engine_targets(c, body)
                 except (Refused, Uncertain):
-                    return {"code": "UNAVAILABLE", "reason": "could not resolve all Worker owners"}
-                return joined_targets(api, worker_targets(workers))
+                    return {"code": "UNAVAILABLE", "reason": "could not resolve all engine and Worker owners"}
+                return joined_targets(api, workers)
         status, data = await c.handle(action, msg["body"])
         return {"code": "OK" if status == 200 else "REJECTED", **data}
 

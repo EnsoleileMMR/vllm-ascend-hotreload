@@ -17,13 +17,19 @@ def family_site(targets):
     return "model_group." + sha256(body).hexdigest()
 
 
+def definition_path(path):
+    """Only a label, never a sequence of attributes to evaluate on a Worker."""
+    if (type(path) is not str or not 1 <= len(path) <= 512 or not path.isascii()
+            or not re.fullmatch(r"(?:model|runner|worker)\.(?:[A-Za-z0-9_]+\.)*[A-Za-z_]\w*", path)):
+        return False
+    return all(not part.startswith("__") for part in path.split("."))
+
+
 def definition_site(targets, snapshot, pin=None):
     """Bind one or more complete Worker definitions to the entire source snapshot."""
     if (type(snapshot) is not str or not re.fullmatch("[0-9a-f]{64}", snapshot)
             or type(targets) is not list or not 1 <= len(targets) <= 128
-            or not all(type(s) is str and len(s) <= 512 and re.fullmatch(
-                r"model\.(?:[A-Za-z0-9_]+\.)*forward|runner\.(?:sample|sample_tokens|prepare_inputs|"
-                r"_prepare_inputs_impl|execute_model)", s) for s in targets)
+            or not all(definition_path(s) for s in targets)
             or targets != sorted(set(targets))):
         raise ValueError("expected all distinct Worker sites for a frozen revision")
     body = "\n".join(targets).encode("ascii")

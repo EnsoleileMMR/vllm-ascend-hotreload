@@ -1,35 +1,75 @@
 """Reversible function-code swaps, with receiver probes only while admission is shut."""
+import ast
 import inspect
 from pathlib import Path
 import types
+from uuid import uuid4
 
-from .sites import Binding
-from ..managed.source import _definition
+from ..managed.source import _compile_body, _definition
 
 
-def missing_receivers(runner, expected, paths):
-    """A class swap also reaches aliases omitted from normal single-instance discovery."""
-    expected = {key for key in expected if key[1].endswith(".forward")}
-    if not expected:
-        return []
-    covered = set(paths)
-    omitted = []
-    owners = {}
-    for name, layer in runner.get_model().named_modules(remove_duplicate=False):
-        cls = type(layer)
-        if cls not in owners:
-            descriptor = inspect.getattr_static(cls, "forward", None)
-            if isinstance(descriptor, staticmethod):
-                descriptor = descriptor.__func__
-            owners[cls] = (inspect.isfunction(descriptor)
-                           and (descriptor.__module__, descriptor.__qualname__) in expected)
-        if owners[cls]:
-            key = "model." + (name + "." if name else "") + "forward"
-            if key not in covered:
-                omitted.append({"site": key[:512], "reason": "UNVERIFIED_RECEIVER"})
-                if len(omitted) >= 4:
-                    break
-    return omitted
+class _Member:
+    def __init__(self, target, site):
+        self.target, self.site = target, site
+        self.calls = self.capture_calls = self.errors = 0
+        self.installed = False
+
+    def install(self):
+        self.installed = True
+
+    def restore(self):
+        self.installed = False
+
+
+class _Probe:
+    """Observe entry to the actual body, including cached methods and imported aliases.
+
+    A temporary global is scoped to one function in the already loaded module.
+    Its unique name and the instrumented bytecode are both retired before serving.
+    """
+
+    def __init__(self, fn, factory, bound):
+        import torch
+        self.name = "_ascend_hr_hit_" + uuid4().hex
+        self.globals = fn.__globals__
+        self.members = {}
+        self.bound = bound
+        self.capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        node = ast.parse(factory.source).body[0]
+        call = ast.parse(self.name + ("(self)" if bound else "()")).body[0]
+        node.body.insert(int(ast.get_docstring(node) is not None), call)
+        self.code = _compile_body(node, factory.identity, factory.code.co_filename)
+        if self.code.co_freevars != factory.code.co_freevars or self.name in self.globals:
+            raise ValueError("incompatible entry probe")
+
+    def add(self, member):
+        key = id(member.target.owner) if self.bound else None
+        if key in self.members:
+            raise ValueError("cannot attribute a shared static method to individual receivers")
+        self.members[key] = member
+
+    def __call__(self, owner=None):
+        member = self.members.get(id(owner) if self.bound else None)
+        if member is None or not member.installed:
+            # Let every rank finish its canary, then fail the transaction.
+            next(iter(self.members.values())).errors += 1
+            return
+        member.calls += 1
+        if self.capture and self.capture():
+            if member.target.in_model:
+                member.capture_calls += 1
+            else:
+                member.errors += 1
+
+    def install(self):
+        if self.name in self.globals:
+            raise RuntimeError("entry probe name collision")
+        self.globals[self.name] = self
+
+    def remove(self):
+        if self.globals.get(self.name) is not self:
+            raise RuntimeError("entry probe ownership lost")
+        del self.globals[self.name]
 
 
 def _compiled_body(function, identity):
@@ -46,7 +86,9 @@ def _compiled_body(function, identity):
 
 
 def _receiver(target):
-    """Only mutate a method still owned by its original class descriptor."""
+    """Require the original class descriptor or direct module binding."""
+    if type(target.owner) is types.ModuleType:
+        return _definition(vars(target.owner)[target.name])
     if target.name in vars(target.owner):
         raise ValueError("an instance already overrides the selected definition")
     raw = inspect.getattr_static(type(target.owner), target.name)
@@ -71,6 +113,7 @@ class Definitions:
         self.members = []
         self.bodies = []
         self.changes = {}
+        self.probes = {}
         self.pins = []
         self.sealed = self.installed = False
         owners = {}
@@ -88,11 +131,15 @@ class Definitions:
                     raise ValueError("incompatible method closure")
                 self.pins.append(_pin(code.co_filename, factory.source + "\n"))
                 self.changes[original] = (original.__code__, code)
+                self.probes[original] = _Probe(original, factory, inspect.ismethod(target.method))
             elif self.changes[original][1] is not factory.code:
                 raise ValueError("conflicting edits to one definition")
             self.bodies.append(original)
-            self.members.append(Binding(target, key, plan.variant, digest=plan.variant))
+            member = _Member(target, key)
+            self.probes[original].add(member)
+            self.members.append(member)
         self.written = set()
+        self.observed = set()
 
     @property
     def calls(self):
@@ -112,18 +159,26 @@ class Definitions:
 
     def _owned(self):
         for member, original in zip(self.members, self.bodies):
-            if member.installed:
-                if not member.stats()["current"]:
-                    return False
-            elif _receiver(member.target) is not original:
+            if _receiver(member.target) is not original:
                 return False
-        return all(fn.__code__ is pair[int(fn in self.written)] for fn, pair in self.changes.items())
+        for fn, pair in self.changes.items():
+            probe = self.probes[fn]
+            if fn in self.observed and probe.globals.get(probe.name) is not probe:
+                return False
+            expected = probe.code if fn in self.observed and fn in self.written else pair[int(fn in self.written)]
+            if fn.__code__ is not expected:
+                return False
+        return True
 
     def install(self):
         if self.installed or not self._owned():
             raise RuntimeError("definition changed before install")
         for fn, (_, updated) in self.changes.items():
             if fn not in self.written:
+                if not self.sealed:
+                    self.probes[fn].install()
+                    self.observed.add(fn)
+                    updated = self.probes[fn].code
                 fn.__code__ = updated
                 self.written.add(fn)
         if not self.sealed:
@@ -133,11 +188,15 @@ class Definitions:
         self.installed = True
 
     def seal(self):
-        """Drop all instance wrappers before the final canary and reopening."""
+        """Drop all entry probes before the final canary and reopening."""
         if not self.installed or self.sealed or not self._owned():
             raise RuntimeError("definition probe drifted")
         for member in reversed(self.members):
             member.restore()
+        for fn, (_, updated) in self.changes.items():
+            fn.__code__ = updated
+            self.probes[fn].remove()
+            self.observed.remove(fn)
         self.sealed = True
         if not self._owned():
             raise RuntimeError("definition owner changed while removing probes")
@@ -152,6 +211,9 @@ class Definitions:
             if fn in self.written:
                 fn.__code__ = before
                 self.written.remove(fn)
+            if fn in self.observed:
+                self.probes[fn].remove()
+                self.observed.remove(fn)
         if not self._owned():
             raise RuntimeError("failed to restore original code")
 

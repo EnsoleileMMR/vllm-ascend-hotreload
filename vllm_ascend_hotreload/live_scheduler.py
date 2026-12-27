@@ -380,6 +380,11 @@ class _LiveLimits:
 
 
 def _rsi_scheduler(core, payload: dict, *, group=False) -> dict:
+    if (os.getenv("ASCEND_HOTRELOAD_SESSION") and type(payload) is dict
+            and payload.get("action") == "source_inventory"):
+        from .live.discovery import process
+        observation = process("engine", payload["identity"], [("engine", core), ("engine.scheduler", core.scheduler)])
+        return {"ok": True, "code": "OK", "processes": [{**observation, "dp": getattr(core, "engine_index", 0)}]}
     config = core.vllm_config
     parallel = config.parallel_config
     paired = False
