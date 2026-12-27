@@ -1,10 +1,11 @@
 """Relate live Python call sites to lifecycle boundaries across class/module files."""
 import ast
+import sys
 import types
 
 from ..managed.restart import _GRAPH, _STARTUP, _STEP, call_paths
 from ..managed.source import _installed_node
-from .discovery import _descriptor, _function, _mapping, _symbol
+from .discovery import _descriptor, _function, _mapping
 
 
 def _methods(cls):
@@ -80,14 +81,48 @@ def _calls(fn, possible, *, direct, capture_runner=None):
     return possible & names
 
 
-def _live_edges(cls, symbol, aliases, direct, *, module_function=False, runner=None):
+def _implementation(value):
+    """Follow vLLM's actual platform dispatcher, never arbitrary callable proxies."""
+    dispatcher = sys.modules.get("vllm.triton_utils.dispatcher")
+    if type(dispatcher) is types.ModuleType and type(value) is vars(dispatcher).get("KernelOverride"):
+        fields = _mapping(value)
+        if fields.get("_impl") is fields.get("func"):
+            value = fields.get("_impl")
+    return _function(value)
+
+
+def _module_callers(symbol):
+    """Reverse local helper calls once, then match imported copies by identity."""
+    module, name = symbol
+    namespace = vars(sys.modules[module])
+    functions = {fn: fn.__name__ for value in list(namespace.values())
+                 if (fn := _function(value)) is not None and fn.__globals__ is namespace
+                 and fn.__qualname__ == fn.__name__}
+    found = {_function(namespace[name]): name}
+    edges = {name: set()}
+    while True:
+        extra = {}
+        for fn, caller in functions.items():
+            refs = {n: found[impl] for n in fn.__code__.co_names
+                    if (impl := _implementation(namespace.get(n))) in found}
+            if refs and (called := _calls(fn, refs.keys(), direct=True)):
+                edges.setdefault(caller, set()).update(refs[n] for n in called)
+                if fn not in found:
+                    extra[fn] = caller
+        if not extra:
+            return found, edges
+        found.update(extra)
+
+
+def _live_edges(cls, symbol, aliases, direct, *, functions=None, runner=None, field_only=False):
     """Trace callers back to lifecycle roots, avoiding a full scan of imported files."""
     methods = list(_methods(cls))
     owner, name = symbol[1].rsplit(".", 1) if "." in symbol[1] else ("", symbol[1])
     target = owner + "." + name if owner else name
     edges = {target: set()}
     pending = {alias: target for alias in aliases}
-    if not module_function:
+    module_function = functions is not None
+    if not module_function and not field_only:
         pending[name] = target
     live = cls.__qualname__ + "."
     while pending or module_function:
@@ -102,10 +137,14 @@ def _live_edges(cls, symbol, aliases, direct, *, module_function=False, runner=N
             if module_function:
                 for n in possible:
                     value = fn.__globals__.get(n)
-                    if _symbol(_function(value)) == symbol:
-                        refs[n] = target
+                    impl = _implementation(value)
+                    if impl in functions:
+                        refs[n] = functions[impl]
                     elif type(value) is types.ModuleType and vars(value).get("__name__") == symbol[0]:
-                        refs[name] = target
+                        for attr in possible:
+                            impl = _implementation(vars(value).get(attr))
+                            if impl in functions:
+                                refs[attr] = functions[impl]
             if not refs:
                 continue
             called = _calls(fn, refs.keys(), direct=direct and not module_function,
@@ -147,9 +186,22 @@ def dependencies(index, identity, sites, references):
     if runner is not None and (_descriptor(type(runner), "__getattribute__") is not object.__getattribute__
                                or sum(type(o) is type(runner) for o in index.owners.values()) > 1):
         runner = None
+    functions, helpers = _module_callers(symbol) if standalone else (None, {})
     for cls, (aliases, direct) in classes.items():
-        edges = _live_edges(cls, symbol, aliases, direct, module_function=standalone,
+        edges = _live_edges(cls, symbol, aliases, direct, functions=functions,
                             runner=runner if cls is type(runner) else None)
+        for caller, callees in helpers.items():
+            edges[caller] = sorted(callees)
+        # A sampler, for example, can be invoked via runner.sampler(...).
+        # __call__ alone is not evidence of step execution.
+        entry = cls.__qualname__ + ".__call__"
+        if runner is not None and entry in edges:
+            attrs = {n for n, value in _mapping(runner).items() if type(n) is str and type(value) is cls
+                     and _descriptor(type(runner), n) is None}
+            if attrs:
+                parent = _live_edges(type(runner), ("", entry), attrs, True, runner=runner, field_only=True)
+                for caller, callees in parent.items():
+                    edges.setdefault(caller, []).extend(callees)
         for kind, roots in (("startup", _STARTUP), ("graph", _GRAPH), ("step", _STEP)):
             chain = call_paths(edges, roots).get(symbol[1])
             if chain and (kind not in impact or len(chain) < len(impact[kind])):

@@ -28,10 +28,10 @@ class Kernel:
         return self.fn(*args)
 
     def __getitem__(self, grid):
-        return lambda *args: self.run(*args, grid=grid)
+        return lambda *args, **kwargs: self.run(*args, grid=grid, **kwargs)
 
-    def run(self, *args, grid):
-        self.fn(*args)
+    def run(self, *args, grid, **kwargs):
+        self.fn(*args, **kwargs)
         return SimpleNamespace(hash="simulated-" + self.fn.__name__)
 
 
@@ -166,6 +166,38 @@ class Revision(unittest.TestCase):
         rev.restore()
         self.assertIs(self.module.fused, old)
         self.assertEqual(self.alias([3]), 8)
+
+    def test_module_tile_and_kernel_share_launch_evidence_and_rollback(self):
+        before = BASE.replace("import triton", "import triton\n_BLOCK = 12944")
+        before = before.replace("first(x):", "first(x, BLOCK):").replace("first[(1,)](x)", "first[(1,)](x, BLOCK=_BLOCK)")
+        self.install(before)
+        parent = self.module.first
+        for change in ("x[0] += 1", "x[0] = x[0] + 1"):
+            update = before.replace("12944", "15 * 1024").replace("x[0] += 1", change)
+            revision = self.build(update)
+            self.assertIs(self.module.first, parent)
+            self.assertEqual(self.module._BLOCK, 12944)
+            revision.install()
+            self.assertIsNot(self.module.first, parent)
+            self.assertEqual(self.module._BLOCK, 15360)
+            self.assertEqual(self.alias([2]), 6)
+            evidence = revision.stats()["joint"]
+            self.assertEqual(evidence["parameters"], {NAME + ".first": {"BLOCK": 15360}})
+            self.assertEqual(self.source["parameters"], evidence["parameters"])
+            self.assertEqual(evidence["parameter_misses"], 0)
+            self.module.first[(1,)]([2], BLOCK=12944)
+            self.assertEqual(revision.stats()["joint"]["parameter_misses"], 1)
+            revision.seal()
+            self.assertEqual(revision.joint.probes.entries, {})
+            revision.restore()
+            self.assertIs(self.module.first, parent)
+            self.assertEqual(self.module._BLOCK, 12944)
+
+    def test_changing_non_launch_global_needs_a_different_update(self):
+        before = BASE.replace("import triton", "import triton\n_SIZE = 128").replace("x[0] += 1", "x[0] += _SIZE")
+        self.install(before)
+        with self.assertRaises(restart.NeedsRebuild):
+            self.plan(before.replace("128", "256"))
 
     def test_new_module_and_import_are_removed_on_undo(self):
         self.install(BASE)

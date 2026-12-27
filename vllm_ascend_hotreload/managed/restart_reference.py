@@ -192,6 +192,7 @@ def verified(engine, plan, action, prior=None):
                    if d["kind"] == "python" and d["operation"] in ("add", "modify")} - roots
         calls = item["launches"]
         if (set(item["helpers"]) != helpers or set(calls) != set(source["launches"])
+                or item.get("parameters", {}) != source.get("parameters", {}) or item.get("parameter_misses", 0)
                 or any(type(n) is not int or n <= 0 for n in (*calls.values(), *item["helpers"].values()))
                 or item["probes"] != 0 or item["retired_calls"] != 0 or item["unidentified"] != 0
                 or sum(item["binaries"].values()) != sum(calls.values())):

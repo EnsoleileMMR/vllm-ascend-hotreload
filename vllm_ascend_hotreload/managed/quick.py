@@ -180,6 +180,8 @@ def compact(reply):
             if stats[0].get("rebuilt_chain"):
                 out["rebuilt_chain"] = stats[0]["rebuilt_chain"]
             if "joint" in stats[0]:
+                if source.get("parameters"):
+                    out["coverage"]["parameters"] = [s["joint"]["parameters"] for s in stats]
                 out["coverage"]["launches"] = {
                     name: [s.get("joint", {}).get("launches", {}).get(name, 0) for s in stats]
                     for name in source.get("launches", [])}

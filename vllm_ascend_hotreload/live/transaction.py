@@ -428,6 +428,7 @@ def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
                 previous_counts = b["active"]["stats"]["joint"]
                 _require(joint and not joint["retired_calls"], "retired kernel still reached", outcome="NOT_HIT")
                 _require(not joint["unidentified"], "cannot identify a new compiled kernel", outcome="NOT_HIT")
+                _require(not joint.get("parameter_misses"), "launch parameter differs from plan", outcome="NOT_HIT")
                 for label in ("helpers", "launches"):
                     for symbol, count in joint[label].items():
                         if symbol in joint["in_graph"]:

@@ -282,5 +282,47 @@
     "update_s": null,
     "saved_s": null,
     "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-21188",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 21188,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/21188",
+    "base": "0a2793eb2bd1e7e3f3acee8e3ac49f7377da224b",
+    "target": "3061cc4605f3cb1fb89e8c60db024e9558c07232",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/3061cc4605f3cb1fb89e8c60db024e9558c07232.diff",
+    "files": [
+      "release_notes/fragments/21188.yaml",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_token_logprobs.py",
+      "vllm_ascend/ops/triton/docs/topk_log_softmax.md",
+      "vllm_ascend/worker/v2/sample/logprob.py"
+    ],
+    "symbols": [
+      "_LOG_SOFTMAX_VOCAB_BLOCK",
+      "_topk_log_softmax_kernel",
+      "compute_token_logprobs"
+    ],
+    "purpose": "减少 MRV2 选中 token 的 logprob 归一化对显存的重复读取。",
+    "changes": [
+      "由两次词表扫描改成在线归约，分块从 12944 改成 15 × 1024。",
+      "同时修改单卡测试、算子说明和发布说明。"
+    ],
+    "levels": [
+      "L0",
+      "L1"
+    ],
+    "dependencies": [
+      "NPUModelRunner.sample → Sampler.__call__ → 平台分发的 compute_topk_scores → compute_token_logprobs → Triton 内核。",
+      "核对每次发射的 BLOCK_SIZE 与编译产物。如实际部署在图内执行，还需 L2。"
+    ],
+    "conditions": "V2 采样器、开启生成 logprobs，输入要触发归一化路径。",
+    "resources": "支持对应 Triton 的 Ascend 设备。复验环境为两张 950DT，Qwen4-35B-A3B BF16，TP2。",
+    "support": "已能在图外追踪调用链，联动修改模块级整数和算子并逐 Rank 核对新参数。",
+    "gap": "仅在兼容安装版本重放运行时文件。未运行历史父提交的完整工程、全部输入分布及该 PR 的测试。",
+    "verification": "对照独立新版的 token、logprob 和各 Rank 完整 logits，检查实际分块、命中次数与旧版本恢复。另测被屏蔽的词表前缀、尾块、重复及大规模候选。",
+    "minimal_case": "在相同部署中还原旧 logprob.py，单独应用该文件的完整补丁。若与旧版逐位比较失败，应先验证恢复，再用独立新版参考比较。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
   }
 ]

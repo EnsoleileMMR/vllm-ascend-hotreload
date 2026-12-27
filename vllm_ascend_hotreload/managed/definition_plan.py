@@ -127,7 +127,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         engine_modules = {edit["module"] for edit in members if edit["role"] == "engine"}
         scheduler = {edit["module"] + "." + edit["qualname"] for edit in members if edit["role"] == "engine"}
         if (owner != "mixed" or any(m["role"] == "worker" and m["module"] in engine_modules for m in members)
-                or any(bundle["modules"][mod][key] for mod in engine_modules for key in ("imports", "definitions"))
+                or any(bundle["modules"][mod].get(key) for mod in engine_modules
+                       for key in ("imports", "definitions", "constants"))
                 or any((key in scheduler) != (dep in scheduler)
                        for key, deps in bundle["dependencies"].items() for dep in deps)):
             raise NeedsRebuild(snapshot, [{"code": "SHARED_DECLARATION_DEPENDENCY"}])
@@ -164,6 +165,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     if bundle:
         source.update(strategy="joint_update", changes=bundle["changes"], launches=bundle["launches"],
                       dependencies=bundle["dependencies"])
+        if bundle.get("parameters"):
+            source["parameters"] = bundle["parameters"]
     if current:
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),

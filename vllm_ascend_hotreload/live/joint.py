@@ -170,6 +170,10 @@ def inspect_modules(bundle):
         if not file or sha256(Path(file).read_bytes()).hexdigest() != change["base"]:
             raise ValueError("installed dependency differs: " + name)
         loaded[name] = mod
+        for key, (old, _) in change.get("constants", {}).items():
+            value = vars(mod).get(key)
+            if type(value) is not int or value != old:
+                raise ValueError("stale launch constant: " + name + "." + key)
         for key, item in change["definitions"].items():
             owner, field = _owner(mod, key)
             _check_function(_read(owner, field), item, name + "." + key)
@@ -190,6 +194,8 @@ class Joint:
         self.captures = dict.fromkeys(recipe["launches"], 0)
         self.helpers = {}
         self.binaries = Counter()
+        self.parameters = {}
+        self.parameter_misses = 0
         self.unidentified = self.retired_calls = 0
         self._build()
         from ..managed.changes import _closure
@@ -252,6 +258,11 @@ class Joint:
                 raise ValueError("cyclic change to module imports")
             for name in ready:
                 change, owner, env = modules[name], self.live[name], scopes[name]
+                for key, (old, new) in change.get("constants", {}).items():
+                    if type(_read(owner, key)) is not int or _read(owner, key) != old:
+                        raise ValueError("launch constant changed: " + name + "." + key)
+                    self.slots.add(owner, key, new)
+                    env[key] = new
                 for key, (old, new) in change["imports"].items():
                     if _read(owner, key) is not imported(old, False):
                         raise ValueError("stale import: " + name + "." + key)
@@ -347,6 +358,7 @@ class Joint:
     def _watch_kernel(self, kernel, symbol, retired=False):
         import torch
         run = kernel.run
+        parameters = self.recipe.get("parameters", {}).get(symbol)
         capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
 
         def observed(*args, **kwargs):
@@ -356,6 +368,12 @@ class Joint:
                     self.retired_calls += 1
                 else:
                     self.launches[symbol] += 1
+                    if parameters:
+                        actual = {key: kwargs.get(key) for key in parameters}
+                        if all(type(v) is int for v in actual.values()) and actual == parameters:
+                            self.parameters[symbol] = actual
+                        else:
+                            self.parameter_misses += 1
                     if capture and capture():
                         self.captures[symbol] += 1
                     binary = getattr(compiled, "hash", None)
@@ -426,6 +444,9 @@ class Joint:
 
     def seal(self):
         self.probes.write(False)
+        # Observers close over this revision. Release their references as
+        # soon as all slots have been restored, even if cyclic GC is frozen.
+        self.probes.entries.clear()
 
     def restore(self):
         self.seal()
@@ -435,6 +456,7 @@ class Joint:
 
     def stats(self):
         return {"helpers": dict(self.helpers), "launches": dict(self.launches),
+                "parameters": self.parameters.copy(), "parameter_misses": self.parameter_misses,
                 "captures": dict(self.captures), "binaries": dict(self.binaries),
                 "in_graph": self.in_graph, "recordings": self.recordings,
                 "unidentified": self.unidentified, "retired_calls": self.retired_calls,

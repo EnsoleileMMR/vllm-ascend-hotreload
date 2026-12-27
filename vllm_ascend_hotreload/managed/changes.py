@@ -22,6 +22,43 @@ class Module:
     imports: dict
     skeleton: list
     future: bool
+    constants: dict
+
+
+def _tile(expr):
+    """Read bounded positive tile literals such as 15 * 1024 without executing source."""
+    if isinstance(expr, ast.Constant) and type(expr.value) is int and 0 < expr.value < 2**31:
+        return expr.value
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        a, b = _tile(expr.left), _tile(expr.right)
+        if a and b and a * b < 2**31:
+            return a * b
+    return None
+
+
+def _tile_arguments(module, key):
+    """Every load must supply a keyword on a direct, local JIT launch."""
+    uses, args, writes = set(), set(), 0
+    for item in ast.walk(module.tree):
+        if isinstance(item, ast.Name) and item.id == key:
+            if isinstance(item.ctx, ast.Load):
+                uses.add(item)
+            else:
+                writes += 1
+        if isinstance(item, ast.arg) and item.arg == key:
+            raise Rejected("CONSTANT_DEPENDENCY", f"shadowed launch constant {module.name}.{key}")
+        if not (isinstance(item, ast.Call) and isinstance(item.func, ast.Subscript)
+                and isinstance(item.func.value, ast.Name)):
+            continue
+        name = item.func.value.id
+        if name not in module.defs or not plain_jit(module.defs[name]):
+            continue
+        for kw in item.keywords:
+            if kw.arg and isinstance(kw.value, ast.Name) and kw.value.id == key:
+                args.add((name, kw.arg, kw.value))
+    if writes != 1 or not args or uses != {arg[2] for arg in args}:
+        raise Rejected("CONSTANT_DEPENDENCY", f"unverified use of {module.name}.{key}")
+    return {(name, arg) for name, arg, _ in args}
 
 
 def _parse(row, source):
@@ -29,10 +66,19 @@ def _parse(row, source):
     package = name if row.path.endswith("/__init__.py") else name.rpartition(".")[0]
     tree = ast.parse(source)
     defs = _methods(tree)
-    imports, skeleton = {}, []
+    imports, skeleton, constants = {}, [], {}
     future = False
     count = 0
     for node in tree.body:
+        if (row.operation == "modify" and isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id.isupper()
+                and (value := _tile(node.value)) is not None):
+            key = node.targets[0].id
+            if key in constants:
+                raise Rejected("AMBIGUOUS_SOURCE", "duplicate module constant " + key)
+            constants[key] = value
+            skeleton.append(("integer", key))
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             count += 1
             continue
@@ -63,9 +109,9 @@ def _parse(row, source):
                 and isinstance(node.value, ast.Constant) and type(node.value.value) is str):
             continue
         skeleton.append(ast.dump(node))
-    if count != len(defs) or imports.keys() & defs.keys():
+    if count != len(defs) or imports.keys() & defs.keys() or constants.keys() & (imports.keys() | defs.keys()):
         raise Rejected("AMBIGUOUS_SOURCE", "ambiguous module binding in " + name)
-    return Module(name, tree, defs, imports, skeleton, future)
+    return Module(name, tree, defs, imports, skeleton, future, constants)
 
 
 def _kind(fn):
@@ -139,7 +185,7 @@ def _closure(edges, keys):
 
 def _owners(modules):
     return {m.name + "." + k: (m.name, k) for m in modules.values()
-            for k in m.defs.keys() | m.imports.keys()}
+            for k in m.defs.keys() | m.imports.keys() | m.constants.keys()}
 
 
 def _header(fn):
@@ -246,10 +292,25 @@ def _group(snapshot):
     before, _, init_a = _edges(old, owners)
     after, launches, init_b = _edges(new, owners)
     startup = _closure(before, init_a) | _closure(after, init_b)
-    changes, binds, roots, kinds = {}, {}, set(), {}
+    changes, binds, roots, kinds, parameters = {}, {}, set(), {}, {}
     for full, (module, key) in sorted(owners.items()):
         a, b = old[module], new[module]
         f, g = a.defs.get(key), b.defs.get(key)
+        if key in a.constants:
+            if a.constants[key] != b.constants[key]:
+                uses = _tile_arguments(b, key)
+                if full in startup or _tile_arguments(a, key) != uses:
+                    raise Rejected("CONSTANT_DEPENDENCY", full)
+                kinds[full] = "constant"
+                changes[full] = "modify"
+                for name, arg in sorted(uses):
+                    kernel = module + "." + name
+                    expected = parameters.setdefault(kernel, {})
+                    if arg in expected and expected[arg] != b.constants[key]:
+                        raise Rejected("CONSTANT_DEPENDENCY", f"inconsistent values for {kernel}.{arg}")
+                    expected[arg] = b.constants[key]
+                    changes.setdefault(kernel, "rebuild")
+            continue
         if key in a.imports or key in b.imports:
             if f or g:
                 raise Rejected("REPLACED_IMPORT", full)
@@ -314,6 +375,11 @@ def _group(snapshot):
             "path": row.path, "base": row.manifest()["base"], "future": b.future,
             "imports": {}, "definitions": {},
         })
+        if kinds.get(name) == "constant":
+            group.setdefault("constants", {})[key] = [a.constants[key], b.constants[key]]
+            summary.append({"symbol": name, "operation": "modify", "kind": "constant",
+                            "before": a.constants[key], "after": b.constants[key]})
+            continue
         if name in binds:
             group["imports"][key] = (a.imports.get(key), b.imports.get(key))
             summary.append({"symbol": name, "operation": binds[name], "kind": "import"})
@@ -355,5 +421,6 @@ def _group(snapshot):
         raise Rejected("UNOBSERVABLE_JIT", "a changed kernel has no observable launch")
     edges = {k: sorted(v & (touched | roots)) for k, v in sorted(after.items()) if k in touched | roots}
     return entries, {"modules": modules, "changes": summary, "launches": sorted(terminals),
+                     "parameters": parameters,
                      "dependencies": {k: v for k, v in edges.items() if v},
                      "jit": any(kinds[k] == "triton" for k in changes)}

@@ -258,6 +258,44 @@ class Runner(TemporaryCapture):"""))
         self.assertIs(imported.__code__, before)
         self.assertEqual(imported(3), 10)
 
+    def test_imported_platform_override_and_nested_callable_keep_the_full_path(self):
+        before = """def scores(x):
+    return x + 7
+def topk(x):
+    return scores(x)
+class Stage:
+    def __call__(self, x):
+        return from_backend(x)
+""" + BASE.replace("self.helper.adjust(x)", "self.stage(x)")
+        self.load(before, before.replace("x + 7", "x + 8"))
+        dispatcher = types.ModuleType("vllm.triton_utils.dispatcher")
+        class KernelOverride:
+            def __call__(self, x):
+                return self._impl(x)
+        dispatcher.KernelOverride = KernelOverride
+        wrapped = self.module.from_backend = KernelOverride()
+        wrapped.func = wrapped._impl = self.module.topk
+        self.runner.stage = self.module.Stage()
+        self.assertFalse(self.lookup(graphs=True)[0])  # unknown proxy
+        sys.modules[dispatcher.__name__] = dispatcher
+        sites, row = self.lookup(compiled=True, graphs=True)
+        self.assertEqual(row["process"]["dependencies"].get("step"),
+                         ["Runner.execute_model", "Stage.__call__", "topk", "scores"], row)
+        change = self.change(sites)
+        change.install()
+        self.assertEqual(self.runner.stage(3), 11)
+        change.restore()
+        self.assertEqual(self.runner.stage(3), 10)
+        wrapped.func = self.module.scores
+        self.assertFalse(self.lookup(graphs=True)[0])
+        wrapped.func = wrapped._impl
+        del self.runner.stage
+        self.runner.unused = self.module.Stage()
+        self.assertFalse(self.lookup(graphs=True)[0])
+        self.module.Runner.capture_model = self.module.Runner.execute_model
+        self.runner.stage = self.runner.unused
+        self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
+
     def test_top_level_and_constructor_dependencies_are_not_l0(self):
         for use in ("seed = adjust(1)", "def build(seed=adjust(1)):\n    return seed",
                     "class Cache:\n    seed = adjust(1)", "class Cache:\n    def __init__(self):\n        self.seed = adjust(1)"):
