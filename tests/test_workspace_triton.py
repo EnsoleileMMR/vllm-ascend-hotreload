@@ -1,12 +1,16 @@
 """CPU JIT double. Checks owner, ABI, binding and branch evidence, never claims NPU execution."""
+import asyncio
 import inspect
 import linecache
+from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vllm_ascend_hotreload import triton_live as live
+from vllm_ascend_hotreload.managed import definition_plan, restart
+from vllm_ascend_hotreload.managed.controller import _validate
 from vllm_ascend_hotreload.managed.source import analyze
 from vllm_ascend_hotreload.managed.triton_edit import build_edit, find_kernels
 from vllm_ascend_hotreload.triton_variants import Recipe
@@ -139,6 +143,41 @@ def middle(x):
         del proposal, active
         gc.collect()
         self.assertEqual(set(k for k in linecache.cache if k.startswith("<ascend-hr-triton-")), initial)
+
+    def test_auto_route_selects_verified_jit_and_no_partial_grant(self):
+        msg = {"action": "plan", "worktree": "/edit", "auto_resolve": True}
+        self.assertIsNone(_validate(msg))
+        for selection in ({"file": "x.py"}, {"site": "fixture"}, {"restart_equivalent": True},
+                          {"auto_resolve": False}, {"auto_resolve": 1}):
+            self.assertEqual(_validate({**msg, **selection}), "INVALID_FIELDS")
+        workspace = NS(root=Path("/edit"), base="a"*40, publish=Mock(return_value="c"*64))
+        changed = BASE.replace("'first'", "'new'")
+        row = restart.File("registered_leaf.py", BASE.encode(), changed.encode())
+        frozen = restart.Snapshot("b"*40, (row,))
+
+        async def lookup(body):
+            self.assertEqual(body["identity"], self.edit.identity())
+            return {"code": "OK", "matches": find_kernels(body["identity"], body["checkout"])}
+
+        with patch.object(definition_plan, "freeze", return_value=frozen):
+            result = asyncio.run(definition_plan.resolve(workspace, msg, 0, lookup))
+            self.assertEqual(result["spec"], {"kind": "triton", "variant": "c"*64, "site": "fixture"})
+            self.assertEqual(result["source"]["snapshot"], frozen.id)
+            self.assertEqual(result["source"]["scope"], "triton_worktree")
+            current = {"base_revision": 0, "source": result["source"]}
+            again = asyncio.run(definition_plan.resolve(workspace, msg, 1, lookup, current=current))
+            self.assertEqual(again["code"], "NOOP")
+            with self.assertRaises(restart.NeedsRebuild):
+                asyncio.run(definition_plan.resolve(workspace, msg, 0, lookup, approval={"profile": "cold"}))
+        workspace.publish.assert_called_once_with(self.edit, "fixture")
+        with self.assertRaises(restart.NeedsRebuild):
+            restart.analyze(frozen)
+        py = restart.File("worker.py", b"def helper(x): return x", b"def helper(x): return x+1")
+        with patch.object(definition_plan, "freeze", return_value=restart.Snapshot("b"*40, (row, py))):
+            with self.assertRaises(restart.NeedsRebuild) as error:
+                asyncio.run(definition_plan.resolve(workspace, msg, 0, lookup))
+            self.assertEqual(error.exception.report["blockers"][0]["code"], "MIXED_JIT_SCOPE")
+        workspace.publish.assert_called_once()
 
     def test_inline_fanout_and_caller_drift_are_rejected(self):
         edit = self.inline()

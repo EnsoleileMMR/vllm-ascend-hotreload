@@ -488,6 +488,7 @@ class Workspace:
         if any(env.get(k) for k in ("RSI_LIVE_PROFILE", "RSI_LIVE_PUBKEY_HEX", "RSI_LIVE_STORE")):
             raise ValueError("cannot combine local development trust with a separate approval configuration")
         self.store = approved._private(session / "approved", create=True)
+        self.native_root = None
         self.profile = "dev-" + session.name
         self._signer = Ed25519PrivateKey.generate()
         env["RSI_LIVE_STORE"] = str(self.store)
@@ -581,3 +582,28 @@ class Workspace:
         from ..live import approved
         return approved._publish_payload(self.store, self._signer, self.profile, edit.kind, site,
                                          edit.payload(site), edit.kind + "-v1")
+
+    def enroll_native(self, directory):
+        """Only the launch command can enroll an operator-controlled local build directory."""
+        from ..live import approved
+        path = Path(directory).expanduser().absolute()
+        if path.is_relative_to(self.root) or path.is_relative_to(self.store):
+            raise ValueError("keep native builds outside the source and approval directories")
+        self.native_root = approved._private(path, create=True)
+
+    def publish_native(self, source):
+        from ..live import approved, hc_native
+        if self.native_root is None:
+            raise Rejected("NATIVE_NOT_ENROLLED", "start with hr serve --native-dir DIR for local builds")
+        site, abi, digest = source["site"], source["abi"], source["sha256"]
+        if (site != hc_native.SITE or type(abi) is not str or abi not in hc_native.KINDS
+                or type(digest) is not str or not approved._HEX.fullmatch(digest)):
+            raise Rejected("INVALID_NATIVE_ARTIFACT", "expected the HC build site, ABI and SHA256")
+        try:
+            root = approved._private(self.native_root)
+            payload = approved._read(root / (digest + ".so"), approved._LIMIT["native"], secret=True)
+            if _hash(payload) != digest:
+                raise Rejected("ARTIFACT_MISMATCH", "native build changed after the manifest was issued")
+            return approved._publish_payload(self.store, self._signer, self.profile, "native", site, payload, abi)
+        except (OSError, ValueError) as exc:
+            raise Rejected("INVALID_NATIVE_ARTIFACT", "need one private, digest-named HC shared object") from exc

@@ -68,6 +68,11 @@ async def resolve(workspace, msg, revision, lookup):
             return {"code": "NOOP", "revision": revision}
         edits, excluded = [edit], 0
 
+    return await bind_edits(workspace, msg, edits, excluded, lookup)
+
+
+async def bind_edits(workspace, msg, edits, excluded, lookup):
+    """Bind exactly the bytes already checked by the caller, without rescanning the checkout."""
     selected, seen, owners = [], set(), []
     model_scope = False
     for edit in edits:

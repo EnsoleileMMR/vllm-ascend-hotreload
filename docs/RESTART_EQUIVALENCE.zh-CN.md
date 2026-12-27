@@ -23,7 +23,9 @@
 4. [验证并提交](../vllm_ascend_hotreload/live/transaction.py) 先关闭接入并排空，检查 V1，所有 Worker 就绪后才安装。需要 L2 时同一批改动统一重捕图。先用临时探针收集各实例的执行或捕获记录，然后移除探针再实际推理一次。正常请求没有逐 token 版本判断或常驻的实例代理。
 5. [校验结果](../vllm_ascend_hotreload/managed/restart_reference.py) 核对版本、部署标识、启动参数、框架版本、模型配置、拓扑和调用位置。数值不匹配时恢复原代码并重验 V1。恢复失败或结果不确定时返回 `RECOVERY_REQUIRED`，应隔离并检查服务。跨进程的确认丢失时不能假设所有进程都已恢复。
 
-当前整树适配器覆盖 Worker 上已登记的模型 `forward` 和 runner 的 `execute_model`、`prepare_inputs`、`_prepare_inputs_impl`、`sample`、`sample_tokens`。每份快照最多检查 32 个变更文件，原地更新最多 8 个方法和 128 个已登记调用位置。共享模块、无法对应的进程、分段图、需要通用 `torch.compile` 重编译的改动以及未登记的 Python 函数都可能要求重建或被拒绝。现有单点 `--file`、`--site` 和 `--all-matches` 仍用于选择性实验，不与整树模式混用。
+整树适配器根据改动的模块名和函数名，在 Worker、runner、已加载的模型和可达的辅助对象中[查找当前实现](../vllm_ascend_hotreload/live/discovery.py)。普通方法和模块级 Python 函数无需提前登记。它会检查实际绑定、保留的引用和[初始化、执行、捕图之间的调用关系](../vllm_ascend_hotreload/live/reachability.py)。每份快照最多检查 32 个变更文件，原地更新最多 8 个函数和 128 个调用位置。发现范围有界，动态分派、实例覆盖、进程范围不完整、分段图和通用 `torch.compile` 重编译都可能导致拒绝。旧的 `--file`、`--site` 和 `--all-matches` 仍用于选择性实验。
+
+日常操作可以用 `hr reload --dry-run` 查看计划。只改了一个可识别的 Triton 定义时，`hr` 还可选择签名 JIT 更新路径。独立冷启动对照仍使用单独的 Python 验证流程。
 
 ## 给 Agent 的操作流程
 

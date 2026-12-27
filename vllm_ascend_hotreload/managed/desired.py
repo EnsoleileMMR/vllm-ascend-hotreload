@@ -91,6 +91,18 @@ def valid(value, message):
         raise Rejected("INVALID_SPEC", message)
 
 
+def native_manifest(desired):
+    """A local HC build may nominate exactly one site, ABI and digest. Never a filesystem path."""
+    kernels = desired.get("kernels") if isinstance(desired, dict) else None
+    if (isinstance(kernels, list) and len(kernels) == 1 and isinstance(kernels[0], dict)
+            and set(kernels[0]) == {"site", "package", "abi"} and set(desired) == {"kernels"}):
+        kernel = kernels[0]
+        source = {"scope": "native_artifact", "site": kernel["site"], "abi": kernel["abi"],
+                  "sha256": kernel["package"]}
+        return {"kernels": [{"site": kernel["site"], "package": kernel["package"]}]}, source
+    return desired, None
+
+
 def diff(desired, state):
     valid(type(desired) is dict and set(desired) <= {"settings", "code", "kernels"},
           "expected settings, code or kernels")

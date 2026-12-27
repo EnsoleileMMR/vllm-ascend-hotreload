@@ -216,7 +216,7 @@ def _blocker(f, exc):
     return report
 
 
-def analyze(snapshot):
+def analyze(snapshot, *, allow_triton=False):
     edits, blockers = [], []
     for f in snapshot.files:
         try:
@@ -233,7 +233,9 @@ def analyze(snapshot):
         for edit in changes:
             key = edit.qualname
             item = {"path": f.path, "symbol": key}
-            if edit.kind != "python":
+            if edit.kind == "triton" and allow_triton and key not in impact["startup"]:
+                edits.append((edit, f.manifest()))
+            elif edit.kind != "python":
                 blockers.append({**item, "code": "NON_PYTHON_DEFINITION"})
             elif key.count(".") > 1 or key not in before or key not in after:
                 blockers.append({**item, "code": "NESTED_OWNER"})
@@ -248,6 +250,8 @@ def analyze(snapshot):
                 edits.append((edit, {**f.manifest(), "dependencies": dependencies}))
     if len(edits) > 8:
         blockers.append({"code": "TOO_MANY_DEFINITIONS"})
+    if len(edits) > 1 and any(edit.kind == "triton" for edit, _ in edits):
+        blockers.append({"code": "MIXED_JIT_SCOPE", "reason": "isolate one JIT edit before running a trial"})
     if blockers:
         raise NeedsRebuild(snapshot, blockers)
     return edits

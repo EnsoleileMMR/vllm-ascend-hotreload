@@ -32,6 +32,38 @@ async def request(target, action, *, timeout=1550, **fields):
     return await call(directory(target) / CONTROL, {"action": action, **fields}, timeout=timeout)
 
 
+def serve_arguments(parser, *, quick=False):
+    parser.add_argument("--name", required=not quick, default="dev" if quick else None)
+    if quick:
+        parser.add_argument("--native-dir", help="trust reviewed digest-named HC builds in a private directory")
+    parser.add_argument("--enable-reconfigure", action="store_true",
+                        help="serve RFC-compatible HTTP methods on a private admin.sock")
+    parser.add_argument("--workspace", help="isolated Git checkout (created if missing)" if quick else
+                        "trust code edits from this separate local Git checkout")
+    parser.add_argument("--boot-worktree", help="cold boot a private snapshot of this trusted checkout")
+    parser.add_argument("--restart-profile", help="same release ID for fresh target and hot deployment")
+    parser.add_argument("--restart-ref", type=Path, metavar="FILE_OR_DIR",
+                        help="trusted receipt or private directory containing <snapshot>.json cold references")
+    parser.add_argument("--limits-profile", help="operator ID binding the cold and hot scheduler environments")
+    parser.add_argument("--limits-pin", action="append", default=[],
+                        help="approve the exact SHA256 from an independent limits-reference run (repeatable)")
+    parser.add_argument("--pd-peer", help="experimental paired verification with a named peer or private socket")
+    parser.add_argument("--queue-capacity", type=int, default=256,
+                        help="maximum waiting HTTP requests per frontend during reload (0 to refuse)")
+    parser.add_argument("--queue-timeout", type=int, default=90,
+                        help="maximum time an arrival can wait for admission in seconds")
+
+
+def launch(args, *, quick=False):
+    from .serve import serve
+    return serve(args.name, args.native, args.workspace, args.enable_reconfigure,
+                 queue_capacity=args.queue_capacity, queue_timeout=args.queue_timeout,
+                 pd_peer=args.pd_peer, limits_profile=args.limits_profile, limits_pins=args.limits_pin,
+                 boot_worktree=args.boot_worktree, restart_profile=args.restart_profile,
+                 restart_ref=args.restart_ref, auto_workspace=quick and not args.boot_worktree,
+                 native_dir=getattr(args, "native_dir", None))
+
+
 def parse(argv):
     parser_type = _JsonParser if "--json" in argv and argv[:1] != ["serve"] else argparse.ArgumentParser
     parser = parser_type(prog="ascend-hotreload", description=__doc__, allow_abbrev=False)
@@ -76,22 +108,7 @@ def parse(argv):
     if argv[:1] == ["serve"]:
         parser.usage = "%(prog)s serve --name NAME [options] -- vllm serve MODEL [native options]"
         parser.add_argument("action", choices=["serve"])
-        parser.add_argument("--name", required=True)
-        parser.add_argument("--enable-reconfigure", action="store_true",
-                            help="serve RFC-compatible HTTP methods on a private admin.sock")
-        parser.add_argument("--workspace", help="trust code edits from this separate local Git checkout")
-        parser.add_argument("--boot-worktree", help="cold boot a private snapshot of this trusted checkout")
-        parser.add_argument("--restart-profile", help="same release ID for fresh target and hot deployment")
-        parser.add_argument("--restart-ref", type=Path, metavar="FILE_OR_DIR",
-                            help="trusted receipt or private directory containing <snapshot>.json cold references")
-        parser.add_argument("--limits-profile", help="operator ID binding the cold and hot scheduler environments")
-        parser.add_argument("--limits-pin", action="append", default=[],
-                            help="approve the exact SHA256 from an independent limits-reference run (repeatable)")
-        parser.add_argument("--pd-peer", help="experimental paired verification with a named peer or private socket")
-        parser.add_argument("--queue-capacity", type=int, default=256,
-                            help="maximum waiting HTTP requests per frontend during reload (0 to refuse)")
-        parser.add_argument("--queue-timeout", type=int, default=90,
-                            help="maximum time an arrival can wait for admission in seconds")
+        serve_arguments(parser)
         pos = argv.index("--") if "--" in argv else len(argv)
         args = parser.parse_args(argv[:pos])
         if pos == len(argv):
@@ -245,12 +262,7 @@ def main(argv):
     fields = {}
     try:
         if args.action == "serve":
-            from .serve import serve
-            return asyncio.run(serve(args.name, args.native, args.workspace, args.enable_reconfigure,
-                                     queue_capacity=args.queue_capacity, queue_timeout=args.queue_timeout,
-                                     pd_peer=args.pd_peer, limits_profile=args.limits_profile,
-                                     limits_pins=args.limits_pin, boot_worktree=args.boot_worktree,
-                                     restart_profile=args.restart_profile, restart_ref=args.restart_ref))
+            return asyncio.run(launch(args))
         if args.action == "list":
             from .discovery import discover
             result = asyncio.run(discover(after=args.after, timeout=args.timeout, limit=args.limit))

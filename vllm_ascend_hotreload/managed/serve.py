@@ -46,7 +46,7 @@ def claim(root):
 
 async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue_capacity=256, queue_timeout=90,
                 pd_peer=None, limits_profile=None, limits_pins=(), boot_worktree=None,
-                restart_profile=None, restart_ref=None, auto_workspace=False):
+                restart_profile=None, restart_ref=None, auto_workspace=False, native_dir=None):
     if not 0 <= queue_capacity <= 65536 or not 1 <= queue_timeout <= 3600:
         raise ValueError("queue capacity must be 0–65536 and timeout must be 1–3600 seconds")
     root = directory(name, create=True)
@@ -56,6 +56,8 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue
         if len(os.fsencode(session / "api-2147483647.sock")) >= 108:
             raise ValueError("use a shorter ASCEND_HOTRELOAD_HOME or deployment name")
         cmd, env = invocation(native, session, os.environ)
+        if native_dir is not None and not (auto_workspace or workspace):
+            raise ValueError("--native-dir requires a private development workspace")
         if auto_workspace:
             from .checkout import initialize, PACKAGES
             edits = Path(workspace).expanduser().absolute() if workspace else session / "edit"
@@ -75,6 +77,8 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue
         if workspace:
             from .source import Workspace
             source = Workspace(workspace, session, env)
+            if native_dir is not None:
+                source.enroll_native(native_dir)
             if auto_workspace:
                 print(f"hr target={name} session={session.name} workspace={source.root}", file=sys.stderr, flush=True)
         from .pd_transfer import PEER_ENV

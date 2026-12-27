@@ -4,13 +4,18 @@ set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 dir=${1:?private output directory}
+tiles=(256 512)
+if (( $# > 1 )); then
+    [[ $# == 2 && ( $2 == 256 || $2 == 512 ) ]] || { echo "expected tile 256 or 512" >&2; exit 2; }
+    tiles=("$2")
+fi
 mkdir -p "$dir"
 cd "$dir"
 p=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 inc=$(python -c 'import sysconfig; print(sysconfig.get_path("include"))')
 c=${ASCEND_HOME_PATH:?CANN not set}
 arch=${RSI_NPU_ARCH:-dav-3510}
-for tile in 256 512; do
+for tile in "${tiles[@]}"; do
     name=hc$tile
     flags=(-DRSI_HC_TILE="$tile" -fPIC -O2)
     bisheng -x asc --npu-arch="$arch" "${flags[@]}" -I"$c/asc/include" -I"$c/include" \
@@ -22,5 +27,9 @@ for tile in 256 512; do
         -lprofapi -lascendalog -lmmpa -lc_sec -Wl,-Bsymbolic -o "$name.tmp.so"
     digest=$(sha256sum "$name.tmp.so" | cut -d' ' -f1)
     mv "$name.tmp.so" "$digest.so"
+    manifest=$(mktemp ".$name.XXXXXX")
+    printf '{"kernels":[{"site":"qwen4.hc_combine_final","package":"%s","abi":"%s"}]}\n' \
+        "$digest" "$name" > "$manifest"
+    mv "$manifest" "$name.json"
     printf '%s %s\n' "$name" "$digest"
 done

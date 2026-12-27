@@ -16,7 +16,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         # Resolve the active revision before inspecting V1 descriptors or treating
         # a clean checkout as a no-op. A clean tree cannot retract a publication.
         previous = current.get("source") or {}
-        if previous.get("scope") == "complete_worktree" and previous["snapshot"] == snapshot.id:
+        if previous.get("scope") in ("complete_worktree", "triton_worktree") and previous["snapshot"] == snapshot.id:
             return {"code": "NOOP", "revision": revision, "snapshot": snapshot.id,
                     "reason": "the complete snapshot is already published"}
         error = Rejected("ACTIVE_REVISION", "restore the prior revision before replacing the complete source tree")
@@ -24,9 +24,16 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                         "next_action": {"action": "rollback", "to": current["base_revision"],
                                         "expected_revision": revision}}
         raise error
-    edits = await asyncio.to_thread(analyze, snapshot)
+    edits = await asyncio.to_thread(analyze, snapshot, allow_triton=bool(msg.get("auto_resolve") and not approval))
     if not edits:
         return {"code": "NOOP", "revision": revision, "snapshot": snapshot.id}
+    if len(edits) == 1 and edits[0][0].kind == "triton":
+        from .source_plan import bind_edits
+        result = await bind_edits(workspace, {}, [edits[0][0]], 0, lookup)
+        if result["code"] == "OK":
+            result["source"].update(snapshot.report(), scope="triton_worktree", strategy="rebuild_jit",
+                                    excluded_files=0)
+        return result
     blocked, methods, members, targets, bindings = [], [], [], set(), []
     for edit, file in edits:
         identity = {**edit.identity(), "file_hash": file["base"], "dependencies": file["dependencies"]}

@@ -6,14 +6,14 @@ import re
 
 from .ipc import MAX_IN, call, encode, private
 from .frontends import FrontendGroup
-from .desired import SettingsBlocked, diff, view
+from .desired import SettingsBlocked, diff, native_manifest, view
 from .planner import Plan, Rejected, digest, level
 from .receipts import Records, valid_id
 
 WRITES = ("trial", "apply", "rollback", "limits-reference", "restart-reference")
 _VERSION = {"max_level", "expected_revision"}
 _PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref",
-                    "restart_equivalent"}
+                    "restart_equivalent", "auto_resolve"}
 _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
@@ -33,8 +33,9 @@ def _validate(msg):
         return "INVALID_ACTION"
     if msg.keys() - {"action"} - _ALLOWED[action] or ("site" in msg and "worktree" not in msg):
         return "INVALID_FIELDS"
-    if "restart_equivalent" in msg and (msg["restart_equivalent"] is not True or "worktree" not in msg
-                                        or msg.keys() & {"site", "file", "files", "all_matches"}):
+    modes = msg.keys() & {"auto_resolve", "restart_equivalent"}
+    if modes and (len(modes) != 1 or msg[next(iter(modes))] is not True or "worktree" not in msg
+                  or msg.keys() & {"site", "file", "files", "all_matches"}):
         return "INVALID_FIELDS"
     if "all_matches" in msg and (msg["all_matches"] is not True or "site" in msg or "worktree" not in msg):
         return "INVALID_FIELDS"
@@ -140,7 +141,8 @@ class Controller:
                       and isinstance(s.get("operation"), dict)
                       and s["operation"].get("request_id") == self.uncertain]
             return {"code": code, "frontends": members, "pending_recovery": self.uncertain,
-                    **({"workspace": str(self.workspace.root)} if getattr(self, "workspace", None) else {}),
+                    **({"workspace": str(self.workspace.root), "auto_resolve": True}
+                       if getattr(self, "workspace", None) else {}),
                     **({"restart": {k: v for k, v in self.restart.items() if not k.startswith("_")}}
                        if getattr(self, "restart", None) else {}),
                     "operation": active[0] if len(active) == 1 else None,
@@ -272,14 +274,19 @@ class Controller:
             if sum(k in msg for k in ("spec", "trial_id", "plan_id", "worktree", "desired")) != 1:
                 raise Rejected("INVALID_CANDIDATE", "provide exactly one candidate, plan, or trial")
             if "desired" in msg:
-                spec = diff(msg["desired"], state)
+                desired, source = native_manifest(msg["desired"])
+                spec = diff(desired, state)
+                if source:
+                    if not self.workspace:
+                        raise Rejected("NATIVE_NOT_ENROLLED", "use hr serve --native-dir DIR for development builds")
+                    await asyncio.to_thread(self.workspace.publish_native, source)
                 if spec is None:
                     return {"code": "NOOP", "revision": state["revision"], "spec": view(state)}
             elif "worktree" in msg:
                 options = {}
                 if approved and msg.keys() & {"site", "file", "files", "all_matches"}:
                     raise Rejected("INVALID_SCOPE", "a cold target requires a complete worktree")
-                if approved or msg.get("restart_equivalent"):
+                if approved or msg.get("restart_equivalent") or msg.get("auto_resolve"):
                     from .definition_plan import resolve
                     if approved:
                         options["approval"] = policy
@@ -317,12 +324,15 @@ class Controller:
                 spec = plan.check(state, cap)
                 source = plan.as_dict()["source"]
                 ref = plan.as_dict().get("logprob_ref")
+                if source and source.get("scope") == "native_artifact":
+                    await asyncio.to_thread(self.workspace.publish_native, source)
             elif "worktree" not in msg and "desired" not in msg:
                 spec = msg["spec"]
                 if type(spec) is not dict:
                     raise Rejected("INVALID_CANDIDATE", "expected a change spec")
-            if isinstance(spec.get("site"), str) and spec["site"].startswith("definitions."):
-                if not source or source.get("scope") != "complete_worktree":
+            whole_jit = source and source.get("scope") == "triton_worktree"
+            if whole_jit or (isinstance(spec.get("site"), str) and spec["site"].startswith("definitions.")):
+                if not whole_jit and (not source or source.get("scope") != "complete_worktree"):
                     raise Rejected("INVALID_SCOPE", "use a complete --restart-equivalent worktree")
                 if state.get("publications") or state.get("rollback_target"):
                     raise Rejected("ACTIVE_REVISION", "restore the launch baseline before replacing the whole tree")
@@ -442,6 +452,8 @@ class Controller:
             result["plan"] = plan.as_dict()
         if code == "TRIAL_RESTORED":
             result.update(trial_id=rid, baseline_restored=True)
+        if code == "ROLLED_BACK":
+            result["restored_revision"] = published["base_revision"]
         if code == "REFERENCE":
             result.update(pin=reply["pin"], profile=reply["evidence"]["deployment"])
         measured = reply.get("engine", reply).get("benchmark")

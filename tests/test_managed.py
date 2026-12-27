@@ -102,6 +102,104 @@ class Management(unittest.IsolatedAsyncioTestCase):
     async def query(self, action, **kwargs):
         return await call(self.path, {"action": action, **kwargs})
 
+    async def test_native_enrollment_hash_abi_and_recheck_before_commit(self):
+        from hashlib import sha256
+        from tests.test_worktree import new_checkout, Owner
+        from vllm_ascend_hotreload.live import approved
+        from vllm_ascend_hotreload.managed.source import Workspace
+        root, repo, _, _ = new_checkout(self, Owner)
+        env = {}
+        self.c.workspace = Workspace(repo, self.root, env)
+        site = "qwen4.hc_combine_final"
+        # Only signed bytes are tested here. No native loading or execution.
+        data = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00" + bytes(46)
+        sha = sha256(data).hexdigest()
+        desired = {"kernels": [{"site": site, "abi": "hc512", "package": sha}]}
+        self.assertEqual((await self.query("plan", desired=desired))["code"], "NATIVE_NOT_ENROLLED")
+        builds = root / "build"
+        self.c.workspace.enroll_native(builds)
+        library = builds / (sha + ".so")
+        self.assertEqual((await self.query("plan", desired=desired))["code"], "INVALID_NATIVE_ARTIFACT")
+        library.write_bytes(data)
+        library.chmod(0o600)
+        for changes in ({"abi": "bad"}, {"abi": []}, {"site": "model.forward"}, {"package": "hc512"}):
+            candidate = {"kernels": [{**desired["kernels"][0], **changes}]}
+            self.assertEqual((await self.query("plan", desired=candidate))["code"], "INVALID_NATIVE_ARTIFACT")
+        self.assertNotIn("plan", self.calls)
+        result = await self.query("trial", desired=desired, request_id="native-trial")
+        self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:300])
+        self.assertEqual(result["plan"]["source"]["sha256"], sha)
+        with patch.dict(os.environ, env):
+            self.assertEqual(approved.resolve("native", site, sha).payload, data)
+            with self.assertRaises(ValueError):
+                approved.resolve("native", "model.forward", sha)
+        library.write_bytes(data + b"modified")
+        refusal = await self.query("apply", trial_id="native-trial", request_id="wrong")
+        self.assertEqual(refusal["code"], "ARTIFACT_MISMATCH")
+        self.assertNotIn("apply", self.calls)
+        library.write_bytes(data)
+        applied = await self.query("apply", trial_id="native-trial", request_id="keep")
+        self.assertEqual(applied["code"], "COMMITTED")
+        library.unlink()
+        restored = await self.query("rollback", request_id="undo")
+        self.assertEqual(restored["code"], "ROLLED_BACK")
+        self.assertEqual(restored["restored_revision"], 0)
+
+    async def test_native_build_directory_rejects_aliases_and_bad_permissions(self):
+        from tests.test_worktree import new_checkout, Owner
+        from vllm_ascend_hotreload.managed.source import Workspace
+        root, repo, _, _ = new_checkout(self, Owner)
+        self.c.workspace = Workspace(repo, self.root, {})
+        builds = root / "private"
+        builds.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            self.c.workspace.enroll_native(repo / "native")
+        builds.chmod(0o755)
+        with self.assertRaises(ValueError):
+            self.c.workspace.enroll_native(builds)
+        builds.chmod(0o700)
+        link = root / "alias"
+        link.symlink_to(builds, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.c.workspace.enroll_native(link)
+        self.c.workspace.enroll_native(builds)
+        sha = "a"*64
+        desired = {"kernels": [{"site": "qwen4.hc_combine_final", "abi": "hc256", "package": sha}]}
+        (builds / (sha + ".so")).symlink_to(repo / ".git" / "HEAD")
+        self.assertEqual((await self.query("plan", desired=desired))["code"], "INVALID_NATIVE_ARTIFACT")
+        self.assertNotIn("plan", self.calls)
+
+    async def test_jit_trial_cannot_publish_after_a_second_edit(self):
+        from tests.test_restart_equivalence import git
+        from tests.test_workspace_triton import BASE
+        from vllm_ascend_hotreload.managed.source import Workspace
+        repo = self.root / "edits"
+        src = repo / "vllm_ascend" / "kernel.py"
+        src.parent.mkdir(parents=True)
+        src.write_text(BASE)
+        git(repo, "init", "-q")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "baseline")
+        self.c.workspace = Workspace(repo, self.root, {})
+        old_request = self.c.request
+
+        async def rpc(path, state, action, body):
+            if action == "source_targets":
+                return {"code": "OK", "matches": ["qwen4.hc_combine_final"]}
+            return await old_request(path, state, action, body)
+
+        self.c.request = rpc
+        src.write_text(BASE.replace("'first'", "'version1'"))
+        trial = await self.query("trial", worktree=str(repo), auto_resolve=True, request_id="jit1")
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:450])
+        src.write_text(BASE.replace("'first'", "'version2'"))
+        refused = await self.query("apply", trial_id="jit1", request_id="jit-stale")
+        self.assertEqual(refused["code"], "STALE_WORKSPACE")
+        self.assertNotIn("apply", self.calls)
+        src.write_text(BASE.replace("'first'", "'version1'"))
+        applied = await self.query("apply", trial_id="jit1", request_id="jit-matched")
+        self.assertEqual(applied["code"], "COMMITTED", str(applied)[:450])
+
     async def test_plan_trial_apply_rollback(self):
         plan = await self.query("plan", spec=SPEC)
         self.assertEqual(plan["modify"], ["worker:0", "worker:1"])

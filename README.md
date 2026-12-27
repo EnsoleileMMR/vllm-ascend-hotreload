@@ -19,14 +19,39 @@ hr reload --trial exp-01
 hr rollback
 ```
 
-- `hr try` 检查整份改动，试跑后恢复基线，默认每阶段测 3 次。只验证功能用 `--benchmark 0`。返回 `TRIAL_RESTORED` 表示已恢复，性能结论看 `performance.verdict`。
+- `hr try` 检查整份改动，试跑后恢复基线，默认每阶段测 3 次。只验证功能用 `--benchmark 0`。使用配对验证或已批准的冷启动参考时，默认只验证。返回 `TRIAL_RESTORED` 表示已恢复，性能结论看 `performance.verdict`。
 - `hr reload --dry-run` 只生成计划，查看修改的符号、涉及的进程数、执行层级和重捕图需求。用 `--spec FILE` 或 `--spec -` 代替源码差异可指定已有算子变体或调度参数，同样支持 `hr try`。
 - `hr reload --trial exp-01` 仅应用该轮通过验证的版本。若要限定性能提升，加 `--require-gain`。直接运行 `hr reload` 会验证并应用当前差异。
 - `hr rollback` 撤销最近一次运行时更新，保留磁盘上的编辑。更换已生效的整份源码之前先撤销上一版。
 
 命令默认输出单行 JSON，可加 `--full` 查完整证据。Agent 可以将成功试跑的 `apply` 数组、正式更新的 `undo` 数组直接作为下一次进程的参数，二者绑定原目标、会话和版本。不要拼接 shell 字符串。多个本地服务用 `--target NAME`，对应启动时的 `--name NAME`。重试时复用同一 `--session` 和 `--request-id`，换实验用新 ID。重放的历史结果以 `current_revision` 为现状。一次只对一个本地控制器操作。
 
-首版短命令面向 Worker 内可验证的 Python 函数体修改。通过运行时发现已有对象和函数引用，无需手写方法清单。初始化依赖、作用域不完整等情况会拒绝整次更新。默认要求抽样输出与基线相同，独立冷启动验证及其他变更类型请用下方完整命令。
+源码模式支持运行时发现的 Worker Python 函数，或单个已有适配的 Triton 定义。两种源码改动混在一起、涉及初始化或无法确认全部调用方时，工具会拒绝整轮更新。默认要求抽样输出与基线相同。独立冷启动对照请用下方完整命令。
+
+| 修改内容 | Agent 操作 | 如何判断结果 |
+|---|---|---|
+| Python 方法或模块函数 | 改编辑区后运行 `hr try` | 检查 `coverage.hit_workers`、`coverage.workers` 和 `canary_match` |
+| Triton 算子或它的线性内联依赖 | 改一个已有适配的 JIT 定义后运行 `hr try` | `rebuilt_chain` 给出重建顺序。需要重捕图时，`levels` 同时包含 L1 和 L2 |
+| 受信任的 HC 算子 | 按下方步骤编译，运行 `hr try --spec "$BUILDS/hc512.json"` | 对照 `artifact.sha256`、`coverage` 和 `canary_match` |
+| 调度上限 | `echo '{"settings":{"max_num_seqs":7}}' \| hr try --benchmark 0 --spec -` | 不一致时检查 `limit_difference` 和 `baseline_restored` |
+
+### 在开发服务运行时编译并试用 Ascend C
+
+在启动时显式信任一个仅自己可读写的构建目录，保存在源码编辑区之外。该选项允许在 Worker 中执行来自该目录的本机代码。只放入自己审核过的产物。默认关闭，已有的离线签发路径仍可独立使用。
+
+```bash
+BUILDS=/tmp/my-hc-builds
+hr serve --native-dir "$BUILDS" -- vllm serve "$MODEL" "${NATIVE_ARGS[@]}"
+
+# 另一终端，在本仓库根目录下
+BUILDS=/tmp/my-hc-builds
+bash native/hc_build.sh "$BUILDS" 512
+hr try --spec "$BUILDS/hc512.json" --benchmark 0 --request-id hc-01
+hr reload --trial hc-01
+hr rollback
+```
+
+当前开发目录入口只支持 `qwen4.hc_combine_final` 的 `hc256` 和 `hc512`。清单指定调用点、ABI 和内容摘要。运行中的 Worker 不编译源码，不从 RPC 接收任意文件路径。新版本使用新摘要，回滚保留进程内已加载的库。每个 Worker 的 HC 驻留上限是 8 个不同映像。
 
 **独立控制器（实验功能）**　使用 `ascend-hotreload serve --name dev -- vllm serve ...` 保留原生业务端口，另开私有 Unix 套接字。通过 `--target dev` 执行计划、试验、正式提交和回滚。[使用方法、能力限制和事务语义](docs/MANAGED.md)
 

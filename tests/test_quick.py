@@ -24,7 +24,29 @@ class Quick(unittest.TestCase):
                   "--some-future-option", "yes", "--"]
         with patch("vllm_ascend_hotreload.managed.serve.serve", new_callable=AsyncMock, return_value=17) as start:
             self.assertEqual(quick.main(["serve", "--", *native]), 17)
-            start.assert_awaited_once_with("dev", native, None, auto_workspace=True)
+            start.assert_awaited_once()
+            self.assertEqual(start.await_args.args[:3], ("dev", native, None))
+            self.assertTrue(start.await_args.kwargs["auto_workspace"])
+
+    def test_serve_preserves_peer_and_cold_options(self):
+        native = ["vllm", "serve", "/model", "--config", "unchanged.yaml"]
+        with patch("vllm_ascend_hotreload.managed.serve.serve", new_callable=AsyncMock, return_value=0) as start:
+            self.assertEqual(quick.main(["serve", "--pd-peer", "decode", "--", *native]), 0)
+            self.assertEqual(start.await_args.args[1], native)
+            self.assertEqual(start.await_args.kwargs["pd_peer"], "decode")
+            self.assertEqual(quick.main(["serve", "--boot-worktree", "/new", "--restart-profile", "p",
+                                         "--", *native]), 0)
+            self.assertFalse(start.await_args.kwargs["auto_workspace"])
+            self.assertEqual(start.await_args.kwargs["boot_worktree"], "/new")
+
+    def test_verification_only_when_the_default_benchmark_cannot_run(self):
+        for policies in ({"restart": {"mode": "cold_directory"}},
+                         {"frontends": [{"features": {"kv_transfer": True}}]}):
+            for flags, expected in (("", 0), (" --benchmark 5", 5)):
+                request = AsyncMock(side_effect=[{"session": "s", "workspace": "/src", **policies},
+                                                 {"code": "NOOP", "revision": 0}])
+                self.run_cli("try --target dev" + flags, request)
+                self.assertEqual(request.await_args.kwargs["benchmark"], expected)
 
     def test_no_implicit_choice(self):
         request = AsyncMock()
@@ -92,6 +114,46 @@ class Quick(unittest.TestCase):
         request = AsyncMock(side_effect=[{"session": "s"}, asyncio.TimeoutError()])
         reply = self.run_cli("rollback --request-id undo --target dev", request, 1)
         self.assertEqual((reply["code"], reply["request_id"]), ("UNAVAILABLE", "undo"))
+        self.assertEqual(reply["receipt"], ["ascend-hotreload", "--target", "dev", "--session", "s",
+                                            "receipt", "--request-id", "undo", "--json"])
+        self.assertEqual(request.await_count, 2)
+
+    def test_blocked_second_revision_has_pinned_undo_and_compact_diagnostics(self):
+        refusals = [{"symbol": "foo", "processes": ["private"]}] * 12
+        request = AsyncMock(side_effect=[{"session": "s", "workspace": "/edit", "revision": 5, "auto_resolve": True},
+                                         {"code": "ACTIVE_REVISION", "source": {"blockers": refusals}}])
+        reply = self.run_cli("reload --target dev", request, 1)
+        self.assertEqual(reply["undo"], ["hr", "rollback", "--target", "dev", "--session", "s",
+                                         "--expected-revision", "5"])
+        self.assertEqual(reply["blocker_count"], 12)
+        self.assertNotIn("processes", reply["blockers"][0])
+        self.assertTrue(request.await_args.kwargs["auto_resolve"])
+        self.assertNotIn("restart_equivalent", request.await_args.kwargs)
+
+    def test_aborted_schedule_is_separate_from_unknown_recovery(self):
+        difference = {"code": "TOKENS_CHANGED", "compared_requests": 8, "changed_token_sequences": 1}
+        evidence = {"matches_reference": False, "limit_difference": difference, "baseline_restored": True}
+        result = quick.compact({"code": "REJECTED", "evidence": {"engine": evidence}})
+        self.assertEqual(result["limit_difference"], difference)
+        self.assertFalse(result["matches_reference"])
+        self.assertTrue(result["baseline_restored"])
+        blocked = quick.compact({"code": "RECOVERY_REQUIRED", "evidence": evidence})
+        self.assertNotIn("baseline_restored", blocked)
+        self.assertEqual(blocked["next_action"], ["hr"])
+        undo = quick.compact({"code": "ROLLED_BACK", "revision": 12, "restored_revision": 10,
+                              "evidence": {"baseline_restored": False}})
+        self.assertNotIn("baseline_restored", undo)
+        self.assertEqual(undo["restored_revision"], 10)
+
+    def test_triton_coverage_excludes_sibling_branches(self):
+        plan = {"spec": {"kind": "triton"}, "modify": ["worker:0", "worker:1"],
+                "runtime": {"kind": "triton", "levels": ["L1", "L2"], "recapture": True}}
+        workers = [{"active": {"stats": {"calls": n, "recorded_launches": {"sibling": 42},
+                                         "capture_calls": n, "rebuilt_chain": ["inner", "kernel"]}}}
+                   for n in (4, 0)]
+        info = quick.compact({"code": "REJECTED", "plan": plan, "evidence": {"workers": workers}})
+        self.assertEqual(info["coverage"], {"workers": 2, "hit_workers": 1, "calls": 4, "capture_calls": 4})
+        self.assertEqual(info["rebuilt_chain"], ["inner", "kernel"])
 
     def test_no_partial_change_or_invalid_arguments(self):
         reply = {"code": "COLD_START_REQUIRED", "source": {

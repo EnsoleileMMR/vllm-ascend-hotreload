@@ -431,9 +431,10 @@ async def _change_code(c, spec, undo, reject_rank, out):
         got = await verify(c, shapes)
         out["after"] = got
         out["timings"]["verify"] = tick()-start
-        if definitions:
-            out["validation"].update(matches_baseline=_same(expected, got),
-                                     matches_target=_same(wanted, got) if approval else None)
+        if not definitions:
+            out["validation"] = {"basis": "startup" if undo and len(c.code_stack) == 1 else "unchanged_baseline"}
+        out["validation"].update(matches_baseline=_same(expected, got),
+                                 matches_target=_same(wanted, got) if approval else None)
         _require(_same(wanted, got), "canary tokens, probabilities or full logits differ")
         snapshot = await ranks(c, "status")
         _check(snapshot, baseline, epoch=c.code_epoch, stage="built", digest=digest)
@@ -792,6 +793,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         c.journal.record("rejected", out["request_id"], epoch=c.epoch)
         await _release(c)
         c.gate.open = True
+        if not undo and "restored" in out:
+            out["baseline_restored"] = True
         raise
     rejected = False
     pair_rejected = False

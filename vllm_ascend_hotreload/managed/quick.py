@@ -7,12 +7,13 @@ import sys
 import time
 import uuid
 
-from .cli import _JsonParser, read_spec, request
+from .cli import _JsonParser, launch, read_spec, request, serve_arguments
 from .discovery import _candidates, discover
 from .planner import Rejected
 
 _ACTION = {"try": "trial", "reload": "apply", "rollback": "rollback"}
 _SUCCESS = {"TRIAL_RESTORED", "COMMITTED", "ROLLED_BACK", "NOOP", "PLANNED", "DEPLOYMENTS"}
+_TRANSPORT = (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError)
 
 
 def parse(argv):
@@ -20,10 +21,9 @@ def parse(argv):
         return None
     parser = _JsonParser(prog="hr", description=__doc__, allow_abbrev=False)
     subs = parser.add_subparsers(dest="action", required=True)
-    launch = subs.add_parser("serve", allow_abbrev=False, help="start native vLLM with an edit workspace",
-                             usage="hr serve [--name NAME] [--workspace DIR] -- vllm serve MODEL ...")
-    launch.add_argument("--name", default="dev")
-    launch.add_argument("--workspace", help="isolated Git checkout (created if missing)")
+    start = subs.add_parser("serve", allow_abbrev=False, help="start native vLLM with an edit workspace",
+                            usage="hr serve [--name NAME] [--workspace DIR] [options] -- vllm serve MODEL ...")
+    serve_arguments(start, quick=True)
     for name, help_text in (("try", "validate edits, measure and restore the baseline"),
                             ("reload", "keep edits or apply a verified trial"),
                             ("rollback", "undo the last runtime update, leaving source files intact")):
@@ -38,8 +38,8 @@ def parse(argv):
             inputs = sub.add_mutually_exclusive_group()
             inputs.add_argument("--spec", type=Path, help="desired settings, code or kernels as JSON (file or -)")
         if name == "try":
-            sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)), default=3,
-                             help="samples per phase (default 3, use 0 to skip measurement)")
+            sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
+                             help="samples per phase (default 3, 0 for validation only or paired/cold trials)")
         if name == "reload":
             inputs.add_argument("--trial", help="apply a verified trial if its inputs still match")
             sub.add_argument("--dry-run", action="store_true", help="plan the diff without changing the service")
@@ -48,7 +48,7 @@ def parse(argv):
     args = parser.parse_args(argv[:split])
     if args.action == "serve":
         args.native = argv[split + 1:]
-        if not args.native:
+        if not args.native or any(v == "" for v in (args.workspace, args.native_dir, args.name)):
             parser.error("expected -- vllm serve MODEL ...")
     elif split != len(argv) or any(getattr(args, k, None) == "" for k in ("target", "trial", "session", "request_id")):
         parser.error("unexpected or empty option")
@@ -61,42 +61,60 @@ def parse(argv):
 def compact(reply):
     out = {k: reply[k] for k in ("code", "request_id", "revision", "base_revision", "replayed",
                                  "trial_id", "baseline_restored", "performance", "reason", "next_action",
-                                 "blockers", "blocked_settings", "decision", "snapshot", "failure_at") if k in reply}
+                                 "blockers", "blocked_settings", "snapshot", "failure_at", "restored_revision")
+           if k in reply}
     plan = reply if reply["code"] == "PLANNED" else reply.get("plan") or {}
     source = plan.get("source") or reply.get("source") or {}
     if isinstance(source.get("definitions"), list):
         out["changed"] = [d["module"] + "." + d["qualname"] for d in source["definitions"]]
     elif source.get("qualname"):
         out["changed"] = [source["module"] + "." + source["qualname"]]
-    for key in ("snapshot", "blockers", "next_action"):
-        if source.get(key):
-            out[key] = source[key]
+    if source.get("snapshot"):
+        out["snapshot"] = source["snapshot"]
+    if source.get("blockers"):
+        out["blockers"] = [{k: v for k, v in item.items() if k != "processes"}
+                           for item in source["blockers"][:8]]
+        if len(source["blockers"]) > 8:
+            out["blocker_count"] = len(source["blockers"])
+    if isinstance(source.get("next_action"), str):
+        out["hint"] = source["next_action"]
     runtime = plan.get("runtime") or {}
     if runtime.get("levels"):
         out["levels"] = runtime["levels"]
+    if source.get("scope") == "native_artifact":
+        out["artifact"] = {k: source[k] for k in ("site", "abi", "sha256")}
     if reply["code"] == "PLANNED":
         out.update(affected=len(plan["modify"]), recapture=bool(runtime.get("recapture")),
                    invalidate_prefix_cache=plan["invalidate_prefix_cache"])
     evidence = reply.get("evidence") or {}
     engine = evidence.get("engine") or evidence
     for record in (engine, evidence):
-        for key in ("reason", "failure_at", "baseline_restored"):
+        for key in ("reason", "failure_at", "baseline_restored", "limit_difference", "matches_reference"):
             if key in record:
                 out.setdefault(key, record[key])
+    if reply["code"] == "RECOVERY_REQUIRED":
+        out.pop("baseline_restored", None)
+        out["next_action"] = ["hr"]
+    elif reply["code"] in ("COMMITTED", "ROLLED_BACK"):
+        out.pop("baseline_restored", None)
     validation = engine.get("validation") or {}
     if validation.get("basis"):
         out["validation"] = validation["basis"]
         key = "matches_target" if validation["basis"] == "cold_target" else "matches_baseline"
         if isinstance(validation.get(key), bool):
             out["canary_match"] = validation[key]
-    if source.get("scope") == "complete_worktree":
-        rows = engine.get("workers") or []
-        hits = [((w.get("active") or {}).get("stats") or {}).get("member_calls") or [] for w in rows]
-        expected = len(plan["spec"]["targets"])
-        if any(hits):
+    if runtime.get("kind") in ("python", "native", "triton") and plan.get("modify"):
+        stats = [(w.get("active") or {}).get("stats") or {} for w in engine.get("workers", [])]
+        targets = len(plan["spec"].get("targets") or [runtime.get("site")])
+        hits = [row.get("member_calls", [row.get("calls", 0)]) for row in stats]
+        if hits and all(all(type(v) is int and v >= 0 for v in values) for values in hits):
             out["coverage"] = {"workers": len(plan["modify"]),
-                               "hit_workers": sum(len(v) == expected and min(v, default=0) > 0 for v in hits),
+                               "hit_workers": sum(len(v) == targets and min(v, default=0) > 0 for v in hits),
                                "calls": sum(map(sum, hits))}
+            if runtime.get("recapture"):
+                out["coverage"]["capture_calls"] = sum(s.get("capture_calls", 0) for s in stats)
+            if stats[0].get("rebuilt_chain"):
+                out["rebuilt_chain"] = stats[0]["rebuilt_chain"]
     if isinstance(engine.get("benchmark"), dict) and "performance" in out:
         runs = engine["benchmark"]
         medians = {k: runs[k]["summary"]["tokens_s"]["median"]
@@ -106,20 +124,43 @@ def compact(reply):
     return out
 
 
+def _actions(result, status):
+    """Only return commands whose preconditions can be bound to this service."""
+    if result.get("replayed"):
+        result["current_revision"] = status.get("revision")
+        if status.get("revision") != result.get("revision"):
+            result["next_action"] = ["hr"]
+            return
+    options = ["--target", result["target"], "--session", result["session"]]
+    code = result["code"]
+    if code in ("IN_PROGRESS", "RECOVERY_REQUIRED", "UNAVAILABLE") and result.get("request_id"):
+        result["receipt"] = ["ascend-hotreload", *options, "receipt", "--request-id", result["request_id"], "--json"]
+    if code in ("IN_PROGRESS", "RECOVERY_REQUIRED", "BUSY", "STARTING", "STALE_SESSION", "STALE_REVISION"):
+        result["next_action"] = ["hr"]
+    elif code == "ACTIVE_REVISION" and type(status.get("revision")) is int:
+        result["undo"] = ["hr", "rollback", *options, "--expected-revision", str(status["revision"])]
+    elif code in ("TRIAL_RESTORED", "COMMITTED") and type(result.get("revision")) is int:
+        options.extend(["--expected-revision", str(result["revision"])])
+        if code == "COMMITTED":
+            result["undo"] = ["hr", "rollback", *options]
+        else:
+            result["apply"] = ["hr", "reload", "--trial", result["trial_id"], *options]
+
+
 async def execute(args):
     target = args.target
     if not target:
         names = [p.parent.name for p in _candidates("")]
         if len(names) != 1:
             return {"code": "AMBIGUOUS_TARGET" if names else "NO_TARGET", "targets": names,
-                    "next_action": "use --target NAME" if names else "start hr serve"}
+                    "hint": "use --target NAME" if names else "start hr serve"}
         target = names[0]
     status = await request(target, "status")
     if not status.get("session"):
         return {"code": status.get("code", "UNAVAILABLE"), "target": target}
     session = args.session or status["session"]
     if session != status["session"]:
-        return {"code": "STALE_SESSION", "target": target, "session": status["session"]}
+        return {"code": "STALE_SESSION", "target": target, "session": status["session"], "next_action": ["hr"]}
     meta = {"target": target, "session": session, "request_id": args.request_id}
     fields = {"session": session, "request_id": args.request_id, "on_busy": "refuse"}
     action = _ACTION[args.action]
@@ -137,23 +178,25 @@ async def execute(args):
         fields["desired"] = read_spec(args.spec)
     elif args.action != "rollback":
         if not status.get("workspace"):
-            return {**meta, "code": "WORKSPACE_NOT_ENROLLED", "next_action": "start hr serve"}
-        fields.update(worktree=status["workspace"], restart_equivalent=True)
+            return {**meta, "code": "WORKSPACE_NOT_ENROLLED", "hint": "start hr serve"}
+        fields["worktree"] = status["workspace"]
+        fields["auto_resolve" if status.get("auto_resolve") else "restart_equivalent"] = True
     if args.action == "try":
-        fields["benchmark"] = args.benchmark
-    reply = await request(target, action, **fields)
+        samples = args.benchmark
+        if samples is None:
+            cold = status.get("restart", {}).get("mode") in ("approved_cold_target", "cold_directory")
+            paired = any(row.get("features", {}).get("kv_transfer") for row in status.get("frontends", []))
+            samples = 0 if cold or paired else 3
+        fields["benchmark"] = samples
+    try:
+        reply = await request(target, action, **fields)
+    except _TRANSPORT as exc:
+        # Losing an acknowledgment does not establish whether a write happened.
+        # Preserve both identifiers. Never retry against a new launch.
+        reply = {"code": "UNAVAILABLE", "reason": str(exc) or type(exc).__name__}
     result = {**meta, **(reply if args.full else compact(reply))}
-    if not args.full and reply.get("replayed") and "revision" in status:
-        result["current_revision"] = status["revision"]
-    if not args.full and result["code"] in ("TRIAL_RESTORED", "COMMITTED"):
-        if reply.get("replayed") and status.get("revision") != result.get("revision"):
-            result["next_action"] = ["hr"]
-        elif "revision" in result:
-            options = ["--target", target, "--session", session, "--expected-revision", str(result["revision"])]
-            if result["code"] == "COMMITTED":
-                result["undo"] = ["hr", "rollback", *options]
-            else:
-                result["apply"] = ["hr", "reload", "--trial", result["trial_id"], *options]
+    if not args.full:
+        _actions(result, status)
     return result
 
 
@@ -164,8 +207,7 @@ def main(argv=None):
         if args is None:
             result = asyncio.run(discover())
         elif args.action == "serve":
-            from .serve import serve
-            return asyncio.run(serve(args.name, args.native, args.workspace, auto_workspace=True))
+            return asyncio.run(launch(args, quick=True))
         else:
             args.request_id = args.request_id or uuid.uuid4().hex
             result = asyncio.run(execute(args))
