@@ -22,6 +22,7 @@ from vllm_ascend_hotreload.managed.cli import request
 from vllm_ascend_hotreload.managed.planner import digest
 
 METRICS = ("tokens_s", "ttft_p50_ms", "ttft_p95_ms", "tpot_p50_ms", "tpot_p95_ms")
+TAIL = ("ttft_p99_ms", "tpot_p99_ms", "latency_p50_ms", "latency_p95_ms", "latency_p99_ms")
 
 
 def check(value, message):
@@ -107,10 +108,12 @@ async def _round(http, config, seed):
             "tokens_s": len(values) * config["tokens"] / elapsed}
     if config.get("packed"):
         data["sequence_hashes"] = [v[0] for v in values]
-    for i, key in ((1, "ttft"), (2, "tpot")):
-        samples = sorted(v[i] for v in values)
+    # Dispatch to last token, in the same client clock as TTFT.
+    for i, key in ((1, "ttft"), (2, "tpot"), (3, "latency")):
+        samples = sorted(v[i] if i != 3 else v[1] + v[2] * (config["tokens"] - 1) for v in values)
         data[key + "_p50_ms"] = median(samples)
         data[key + "_p95_ms"] = samples[math.ceil(.95 * len(samples)) - 1]
+        data[key + "_p99_ms"] = samples[math.ceil(.99 * len(samples)) - 1]
     return data
 
 
@@ -167,11 +170,13 @@ def compare(first, managed, last, *, tolerance_pct=2.0, drift_pct=3.0):
           "need distinct native / fresh managed / native reports")
     config = first["config"]
     count = config["rounds"]
+    tail = any(TAIL[0] in row for phase in phases for row in phase["rounds"])
+    metrics = METRICS + TAIL if tail else METRICS
     for run in phases:
         check(run["config"] == config and run["format"] == 1 and len(run["rounds"]) == count
               and count >= 5 and config["requests"] >= max(20, 2 * config["concurrency"]), "different workloads")
         for row in run["rounds"]:
-            check(all(type(row[k]) in (int, float) and math.isfinite(row[k]) and row[k] > 0 for k in METRICS)
+            check(all(type(row.get(k)) in (int, float) and math.isfinite(row[k]) and row[k] > 0 for k in metrics)
                   and _hash(row["outputs"]) and _hash(row["inputs"]), "invalid evidence")
             if config.get("packed"):
                 hashes = row.get("sequence_hashes")
@@ -197,7 +202,7 @@ def compare(first, managed, last, *, tolerance_pct=2.0, drift_pct=3.0):
     if evidence["managed_vs_first_mismatch_rounds"]:
         return {"verdict": "OUTPUT_MISMATCH", "agreement": evidence}
     result = {}
-    for key in METRICS:
+    for key in metrics:
         a, b, c = [[row[key] for row in phase["rounds"]] for phase in phases]
         old, new, end = median(a), median(b), median(c)
         drift = 100 * abs(end / old - 1)

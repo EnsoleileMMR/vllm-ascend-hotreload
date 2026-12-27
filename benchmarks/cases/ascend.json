@@ -1,0 +1,286 @@
+[
+  {
+    "id": "ascend-16542",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 16542,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/16542",
+    "base": "fffd3e8deae4f202ad4fd9d774b2be9f78a185be",
+    "target": "8a8e1e05ecb64a30804c99c8f362909f9a0cb5bf",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/8a8e1e05ecb64a30804c99c8f362909f9a0cb5bf.diff",
+    "files": [
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dspark_swa_indices.py",
+      "tests/ut/spec_decode/test_dspark_proposer.py",
+      "vllm_ascend/attention/dsa_v1.py",
+      "vllm_ascend/model_executor/warmup/dspark_swa_indices_warmup.py",
+      "vllm_ascend/model_executor/warmup/kernel_warmup.py",
+      "vllm_ascend/ops/triton/docs/dspark_swa_indices.md",
+      "vllm_ascend/ops/triton/dspark_swa_indices.py",
+      "vllm_ascend/spec_decode/dspark_proposer.py"
+    ],
+    "symbols": [
+      "AscendDSABackend.get_supported_kernel_block_sizes",
+      "AscendDSAC4Backend.get_supported_kernel_block_sizes",
+      "AscendDSAC128Backend.get_supported_kernel_block_sizes",
+      "AscendDSASWABackend.get_supported_kernel_block_sizes",
+      "AscendDSAC4StateBackend.get_supported_kernel_block_sizes",
+      "AscendDSAC128StateBackend.get_supported_kernel_block_sizes",
+      "AscendDSAMetadataBuilder.__init__",
+      "AscendDSAMetadataBuilder.enable_dspark_device_metadata",
+      "AscendDSAMetadataBuilder.max_num_reqs_for_dspark",
+      "AscendDSAMetadataBuilder.dspark_num_query_per_req",
+      "AscendDSAMetadataBuilder.set_dspark_num_query_per_req",
+      "AscendDSAMetadataBuilder._dspark_swa_indices_fast_path_eligible",
+      "AscendDSAMetadataBuilder._build_dspark_swa_indices_eager",
+      "AscendDSAMetadataBuilder.build_req_metadata",
+      "AscendDSAMetadataBuilder.build_req_metadata_for_drafting",
+      "AscendDSparkProposer.initialize_attn_backend",
+      "dspark_swa_indices_warmup",
+      "kernel_warmup",
+      "_dspark_swa_indices_kernel",
+      "dspark_swa_indices_supported",
+      "build_dspark_swa_slot_indices_triton"
+    ],
+    "purpose": "减少 DeepSeek V4 DSpark 草稿解码构造滑动窗口 KV 槽位索引时的算子启动次数。",
+    "changes": [
+      "新增条件定义的 Triton 核，融合页表查找、窗口掩码和逐请求行展开。eager 与执行流任务均保留 PyTorch 回退。",
+      "提议器登记每请求查询数，构造器按捕图容量准备索引和长度缓冲。捕图前按实际页表宽度预热，运行时重置填充行。",
+      "六个 DSA 后端的 get_supported_kernel_block_sizes 移除了 kv_cache_spec 参数。新增算子文档和单卡测试，补充提议器注册断言。"
+    ],
+    "levels": [
+      "L0",
+      "L1",
+      "L2",
+      "L4"
+    ],
+    "dependencies": [
+      "HAS_TRITON 条件导入、JIT 的 do_not_specialize 及窗口、块长和表宽特化",
+      "提议器初始化 → 元数据构造器 → 预热 → 执行流闭包与 ACLGraph",
+      "捕图容量、页表行步长、持久 int32 槽位和 int64 长度缓冲区"
+    ],
+    "conditions": "启用 DSpark 并使用 AscendDSAMetadataBuilder。快速路径要求块长为正的 2 次幂、页表宽度向上取整到 2 次幂后不超过 8192，且请求数不超容量。",
+    "resources": "缩例需 1 张支持 Triton-Ascend 的 A2 或 A3 卡。完整复现需兼容的 DeepSeek V4、提议器及原部署图配置，并预留填充行显存。",
+    "support": "能归类源码、测试和文档。已有联合更新路径无法迁移该构造器的启动状态，完整候选需重建。",
+    "gap": "需一并更新条件导入、方法签名和已创建的构造器，迁移两块缓冲，排空旧闭包任务，再按真实特化预热和重捕。",
+    "verification": "对照新版冷启动与 PyTorch 参考，逐项核对活动行索引和长度值，检查填充行为 −1 和 0。区分预热、执行流实际命中与回退，重放和回滚后复查。",
+    "minimal_case": "单卡缩例取窗口 944、块长 128、推测数 4、容量 16。先跑满再降至 4 个请求，分别用每请求 4 和 5 行、带行步长的页表。另以块长 96 检查回退。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-17542",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 17542,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/17542",
+    "base": "88aebfb2dad70efb5721c1691a91b12f30299b25",
+    "target": "7c227e9bc8102c0d324c2dce29f9e9b1d32ad25a",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/7c227e9bc8102c0d324c2dce29f9e9b1d32ad25a.diff",
+    "files": [
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_pool_key_indexer_triton.py",
+      "tests/ut/models/test_glm5next_kpool_model_backend.py",
+      "vllm_ascend/attention/indexer_kpool.py",
+      "vllm_ascend/models/glm5next/sparse_attn_indexer_kpool.py",
+      "vllm_ascend/ops/triton/docs/glm5_next_kpool_tail_compress.md",
+      "vllm_ascend/ops/triton/docs/glm5_next_lightning_indexer.md",
+      "vllm_ascend/ops/triton/glm5_next_kpool_tail_compress.py",
+      "vllm_ascend/ops/triton/glm5_next_lightning_indexer.py",
+      "vllm_ascend/ops/triton/kda/kda.py"
+    ],
+    "symbols": [
+      "Glm5NextKPoolIndexerBackend.forward",
+      "SparseAttnIndexerKpool.forward",
+      "_glm5_next_kpool_tail_compress_kernel",
+      "glm5_next_kpool_tail_compress_and_write_cache_triton",
+      "_gather_pool_cache",
+      "_glm5_next_lightning_indexer_score_kernel",
+      "_expand_pool_indices",
+      "glm5_next_lightning_indexer_triton",
+      "layer_norm_gated_fwd_kernel",
+      "layer_norm_gated_fwd_kernel1",
+      "layer_norm_gated_fwd",
+      "rms_norm_gated"
+    ],
+    "purpose": "降低 GLM-5.3-Flash 的 KPool 压缩、索引选择和门控归一化开销。",
+    "changes": [
+      "压缩核在定位请求和计算 softmax 前跳过无效或未满的池。评分核处理非有限值，保留 torch.topk，新增展开核直写 SFA 缓冲并清除填充。",
+      "两级调用方透传输出缓冲和缓存打包开关。符合条件的大批次可暂存连续键，FULL 图固定分页读取。",
+      "两种门控归一化核支持省略倒标准差写回，小批次自适应行块。更新算子文档、带步长输出和图模式分派测试。"
+    ],
+    "levels": [
+      "L0",
+      "L1",
+      "L2"
+    ],
+    "dependencies": [
+      "模型后端 → SparseAttnIndexerKpool.forward → 压缩、评分、可选聚集与索引展开",
+      "分页地址跨度、输出步长、模块常量、JIT 参数与门控归一化的可选统计量",
+      "FULL 捕图固化分派，填充行数不能用于推断真实查询复用"
+    ],
+    "conditions": "GLM-5.3-Flash KPool 路径。模型在 FULL 图下禁用打包，其他模式还需至少 32 个 token、行数多于请求数、存在候选池、偏移可用 int32 且符合预算。",
+    "resources": "缩例可用 1 张 A3 卡和 Triton-Ascend。评分分块与可选键缓存各以 256 MiB 为预算，单行评分至少保留一行。全模型按原部署配卡。",
+    "support": "联合更新可表达部分核与调用方变化。整份差异还包含模块常量、方法签名和互斥分派，未完成端到端验证。",
+    "gap": "需同时处理常量增删和已有方法的可选参数，按图模式与输入判断各核的预期命中，防止把 FULL 图正常跳过的聚集核判为失败。",
+    "verification": "与冷启动新版比较选中 token 的集合、重数、因果尾部、填充与对齐列，检查输出地址和未使用行。分别验证分页、打包和两条归一化路径，回滚后复测。",
+    "minimal_case": "缩例用池长 4、TopK 2048、64 行图桶装 8 个单 token 请求，断言不打包。换成非 FULL 的 64 个有效 token、8 个请求和小页表，验证打包。另测归一化维度 128 和 1024。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-22673",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 22673,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/22673",
+    "base": "11d7424480d5fac38b7634c1fa17de6d8bad8c37",
+    "target": "d0f7218d9271296d495ec55967f1a9631d531651",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/d0f7218d9271296d495ec55967f1a9631d531651.diff",
+    "files": [
+      "csrc/moe/hc_post/op_kernel/hc_post.cpp",
+      "csrc/moe/hc_post/op_kernel/hc_post_d_split.h",
+      "csrc/moe/hc_pre/op_host/hc_pre_tiling.cpp",
+      "csrc/moe/hc_pre/op_host/hc_pre_tiling.h",
+      "csrc/moe/hc_pre/op_kernel/hc_pre.cpp",
+      "csrc/moe/hc_pre/op_kernel/hc_pre_m_k_split_core.h",
+      "release_notes/fragments/22673.yaml",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/test_hc_post.py",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/test_hc_pre.py"
+    ],
+    "symbols": [
+      "HcPreTiling::CalcMKSplitCoreMembasePart2Tiling",
+      "HcPreTiling::CalcPremixPart2Tiling",
+      "HcPreTiling::GetWorkspaceSize",
+      "hc_pre",
+      "HcPreMembaseKSplitCorePart2::InitPreMixBuffer",
+      "HcPreMembaseKSplitCorePart2::CopyOutPreAndLoadPreMix",
+      "HcPreMembaseKSplitCorePremixPart2",
+      "hc_post",
+      "HcPostKernelDSplit::HeadCount",
+      "HcPostKernelDSplit::Init",
+      "HcPostKernelDSplit::DoCompute",
+      "HcPostKernelDSplit::DoProcess",
+      "DoMal"
+    ],
+    "purpose": "恢复 #22187 经 #22637 回撤的 A3 超连接算子优化，保留 HC pre 工作区下限。",
+    "changes": [
+      "Host 和设备端同步删除 pre_mix 专用 tiling key 2，改用现有小批次与 MPMD 路径。按 BF16 行步长预算 UB，显式同步 pre 写回与 pre_mix 读入。",
+      "HC post 对四头特化，保留动态头数分支。按批次复用广播系数，处理尾段及不同类型的行步长。",
+      "HC pre 工作区在父提交与目标提交中都取实际需求和 208 MiB 的较大值。新增 post 测试，扩展 pre 测试和发布说明。"
+    ],
+    "levels": [
+      "L2",
+      "L3"
+    ],
+    "dependencies": [
+      "Torch 自定义算子 npu_hc_pre_v3 和 npu_hc_post → CANN Host tiling → 匹配的 Ascend C 设备核",
+      "UB 对齐、工作区大小和设备事件顺序",
+      "若已捕获对应算子，图内程序与工作区地址需一起更新"
+    ],
+    "conditions": "选择 A3 HC pre 和 post 路径，覆盖外部和内部 pre_mix、批量阈值 32 两侧、四头特化与其他头数。A5 采用独立实现。",
+    "resources": "缩例需 1 张 A3、匹配的 CANN 构建环境及每次 HC pre 至少 208 MiB 工作区。原睡眠唤醒回归需 16 张 A3-560T 和 DeepSeek V4 Flash W8A8。",
+    "support": "能识别原生源码及受信制品。当前 hc_combine_final 的加载入口与这两个自定义算子的 ABI 不同，不能直接发布该变更。",
+    "gap": "缺少跨算子的 Host 与设备制品配套校验、版本隔离和共同回滚。需验证捕图和唤醒后仍使用匹配的 tiling、工作区及通信资源。",
+    "verification": "核对 Host 与设备版本、tiling key 和实际工作区，按类型容差对比 CPU 参考和冷启动目标的各输出。另做睡眠唤醒后的 MC2 通信与推理回归，单卡结果只覆盖算子。",
+    "minimal_case": "A3 缩例以 2×4×4096 和 65×4×1464 测外部 pre_mix，65×4×5120 测内部路径。用隐藏维 4161 对比四头和双头 post，回滚后复查。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-5382",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 5382,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/5382",
+    "base": "37fd48bee54cc9f494ff319a0dcbeedae795e397",
+    "target": "7c210225a262aa4147a96455d55f24c830d414c6",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/7c210225a262aa4147a96455d55f24c830d414c6.diff",
+    "files": [
+      "tests/ut/attention/test_attention_cp.py",
+      "vllm_ascend/attention/attention_cp.py",
+      "vllm_ascend/attention/utils.py",
+      "vllm_ascend/utils.py",
+      "vllm_ascend/worker/model_runner_v1.py"
+    ],
+    "symbols": [
+      "AscendAttentionCPMetadataBuilder.build",
+      "AscendMetadataForPrefill.ChunkedContextMetadata.local_total_toks",
+      "AscendAttentionCPImpl.forward_impl",
+      "AscendAttentionCPImpl._forward_prefill_cp",
+      "AscendAttentionCPImpl._forward_prefill_cp_pre",
+      "AscendAttentionCPImpl._forward_prefill_cp_attn",
+      "AscendAttentionCPImpl._forward_prefill_cp_post",
+      "AscendAttentionCPImpl._prefill_query_all_gather",
+      "AscendAttentionCPImpl._compute_prefill_context",
+      "AscendAttentionCPImpl._gather_global_context_output",
+      "AscendAttentionCPImpl._update_global_context_output",
+      "AscendAttentionCPImpl._process_chunk_prefill",
+      "AscendAttentionCPImpl._update_chunk_attn_out_lse",
+      "cp_chunkedprefill_comm_stream",
+      "NPUModelRunner._build_dummy_attn_metadata"
+    ],
+    "purpose": "在现有 PCP、DCP 进程组上，用独立 NPU 流将 GQA 分块预填充的通信与注意力计算重叠。",
+    "changes": [
+      "按需创建通信流。先做 PCP 查询聚集和重排，再做 DCP 聚集，主流并行准备并计算当前块的前半段。",
+      "上下文输出与 LSE 经 DCP all-to-all 和 PCP all-gather 返回，主流并行计算后半段，再等待汇合。删除旧的串行处理方法。",
+      "元数据新增本地 token 总数，移除构造模拟输入时的一次索引分配。单测以模拟通信组检查多种组合。"
+    ],
+    "levels": [
+      "L0",
+      "L4"
+    ],
+    "dependencies": [
+      "构造器 → 分块元数据 → 注意力前向与 KV 读取",
+      "Torch-NPU 当前流、惰性创建的通信流及双向 wait_stream",
+      "各 Rank 的 HCCL 集合通信顺序、转置后的张量布局和临时缓冲寿命"
+    ],
+    "conditions": "兼容 vLLM 0.13 系列的 GQA 分块预填充，存在历史上下文，PCP 或 DCP 大于 1。进程组规模和成员保持不变。",
+    "resources": "缩例需至少 2 张互通的昇腾卡和 HCCL，联合分支可用 PCP2 与 DCP2 的 4 卡组合。保留 KV 缓存并预留查询副本与通信输出空间。",
+    "support": "已有多 Worker 协调。嵌套元数据字段、模块级流对象和方法增删需联合切换，尚不能整组热更新。",
+    "gap": "需排空旧流与在途集合通信，同步切换各 Rank 的元数据生产者和消费者，失败时恢复原通信顺序并安全退役新流。",
+    "verification": "与独立启动新版逐 Rank 对比注意力输出、LSE 和 token，核对通信次序和时间线重叠。检查某 Rank 本地历史长度为零时的返回值，回滚后复查无挂起。",
+    "minimal_case": "缩例先用 PCP2、DCP1 将长请求分成两块，第二块读取首块缓存，再以 PCP1、DCP2 复测。组合模式单独核对聚集顺序和重排结果。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-27646",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 27646,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/27646",
+    "base": "16eaa27eef663c439af9f17bf5cd995356eaa0e7",
+    "target": "d22e9b25c4084d99e55503b2e91184358d653de4",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/d22e9b25c4084d99e55503b2e91184358d653de4.diff",
+    "files": [
+      "vllm_ascend/models/deepseek_v4/model.py"
+    ],
+    "symbols": [
+      "DeepseekV4DecoderLayer.forward",
+      "DeepseekV4Model.hc_head",
+      "DeepseekV4Model.forward"
+    ],
+    "purpose": "降低 DeepSeek V4 在 Breakable ACLGraph 捕获前执行 profile_run 时的激活显存峰值。",
+    "changes": [
+      "注意力和前馈网络直接复用输入作为残差，去掉两次复制。",
+      "每层独立合并残差，层间只保留隐藏状态。hc_head 缩短归一化结果和 FP32 输入的引用时间。",
+      "保留解码层返回接口与 MTP 缓冲写入，未更改图管理器或 KV 分配器。"
+    ],
+    "levels": [
+      "L0",
+      "L2"
+    ],
+    "dependencies": [
+      "模型逐层前向 → HC pre 与 post 不修改残差输入 → 最后一段执行 hc_head",
+      "激活别名与引用寿命、PP 中间张量、MTP 草稿缓冲",
+      "启动期显存测量、Breakable ACLGraph 的捕获和重放"
+    ],
+    "conditions": "DeepSeek V4 的 HC 模型路径，保留 Breakable ACLGraph 与原始图配置。显存收益需在等量 profile token 下单独测量。",
+    "resources": "缩例需 1 张支持 HC 的昇腾卡。参考全模型配置为 4 张 A3、DP2 × TP2、EP、异步调度、FULL_DECODE_ONLY 和 4096 个 profile token。",
+    "support": "三个普通方法可作为 L0 候选。当前托管方法组不接受 Breakable 图，重捕也不会自动按新峰值扩大已分配的 KV 缓存。",
+    "gap": "需支持分段图的逐段命中与回滚验证。若还要回收启动期预留空间，需另行测量并规划 KV 物理调整。",
+    "verification": "对照冷启动目标，确认输入未被改写、隐藏状态及 MTP 缓冲一致，重放与回滚结果一致。分别记录捕图前激活峰值和可用 KV 空间，不把两者差额当作热更新收益。",
+    "minimal_case": "缩例串联两层 HC 和 hc_head，分别用 1、257、4096 个 token 对比输入副本、输出及峰值分配量。再用原图模式做一次捕获、重放和回滚。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  }
+]

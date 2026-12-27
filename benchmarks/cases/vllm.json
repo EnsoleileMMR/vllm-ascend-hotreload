@@ -1,0 +1,228 @@
+[
+  {
+    "id": "vllm-67725",
+    "repo": "vllm-project/vllm",
+    "pr": 67725,
+    "url": "https://github.com/vllm-project/vllm/pull/67725",
+    "base": "c02ebf136ed70dd6d9cc7b8858d27f8660f418de",
+    "target": "b733542059641fa0d91727bb448ac425c1e947c2",
+    "diff_url": "https://github.com/vllm-project/vllm/commit/b733542059641fa0d91727bb448ac425c1e947c2.diff",
+    "files": [
+      "tests/kernels/core/test_fused_pre_fc_norms.py",
+      "tests/models/qwen4_exp/test_config.py",
+      "vllm/kernels/triton/fused_pre_fc_norms.py",
+      "vllm/models/qwen4_exp/nvidia/mtp.py"
+    ],
+    "symbols": [
+      "_fused_pre_fc_norms_split_kernel",
+      "fused_pre_fc_norms_split",
+      "Qwen4ExpMultiTokenPredictor.forward",
+      "test_fused_pre_fc_norms_split_correctness",
+      "test_qwen4_exp_mtp_returns_sample_and_multi_streams"
+    ],
+    "purpose": "减少 Qwen4Exp 投机推理中每个草稿步的归一化启动次数。",
+    "changes": [
+      "在已有 Triton 模块新增双输出 Kernel 和 Python 包装函数，复用 _gemma_rms_norm，按两路实际宽度分别分块。",
+      "NVIDIA MTP 的 forward 跨模块导入包装函数，将隐藏态归一化提前到第一个全连接层之前。一次启动产生两份连续输出，仍分别送入原来的全连接层。",
+      "新增 CUDA 数值与步幅测试。模型配置测试替换了融合调用，只能检查输出结构。"
+    ],
+    "levels": [
+      "L0",
+      "L1",
+      "L2"
+    ],
+    "dependencies": [
+      "forward → fused_pre_fc_norms_split → _fused_pre_fc_norms_split_kernel → _gemma_rms_norm",
+      "沿用两组权重和嵌入侧 epsilon。宽度、设备 PDL 能力和线程束数影响编译，已捕获的草稿图需更新。"
+    ],
+    "conditions": "Qwen4Exp NVIDIA MTP 路径。两路输入为末维连续的二维张量，权重连续。L2 仅在该路径进入图时需要。",
+    "resources": "核级验证可用单张 CUDA GPU、PyTorch 和 Triton。完整验证另需兼容模型权重与启用 MTP 的部署。",
+    "support": "联合计划可表达新增 Kernel、包装函数和跨模块导入，原始 NVIDIA 路径尚未复现。",
+    "gap": "live/joint.py 校验已修改的旧模块时要求它已加载。原服务可能未导入该归一化模块，且现有图捕获证据来自 NPU，无法证明 CUDA 草稿图执行了新核。",
+    "verification": "逐路对照 FP32 累加的 Gemma RMSNorm，检查形状、连续性和各精度容差。核对一次新核启动和两路全连接输入，图模式再对照新版冷启动的回放及回滚输出。",
+    "minimal_case": "等价简例可固定 129 个 token，宽度分别为 2560、10240，隐藏态隔行取样。在已有模块增加双输出核，从另一文件调用，验证旧的等宽拼接分支保持原样。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "vllm-56562",
+    "repo": "vllm-project/vllm",
+    "pr": 56562,
+    "url": "https://github.com/vllm-project/vllm/pull/56562",
+    "base": "2f59050eda23bccf530dbe924ce4877b25a031cc",
+    "target": "13e221f8308416564a446909c2fd4805c78fbb8a",
+    "diff_url": "https://github.com/vllm-project/vllm/commit/13e221f8308416564a446909c2fd4805c78fbb8a.diff",
+    "files": [
+      "tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py",
+      "vllm/v1/attention/backend.py",
+      "vllm/v1/attention/backends/mla/indexer.py",
+      "vllm/v1/attention/ops/metadata.py"
+    ],
+    "symbols": [
+      "CommonAttentionMetadata.token_to_req_indices",
+      "DeepseekV32IndexerMetadataBuilder.build",
+      "DeepseekV32IndexerMetadataBuilder._build_varlen_decode_indices",
+      "_token_request",
+      "_token_request_mapping_kernel",
+      "_indexer_decode_metadata_kernel",
+      "test_fused_indexer_decode_metadata",
+      "test_device_token_request_mapping"
+    ],
+    "purpose": "降低 DeepSeek V4.1 每步构造 token 请求映射与变长解码索引元数据的开销。",
+    "changes": [
+      "新增 metadata.py，两枚带 do_not_specialize 的 Triton Kernel 共享按设备端请求边界二分查找的辅助函数，两个 Python 入口在函数内导入。",
+      "映射核保留 CPU 侧总量，按设备边界写入原缓冲区并清零填充区。变长解码核合并序列长度、块表、请求索引及每请求长度的展开和填充。",
+      "删除旧的变长索引方法，非变长路径保留原处理。增加填充、零长度请求与设备边界变化后的 CUDA 图回放测试。"
+    ],
+    "levels": [
+      "L0",
+      "L1",
+      "L2"
+    ],
+    "dependencies": [
+      "CommonAttentionMetadata 和索引构造器分别启动两个核，修改共享的 _token_request 时两条内联调用链都需重编。",
+      "沿用映射缓存和解码缓冲区。块表列数参与特化，输入输出行步幅、容量及图内地址必须有效。"
+    ],
+    "conditions": "变长索引路径要求有解码请求、CUDA SM100 系列和 DeepGEMM。图回放时 CPU 与设备端的总量相同，各请求边界可不同。",
+    "resources": "单张 CUDA GPU 可验证映射和核级用例。命中完整变长分支还需相应硬件、DeepGEMM、兼容的稀疏模型及缓存。",
+    "support": "联合分析已有新增模块、局部导入和多核依赖机制，完整候选存在状态写入限制。",
+    "gap": "映射缓存赋值和构造器写缓冲区的方式均改变，managed/restart.py 的持久状态检查会拦截。还需证明短生命周期元数据对象可定位、旧缓存可安全失效且回放保留正确地址。",
+    "verification": "分别核对两个新核命中。逐项对照映射、长度、块表和填充索引，检查缓存地址及容量尾部。只改设备端边界后回放，回滚再检查非变长路径。",
+    "minimal_case": "等价简例使用请求长度 [0,2,6,0,4]、17 行填充和带行步幅的 65 列块表。捕图后反转设备端长度，保留 CPU 副本与总量，再核对两路结果。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "vllm-61451",
+    "repo": "vllm-project/vllm",
+    "pr": 61451,
+    "url": "https://github.com/vllm-project/vllm/pull/61451",
+    "base": "5bf3d9f6653e53485f0ca74149f958dc6cbd3b82",
+    "target": "663e5356404332d6c764180aef41cc07015cd34a",
+    "diff_url": "https://github.com/vllm-project/vllm/commit/663e5356404332d6c764180aef41cc07015cd34a.diff",
+    "files": [
+      "tests/v1/spec_decode/test_rejection_sampler_utils.py",
+      "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py"
+    ],
+    "symbols": [
+      "_is_bonus_logit",
+      "_compute_local_logits_stats_kernel",
+      "_compute_local_residual_mass_kernel",
+      "rejection_sample",
+      "test_adaptive_draft_lengths_match_and_bonus_oracle"
+    ],
+    "purpose": "在 V2 投机拒绝采样中跳过短草稿末行无用的全词表归约。",
+    "changes": [
+      "新增共享 JIT 辅助函数，根据下一行的请求内位置识别末行，批次末尾用掩码保护前瞻读取。",
+      "两个 Kernel 将原来的最大投机步数参数换成实际 logits 行数，rejection_sample 同步改两处实参。统计核跳过末行，残差核继续跳过首行。",
+      "增加变长草稿下混合贪心和随机采样、分块验证开关以及有无草稿 logits 的交叉测试。"
+    ],
+    "levels": [
+      "L0",
+      "L1"
+    ],
+    "dependencies": [
+      "rejection_sample → 两个局部归约核 → _is_bonus_logit。两个调用者均需重编并匹配新参数语义。",
+      "expanded_local_pos 与行数共同定义边界。残差核仅在开启分块验证并提供完整草稿 logits 时启动。"
+    ],
+    "conditions": "V2 GPU 拒绝采样，批内含短于最大投机步数的请求。此处按图外采样分类，若实测进入捕获范围还需 L2。",
+    "resources": "单张 CUDA GPU、PyTorch 和 Triton。核级测试用合成 logits 和固定种子，无需模型权重。",
+    "support": "与 managed/changes.py 的联合更新范围相符，可作为共享辅助函数、双核改参和包装函数同改的候选，未验证实机执行。",
+    "gap": "必须定位实际 Worker 引用，并用能触发两条分支的输入逐核验证。只命中统计核时不能确认残差核已切换，原始 GPU 路径也不能直接证明昇腾覆盖。",
+    "verification": "核对两个入口的编译与启动证据，按请求比较批量和逐条采样的有效 token 及长度，贪心结果对照目标 argmax。检查最后一行无越界并验证回滚。",
+    "minimal_case": "等价简例设最大草稿步数为 3，长度为 [3,1,0,2]，按实际行数分配输入。先只触发统计核，随后开启分块验证并传完整草稿 logits，使两核都执行。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "vllm-45840",
+    "repo": "vllm-project/vllm",
+    "pr": 45840,
+    "url": "https://github.com/vllm-project/vllm/pull/45840",
+    "base": "c88d3d4775c41793543e97f1609d3161a5689905",
+    "target": "6e919960af42f79d6811d84b2d4316212fcf59cb",
+    "diff_url": "https://github.com/vllm-project/vllm/commit/6e919960af42f79d6811d84b2d4316212fcf59cb.diff",
+    "files": [
+      "tests/v1/core/test_scheduler.py",
+      "vllm/v1/core/sched/output.py",
+      "vllm/v1/core/sched/scheduler.py"
+    ],
+    "symbols": [
+      "Scheduler.schedule",
+      "Scheduler._make_cached_request_data",
+      "Scheduler.prev_step_scheduled_req_ids",
+      "CachedRequestData.all_token_ids",
+      "test_cached_request_data_resumed_all_token_ids_mrv1_only"
+    ],
+    "purpose": "降低 V2 Model Runner 调度输出中请求历史复制和上一步请求集合维护的 CPU 成本。",
+    "changes": [
+      "V2 在原列表中追加恢复请求并清空恢复列表，以新请求格式传递历史，跳过更新上一步请求 ID 集合。",
+      "缓存请求仅在 V1 且上一步未调度时复制全部 token。最终差异没有按异步开关分流，也没有把历史截成仅输出 token。",
+      "修改缓存字段注释并新增 V1 与 V2 对照测试，构造器仅增加注释。"
+    ],
+    "levels": [
+      "L0"
+    ],
+    "dependencies": [
+      "EngineCore 的 Scheduler.schedule 与 _make_cached_request_data 需一起切换。",
+      "上一轮请求集合、恢复队列、NewRequestData 和 CachedRequestData 在调度器与 Worker 之间保持一致。"
+    ],
+    "conditions": "覆盖 V1、V2 两种 Model Runner 和中断后恢复的请求，保持部署原有异步与并行设置。",
+    "resources": "CPU 可构造调度器和请求验证输出。端到端还需对应版本的 EngineCore 与 Worker。",
+    "support": "可静态识别 Python 方法变化，当前托管源码发布限定 Worker，无法直接发布到 EngineCore 调度器。",
+    "gap": "managed/definition_plan.py 要求完整 Worker 作用域。还需在调度步边界切换两处方法、校验或恢复上一轮请求集合，并验证各 Worker 消费的消息。",
+    "verification": "对照独立新版检查 V2 恢复请求进入新请求列表且缓存历史为空，V1 保留完整历史。核对连续调度、抢占恢复及回滚后的 token，记录拷贝量与序列化大小。",
+    "minimal_case": "等价简例构造 8 个输入和 3 个输出 token 的请求，安排一次未调度后恢复。分别检查 V1、V2 的缓存数据和完整 schedule 输出，再运行下一步。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "vllm-48064",
+    "repo": "vllm-project/vllm",
+    "pr": 48064,
+    "url": "https://github.com/vllm-project/vllm/pull/48064",
+    "base": "b7b58d1eba73be5cceeb778212c02999e05c6f7c",
+    "target": "75fe92a3162a68d74581ec324f04684a752e3ad2",
+    "diff_url": "https://github.com/vllm-project/vllm/commit/75fe92a3162a68d74581ec324f04684a752e3ad2.diff",
+    "files": [
+      "vllm/compilation/passes/fusion/allreduce_rms_fusion.py",
+      "vllm/distributed/device_communicators/flashinfer_all_reduce.py"
+    ],
+    "symbols": [
+      "_view_nvfp4_scale_out_for_flashinfer",
+      "_view_flashinfer_nvfp4_scale_out_as_int32",
+      "call_trtllm_fused_allreduce_norm",
+      "AllReduceFusedRMSNormStaticQuantNVFP4Pattern.register",
+      "AllReduceFusedAddRMSNormStaticQuantNVFP4Pattern.register",
+      "get_fi_ar_quant_workspace",
+      "_fi_ar_quant_workspace"
+    ],
+    "purpose": "让 FlashInfer 的 AllReduce、RMSNorm 与量化融合可使用 MNNVL 通信后端。",
+    "changes": [
+      "量化工作区沿用后端选择逻辑，允许与同后端的普通工作区共享。自动模式仅在单机允许回退到 TRT-LLM，多机显式选用 TRT-LLM 时拒绝。",
+      "两个 NVFP4 图替换模式在调用前将打包的 int32 缩放缓冲区按 FP8 视图解释，返回时切回 int32。MNNVL 也使用 SWIZZLED_128x4 布局。"
+    ],
+    "levels": [
+      "L0",
+      "L2",
+      "L4"
+    ],
+    "dependencies": [
+      "torch.compile 融合规则及嵌套替换函数 → 已注册融合算子 → FlashInfer 通信后端。",
+      "TP 组、各 Rank 的设备与工作区尺寸、共享缓存别名和图引用的地址必须一致。沿用现有原生库和并行拓扑。"
+    ],
+    "conditions": "固定 TP 拓扑，启用 FlashInfer 融合与兼容量化。MNNVL 路径需支持相应通信能力，单机自动回退和多机限制需分别验证。",
+    "resources": "至少两个 TP Rank、兼容 CUDA GPU 与 FlashInfer、编译后端和通信工作区。跨节点验收还需多机互联。",
+    "support": "当前托管源码路径缺少编译融合规则和通信工作区的联合更新能力。",
+    "gap": "嵌套替换函数、条件定义和全局工作区缓存超出常规 Worker 方法更新范围。需跨 Rank 失效并重编原融合图，切换共享工作区，回滚时防止过早释放或重复回收。",
+    "verification": "检查每个 Rank 的融合图、工作区后端和共享关系，分别比对量化结果、残差与缩放因子字节。验证单机回退、多机非法后端拒绝及回滚后原图可用。",
+    "minimal_case": "等价简例使用固定双 Rank 和小型 NVFP4 输入，分别覆盖有无残差的两种融合。使普通工作区先初始化，检查量化路径复用、缩放视图往返和回滚后的资源归属。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  }
+]

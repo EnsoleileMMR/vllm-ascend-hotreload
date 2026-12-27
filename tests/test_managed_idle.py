@@ -18,6 +18,18 @@ def phase(uid, speed=100, lat=10):
 
 
 class Evidence(TestCase):
+    def test_tail_latency_must_be_reported_consistently(self):
+        a, b, c = (phase(label) for label in "abc")
+        for run in (a, b, c):
+            for row in run["rounds"]:
+                row.update(dict.fromkeys(idle.TAIL, 10))
+        for row in b["rounds"]:
+            row["latency_p99_ms"] = 20
+        self.assertEqual(idle.compare(a, b, c)["metrics"]["latency_p99_ms"]["verdict"], "REGRESSION")
+        del b["rounds"][0]["tpot_p99_ms"]
+        with self.assertRaises(ValueError):
+            idle.compare(a, b, c)
+
     def test_correct_and_regression(self):
         result = idle.compare(phase("a"), phase("b", 99, 10.1), phase("c"))
         self.assertEqual(result["verdict"], "WITHIN_TOLERANCE")
