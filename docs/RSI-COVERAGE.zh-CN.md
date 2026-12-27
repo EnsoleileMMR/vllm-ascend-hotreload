@@ -10,6 +10,12 @@ python -m benchmarks.rsi_coverage --context '{"task_id":"fusion-v2","device":"cp
 
 无参数时只统计 [vLLM](../benchmarks/cases/vllm.json) 和 [vLLM-Ascend](../benchmarks/cases/ascend.json) 案例库。案例说明与本次输入的实测结果分开。没有提供回执时，各阶段成功率未知，人工列出的层级、符号和支持说明不计入引擎识别率。
 
+### 在原始父提交上复现
+
+[vLLM-Ascend #26361](https://github.com/vllm-project/vllm-ascend/pull/26361) 在单机 950DT、Qwen4-35B-A3B、TP2 下验证。独立启动父提交，在隔离工作树应用完整差异，用 `git write-tree` 核对目标提交的树和四个文件的摘要。固定请求未命中，使用[指定 token 的工作负载](WORKLOAD.zh-CN.md)后每个 Worker 发射新版内核 4 次、旧版 0 次。更新 0.242 秒，暂停接单 10.631 秒，含验证与恢复的试验共 11.273 秒。吞吐差异无法判定。
+
+热试验只覆盖 4 个指定 token 的小批次。另在修复后的版本单独运行该 PR 的 15 个单卡测试，含 152064 列，全部通过。没有对旧版执行可能越界的大输入。案例库记录当次结果，离线统计仍需提供回执。若案例已固定 `target_snapshot`，输入的目标快照和引擎回执必须与该值一致。
+
 ### 在兼容基线上重放完整补丁
 
 若镜像已包含优化，可在隔离的源码副本里对原始补丁运行 `git apply --reverse --check`，人工审阅后反向应用，再从该副本独立启动。对服务新建的编辑区正向应用同一份补丁，核对所有文件的变更前后 SHA-256，再执行 `hr try --full`。不要对业务服务或共享安装目录做反向修改。

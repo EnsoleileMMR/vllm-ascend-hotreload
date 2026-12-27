@@ -467,6 +467,10 @@ class Controller:
             if not confirmed(workload, reply.get("engine", reply), action, state["topology"].get("dp", 1),
                              expected_output, benchmark):
                 code = "RECOVERY_REQUIRED"
+        elif code == want and benchmark and not isinstance(path, FrontendGroup):
+            from .evaluator import confirmed_group
+            if not confirmed_group(reply.get("benchmark"), benchmark, 1, single=True):
+                code = "RECOVERY_REQUIRED"
         if code == want and ref is not None:
             from .reference import confirmed
             if not confirmed(ref, reply.get("engine", reply).get("logprob", {}), action,

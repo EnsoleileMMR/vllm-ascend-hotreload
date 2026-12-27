@@ -215,6 +215,21 @@ class Coverage(TestCase):
         with self.assertRaisesRegex(ValueError, "invalid plan"):
             coverage.report([full])
 
+    def test_pinned_historical_snapshot_cannot_be_replaced_by_matching_filenames(self):
+        case = next(c for c in coverage.read(coverage.CASES / "ascend.json") if c["id"] == "ascend-26361")
+        item = trial()
+        prior = item["plan"]
+        source = dict(prior["source"], base_commit=case["base"])
+        source["files"] = [dict(path=p, base="a"*64, target="b"*64) for p in case["files"]]
+        source["snapshot"] = digest(dict(tree=source["base_tree"], files=source["files"]))
+        item["plan"] = Plan.create({**prior, "revision": 0}, prior["spec"], prior["runtime"], "L4", source).as_dict()
+        for row in (item["evidence"], item["evidence"]["restoration"]):
+            row["validation"]["snapshot"] = source["snapshot"]
+        row = record(item, case_id=case["id"], scope="full_pr", base=case["base"], target=case["target"],
+                     target_snapshot=source["snapshot"])
+        with self.assertRaisesRegex(ValueError, "full PR provenance mismatch"):
+            coverage.report([row])
+
     def test_compatible_patch_verifies_file_pairs_and_stays_separate_from_original_parent(self):
         case = next(c for c in coverage.read(coverage.CASES / "vllm.json") if c["id"] == "vllm-61640")
         compatible = case["compatible"]

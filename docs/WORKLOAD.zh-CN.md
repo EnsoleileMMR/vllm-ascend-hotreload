@@ -21,6 +21,7 @@ hr try --request-id sampling-v2 --workload batch.json --benchmark 3
 - 确定性贪心解码，忽略 EOS。可选 `logprobs` 为 0 到 32，或 `logprob_token_ids` 为 1 到 32 个不同的词表 ID，二选一。省略时只比较自定义批次的 token。原有固定 canary 和各 Worker 的 logits 对照仍执行。
 - 每个本地 DP 副本收到整批输入。源码定义更新在保留探针时先执行自定义批次，再移除探针验证和计时。候选与原版的输出、指定位置的分值和排名须一致。请求量越大，验证期间暂停接单的时间越长。预演 `hr reload --dry-run --workload batch.json` 只检查计划，实际输入限制以试跑为准。
 - `--benchmark 0` 仅验证。启用计时后，每阶段先预热一批，再重复指定次数。吞吐按整批生成 token 数除以最慢请求耗时计算，包含恢复执行，排除请求入队。TTFT 和 TPOT 取该批最慢值，首个响应合并多个 token 时无法报告 TTFT。单 token 请求没有 TPOT。计时只覆盖内部固定批次，不代表外部 HTTP 并发压测结果。
+- 只有候选吞吐量范围与前后两组基线完全分离、中位数差异超过前后基线漂移，且基线漂移不超过 5% 时，才可能判为提升或退化。每阶段少于 5 个样本时，差异还要超过 1%。完整回执中的 `min_effect_pct` 给出本轮阈值。这是筛选规则，不能替代独立复测。
 - `matches_before` 分开报告固定 canary 的 token、采样分值及排名、完整 logits。未计时的源码试跑在没有其他验证请求时复用刚刚移除探针后的结果，`reused_unwrapped=true`。回滚之后仍会重新推理。
 
 ## 与已有脚本配合

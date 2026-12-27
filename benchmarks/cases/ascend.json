@@ -324,5 +324,47 @@
     "update_s": null,
     "saved_s": null,
     "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-26361",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 26361,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/26361",
+    "base": "8e2fd12dfad3289bf3c50a3305564fa44c3fec8f",
+    "target": "ae81221391bf0fb24eba891c06b62ef672dc8087",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/ae81221391bf0fb24eba891c06b62ef672dc8087.diff",
+    "target_snapshot": "94c74ed37cf47cb7001c3ae595e49d14ca7df3b54ed33642738deeb3703391c6",
+    "files": [
+      "release_notes/fragments/26361.yaml",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fill_logprob_token_ids_kernel.py",
+      "vllm_ascend/ops/triton/docs/fill_logprob_token_ids.md",
+      "vllm_ascend/ops/triton/sample/fill_logprob_token_idx.py"
+    ],
+    "symbols": [
+      "_fill_logprob_token_ids_kernel",
+      "fill_logprob_token_ids"
+    ],
+    "purpose": "按实际候选数遍历请求的 token，消除多余循环，修复部分平台上掩码写入的边界问题。",
+    "changes": [
+      "将自定义候选和默认 top-k 两条路径的循环、加载和写入分开，每条路径限制实际列数。",
+      "同步修改算子文档、发布说明和覆盖短行及大词表的单卡测试。"
+    ],
+    "levels": [
+      "L0",
+      "L1"
+    ],
+    "dependencies": [
+      "V2 采样器 → 平台 compute_topk_scores → 跨文件 fill_logprob_token_ids → Triton 设备内核。",
+      "平台分发引用需要和调用模块使用同一内核。手工选定 token 的生成批次才会到达这条分支。"
+    ],
+    "conditions": "启用 V2 采样并传入 logprob_token_ids。热试验使用 950DT、4 个有效候选、每条生成 4 个 token，避开旧版在部分设备上有风险的形状。",
+    "resources": "支持对应 Triton 的 Ascend 设备、兼容的 vLLM 与 Torch-NPU。热试验使用单机两张 950DT。",
+    "support": "已支持模块间导入、平台分发器、启动函数定位和指定 token 的输入。以原提交及逐 Rank 执行回执确定是否通过。",
+    "gap": "热试验仅覆盖小批量对齐输入。另在 950DT 单卡对目标版本运行原 PR 的 15 个算子测试并通过，包含 4097 和 152064 列。没有验证其他芯片，也没有在旧实现上构造越界条件。",
+    "verification": "按父提交启动，核对完整 Git 树、四文件快照及每卡新旧内核发射，用独立生成概率参考检查结果并回滚。新版的额外边界测试只对修复后的内核运行。",
+    "minimal_case": "用原始四文件补丁，两条固定提示和 4 个指定 token。先验证默认 canary 未命中，再用定制负载触发被更新的分支。",
+    "update_s": 0.24204,
+    "saved_s": null,
+    "status": "verified_on_tp2"
   }
 ]

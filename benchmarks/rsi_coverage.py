@@ -158,6 +158,13 @@ def _stages(row, receipt, plan, source, engine):
         return
 
     evidence = receipt["evidence"]
+    # Preserve the original receipt. Older screening runs are regraded
+    # with the current noise guard after reproducing the reported verdict.
+    measurement = engine.get("benchmark")
+    if measurement and "min_effect_pct" not in measurement and "before" in measurement:
+        phases = [measurement[k] for k in ("before", "candidate", "restored")]
+        if evaluate(*phases, legacy=True) == measurement:
+            engine = {**engine, "benchmark": evaluate(*phases)}
     rid = receipt["request_id"]
     if not (rid and receipt.get("session") and rid == evidence["request_id"] == engine["request_id"]
             and code == evidence["code"] == engine["code"] and plan["instance"] == evidence["instance"]
@@ -274,6 +281,7 @@ def _task(meta, receipt, cases, prior):
                 not row["recognized"] or source.get("scope") != "complete_worktree"
                 or source["base_commit"] != case["base"] or source["excluded_files"] != 0
                 or meta["target_snapshot"] != source["snapshot"]
+                or case.get("target_snapshot", source["snapshot"]) != source["snapshot"]
                 or sorted(f["path"] for f in source["files"]) != sorted(case["files"]))):
             raise ValueError("full PR provenance mismatch")
     elif row["scope"] == "compatible_patch":
