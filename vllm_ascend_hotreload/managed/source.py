@@ -55,6 +55,28 @@ def _read_functions(text):
     return functions, _tree_hash(tree)
 
 
+def dispatch_declarations(tree):
+    """Return the saved implementation references, never fake or schema implementations."""
+    if not any(isinstance(s, ast.ImportFrom) and not s.level and s.module == "vllm.utils.torch_utils"
+               and any(k.name == "direct_register_custom_op" and not k.asname for k in s.names)
+               for s in tree.body):
+        return {}
+    result = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            continue
+        call = stmt.value
+        if not isinstance(call.func, ast.Name) or call.func.id != "direct_register_custom_op" or call.args:
+            continue
+        kw = {item.arg: item.value for item in call.keywords}
+        op = getattr(kw.get("op_name"), "value", None)
+        if (None not in kw and "target_lib" not in kw and isinstance(kw.get("fake_impl"), ast.Name)
+                and isinstance(kw.get("op_func"), ast.Name) and type(op) is str and op.isidentifier()
+                and getattr(kw.get("dispatch_key"), "value", None) == "PrivateUse1"):
+            result[kw["op_func"]] = "vllm::" + op
+    return result
+
+
 def plain_jit(node):
     """Allow the exact decorator forms on the registered Ascend launchers."""
     if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:

@@ -16,6 +16,7 @@ class Target:
     in_model: bool
     # Only used for definition edits behind an overriding super() dispatcher.
     delegates: tuple = ()
+    dispatch: str = ""
 
     def base_method(self):
         chain = iter(self.delegates)

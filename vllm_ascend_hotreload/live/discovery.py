@@ -8,13 +8,14 @@ from collections import Counter, deque
 from dataclasses import replace
 from functools import partial
 import os
+from pathlib import Path
 import sys
 import types
 
 from .family import definition_path, local_targets
 from .sites import Target
 from ..managed.planner import digest
-from ..managed.source import _definition, _installed_node, matches
+from ..managed.source import _definition, _installed_node, dispatch_declarations, matches
 
 _PACKAGES = ("vllm.", "vllm_ascend.")
 # Bound traversal by the size of the host object graph, independent of tensor size.
@@ -221,6 +222,31 @@ class Inventory:
         return sites, issues, sorted(set(refs))
 
 
+def _host_dispatch_state(index, dispatch):
+    """A shared NPU runtime can be initialized just by loading platform plugins."""
+    npu = getattr(sys.modules.get("torch"), "npu", None)
+    if not callable(getattr(npu, "is_initialized", None)):
+        return {}
+    name = dispatch.split("::", 1)[1].partition("(")[0]
+    for cls in {type(obj) for obj in index.owners.values()}:
+        for base in type.__getattribute__(cls, "__mro__"):
+            for raw in vars(base).values():
+                fn = _function(raw)
+                if fn and name in fn.__code__.co_names:
+                    return {"operator_user": True}
+    if npu.is_initialized() is False:
+        return {"device_uninitialized": True}
+    try:
+        width = npu.device_count()
+        if type(width) is int and width > 0:
+            allocated = [npu.memory_allocated(i) for i in range(width)]
+            return {"device_uninitialized": False,
+                    "no_device_tensors": all(type(v) is int and v == 0 for v in allocated)}
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        pass
+    return {}
+
+
 def process(role, identity, roots, *, resolved=None):
     """A loaded module is evidence of import, not evidence of an active receiver."""
     module, name = identity["module"], identity["qualname"]
@@ -233,6 +259,11 @@ def process(role, identity, roots, *, resolved=None):
     info.update(receivers=sorted(sites)[:128], references=refs[:64])
     if "." not in name and _function(vars(mod).get(name)) is not None:
         info["module_function"] = True
+        if (role in ("api", "engine") and not sites and not refs
+                and matches(vars(mod)[name], identity)):
+            dispatch = _dispatcher(mod, name)
+            if dispatch:
+                info.update(dispatcher=dispatch, **_host_dispatch_state(index, dispatch))
     if index.truncated or issues or len(sites) > 128 or len(refs) > 64:
         info["incomplete"] = True
         info["diagnostics"] = (issues + ([{"reason": "DISCOVERY_LIMIT"}] if index.truncated else []))[:4]
@@ -251,10 +282,40 @@ def process(role, identity, roots, *, resolved=None):
 
 def _evidence(sites, references):
     # Private per-process guard. No object addresses leave the Worker.
-    rows = [(key, t.in_model, id(t.owner), id(_definition(t.method)), id(_definition(t.method).__code__),
+    rows = [(key, t.in_model, t.dispatch, id(t.owner), id(_definition(t.method)), id(_definition(t.method).__code__),
              [[id(cls), id(fn), id(code)] for cls, fn, code in t.delegates])
             for key, t in sorted(sites.items())]
     return digest([os.getpid(), rows, references])
+
+
+def _dispatcher(module, name):
+    """Prove a direct, separately dispatched implementation, not the fake or an inlined caller."""
+    utils = sys.modules.get("vllm.utils.torch_utils")
+    register = vars(module).get("direct_register_custom_op")
+    if not register or not utils or vars(utils).get("direct_register_custom_op") is not register:
+        return
+    try:
+        tree = ast.parse(Path(vars(module)["__file__"]).read_bytes())
+        refs = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)]
+        if len(refs) != 1:
+            return
+        symbol = dispatch_declarations(tree).get(refs[0])
+        if not symbol:
+            return
+        fn = vars(module)[name]
+        for key, mod in tuple(sys.modules.items()):
+            if (mod is not module and key.startswith(_PACKAGES) and isinstance(mod, types.ModuleType)
+                    and any(obj is fn for obj in tuple(vars(mod).values()))):
+                return
+        # No registration or mutation here. Keep the existing schema, fake
+        # implementation and compiled call site, then require real capture hits.
+        c = sys.modules["torch"]._C
+        if c._dispatch_has_kernel_for_dispatch_key(symbol, "PrivateUse1"):
+            schema = str(c._dispatch_find_schema_or_throw(symbol, "").schema())
+            if schema.startswith(symbol + "("):
+                return schema
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, SyntaxError, RuntimeError):
+        return
 
 
 def discover_definition(runner, identity, checkout=None, *, worker=None, compiled=False, graphs=False, index=None):
@@ -297,14 +358,23 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
                 issues.append({"site": label, "reason": "DETACHED_REFERENCE"})
     if not issues:
         impact = dependencies(index, identity, sites, references)
+        required = impact.pop("dispatcher_required", None)
+        dispatch = None
+        if "." not in qualname and not impact and not references:
+            dispatch = _dispatcher(mod, qualname)
+            if dispatch:
+                info["dispatcher"] = dispatch
+                impact["graph"] = [dispatch.partition("(")[0], qualname]
+        if required and (not dispatch or required != [dispatch.partition("(")[0]]):
+            issues.append({"reason": "DISPATCHER_DEPENDENCY"})
         if "startup" in impact:
             issues.append({"reason": "INITIALIZER_DEPENDENCY", "chain": impact["startup"]})
         if "." not in qualname and not (impact.keys() & {"graph", "step"} or references):
             issues.append({"reason": "NO_RUNTIME_REFERENCE"})
         graph = "graph" in impact or any(t.in_model for t in sites.values())
         if graph:
-            sites = {key: replace(t, in_model=True) for key, t in sites.items()}
-        if compiled and graph:
+            sites = {key: replace(t, in_model=True, dispatch=dispatch or "") for key, t in sites.items()}
+        if compiled and graph and not dispatch:
             issues.append({"reason": "COMPILED_DEPENDENCY"})
         elif (compiled or graphs) and not graph and "step" not in impact:
             issues.append({"reason": "UNKNOWN_GRAPH_SCOPE"})

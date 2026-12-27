@@ -6,7 +6,7 @@ and source versions. They cannot authenticate files provided by another party.
 from ..live.transaction import _digest as score_digest
 from .ipc import MAX_OUT, decode
 from .planner import Rejected, digest
-from .restart_reference import confirmed, verified
+from .restart_reference import _coverage, capture_ok, confirmed, verified
 
 
 def _require(condition, message):
@@ -37,10 +37,6 @@ def _positive(value):
     return type(value) is int and value > 0
 
 
-def _coverage(counts, shapes):
-    return isinstance(counts, dict) and set(counts) == shapes and all(map(_positive, counts.values()))
-
-
 def _wave(data, shapes, count):
     steps = data["steps"]
     _require(len(steps) == len(data["replay"]) == count
@@ -48,18 +44,6 @@ def _wave(data, shapes, count):
              and [score_digest(s) for s in steps] == data["logits"]
              and all(_coverage(row, shapes) for row in data["replay"]),
              "logit steps or per-rank graph replays are incomplete")
-
-
-def _capture(worker, targets, shapes, capture):
-    stats = worker["active"]["stats"]
-    by_site = stats["member_captures"]
-    recorded = worker["recordings"]
-    _require(shapes and capture and capture <= set(targets) and len(by_site) == len(targets)
-             and all(type(n) is int and 0 <= n <= calls and (n >= len(shapes) if key in capture else n == 0)
-                     for n, key, calls in zip(by_site, targets, stats["member_calls"]))
-             and _positive(worker["capture_hits"]) and _coverage(recorded, shapes)
-             and sum(recorded.values()) <= min(worker["capture_hits"], stats["capture_calls"])
-             and sum(by_site) == stats["capture_calls"], "incomplete capture at a receiver or graph shape")
 
 
 def _execution(meta, plan, trial, live, undo):
@@ -100,7 +84,7 @@ def _execution(meta, plan, trial, live, undo):
             if active and inner["recapture"]:
                 targets = plan["spec"]["targets"]
                 capture = set(inner.get("capture_targets", [s for s in targets if s.startswith("model.")]))
-                _capture(row, targets, shapes, capture)
+                _require(capture_ok(row, targets, shapes, capture), "incomplete capture at a receiver or graph shape")
             if previous:
                 prior = previous[i]
                 # Additional completed or rejected trials may precede publication.

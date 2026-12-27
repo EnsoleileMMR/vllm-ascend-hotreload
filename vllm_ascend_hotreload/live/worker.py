@@ -146,6 +146,7 @@ class Participant:
         site, kind, variant = spec["site"], spec["kind"], spec["variant"]
         signed = packages.signed(variant)
         targets = ()
+        dispatched = False
         if "targets" in spec:
             validate_family(spec)
             if not self.managed or self.graphs.breakable:
@@ -158,6 +159,7 @@ class Participant:
                 if resolved is not None:
                     resolved.update(live)
                 scopes = [entry.in_model for entry in live.values()]
+                dispatched = any(scopes) and all(t.dispatch for t in live.values() if t.in_model)
             else:
                 live = discover(self.runner)
                 scopes = [self._owner(key, live).in_model for key in targets]
@@ -186,7 +188,7 @@ class Participant:
             if kind == "native" and (grant.abi in hc_native.KINDS) != (site == hc_native.SITE):
                 raise ValueError("wrong approved native ABI for site")
         result = classify(kind, site, variant, in_model=in_model, graphs=self.graphs.plan,
-                          compiled=self.compiled)
+                          compiled=self.compiled, dispatched=dispatched)
         if targets:
             result = replace(result, targets=targets)
             if site.startswith("definitions."):

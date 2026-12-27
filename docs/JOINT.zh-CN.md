@@ -65,6 +65,16 @@ hr rollback --target exp
 
 在线归约会改变浮点运算顺序。此次 TP2 简化复验中，完整 logits 一致，返回的概率摘要与旧版有差别。默认校验拒绝了更新并恢复旧版本。用同一快照独立启动的新版两次均得到候选摘要。只有经过审核的独立参考才能用于批准这种差异。
 
+## 编译图中的独立算子
+
+有些编译图保留了形如 `torch.ops.vllm.unquantized_gemm(...)` 的独立调用。若改变的是注册给该调用的 Python 函数体，设备实现可原地切换，已有 ACLGraph 则需要重新捕获。编辑源码后直接运行 `hr reload --dry-run` 和 `hr try --full`。保持模型原有的编译与捕图配置。
+
+1. 看 `plan.source.definitions[].processes`。Worker 应报告相同的 `dispatcher` 签名。API Server 和 EngineCore 即使导入了同一模块，也只有在与 Worker 的进程分离、签名吻合、未发现额外调用引用、设备尚未初始化或 Torch-NPU 分配器报告所有可见设备占用均为零的情况下才视为只持有注册。此检查不覆盖第三方分配器和任意动态调用。
+2. 看 `plan.runtime.actions` 的 `verify_dispatch_schema` 和 `recapture_plan`。要求已加载的 vLLM 直接注册函数、明确的 `PrivateUse1` 设备实现、独立的 fake 实现，以及不变的签名。工具保留调度注册和编译调用点，按需替换 Python 与 Triton 实现。直接内联到编译图的修改、注册方式或签名改变仍需要其他路线。
+3. 看 `evidence.workers[].recordings` 和 `graph.replays`，确认每个形状都在实际捕图期间进入了新实现，并在移除探针之后回放。修改 Triton 时还要检查 `active.stats.joint.recordings` 和旧核调用数。任何一项缺失都不能算完整命中。
+
+在 950DT、Qwen4-35B-A3B、TP2、AOT 编译和 `FULL_DECODE_ONLY` 下，GEMM 的无偏置路径修改每卡每形状录制 241 次。修改 HC 调用方的分块和 Triton 内核时，每卡每形状录制 80 次。形状为 1、2、4、8。两轮都完成试跑、发布和撤销，8 个外部位置的分值一致。仅在形状 1 捕图时加入数值偏差，生成 token 相同而完整 logits 改变，试跑拒绝更新并恢复。实验使用原有的 `TASK_QUEUE_ENABLE=0`，插件不会替用户更改该值。其他设备队列模式的重捕尚未验证。
+
 ## 支持边界
 
 可组合处理普通 Python 函数体、辅助函数的增删与部分签名变化、顶层导入、新的叶子模块、`@triton.jit` 和带 `do_not_specialize` 的声明。Qwen4 TP2 的图外输入准备路径已验证过双核融合、单核拆分、共享内联函数和跨文件调用。该模式要求有可验证的运行时入口。新的模块不能包含未知初始化副作用。不能证明旧引用已退出、存在未知编译依赖、改变持久化状态或删除整个模块时，保留原版本并报告阻塞。

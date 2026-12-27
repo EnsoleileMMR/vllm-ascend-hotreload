@@ -491,6 +491,13 @@ class LiveScheduler(Scheduler):
             self.assertTrue(row["active"]["stats"]["sealed"])
             self.assertEqual(row["graph"]["rebuilds"], 1)
         self.assertTrue(all(r.participant.graphs.rebuilds == 2 for r in self.client.workers))
+        for field in ("recordings", "capture_hits"):
+            changed = deepcopy(trial["evidence"])
+            changed["workers"][0][field] = {} if field == "recordings" else 0
+            self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
+        changed = deepcopy(trial["evidence"])
+        changed["restoration"]["workers"][1]["graph"]["replays"]["2"] = 0
+        self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
 
     async def test_audit_rechecks_graphs_score_steps_and_both_recoveries(self):
         from vllm_ascend_hotreload.managed.planner import Rejected

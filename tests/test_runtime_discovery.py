@@ -102,6 +102,106 @@ class Report(unittest.TestCase):
         factory = source.method_factory(self.identity, self.edit.source)
         return Definitions(plan, sites, dict.fromkeys(keys, factory))
 
+    def test_direct_dispatch_is_distinct_from_inlined_and_fake_functions(self):
+        from vllm_ascend_hotreload.live.plan import classify
+        registry = {}
+        utils = sys.modules["vllm.utils.torch_utils"] = types.ModuleType("vllm.utils.torch_utils")
+        utils.direct_register_custom_op = lambda **kw: registry.update(kw)
+        schema = "vllm::compute(Tensor x) -> Tensor"
+        c = sys.modules["torch"]._C = types.SimpleNamespace(
+            _dispatch_has_kernel_for_dispatch_key=lambda name, key: (name, key) == ("vllm::compute", "PrivateUse1"),
+            _dispatch_find_schema_or_throw=lambda *args: types.SimpleNamespace(schema=lambda: schema))
+        before = BASE + """
+from vllm.utils.torch_utils import direct_register_custom_op
+def run(x):
+    return x + 5
+def fake(x):
+    return x
+direct_register_custom_op(op_name="compute", op_func=run, fake_impl=fake, dispatch_key="PrivateUse1")
+"""
+        self.load(before, before.replace("x + 5", "x + 9"))
+        sites, row = self.lookup(compiled=True, graphs=True)
+        self.assertEqual(row["process"]["dispatcher"], schema)
+        target, = sites.values()
+        self.assertTrue(target.in_model)
+        self.assertEqual(target.dispatch, schema)
+        expected = {"dispatcher_required": ["vllm::different"]}
+        with patch.dict(self.identity, dependencies=expected):
+            self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
+        self.npu.is_initialized = lambda: False
+        cpu = discovery.process("engine", self.identity, [])
+        self.assertTrue(cpu["module_function"] and cpu["device_uninitialized"])
+        self.assertTrue(definition_plan._foreign_dependency([cpu, row["process"]], "worker"))
+        cpu["pid"] += 1
+        self.assertFalse(definition_plan._foreign_dependency([cpu, row["process"]], "worker"))
+        for diff in ({"device_uninitialized": False}, {"dispatcher": "other"},
+                     {"references": ["some.alias"]}, {"incomplete": True}):
+            self.assertTrue(definition_plan._foreign_dependency([{**cpu, **diff}, row["process"]], "worker"))
+        self.assertTrue(definition_plan._foreign_dependency([cpu, row["process"], {"role": "worker"}], "worker"))
+        self.npu.is_initialized = lambda: True
+        self.npu.device_count = lambda: 2
+        self.npu.memory_allocated = lambda i: 0
+        host = discovery.process("api", self.identity, [])
+        host["pid"] += 2
+        self.assertFalse(definition_plan._foreign_dependency([host, row["process"]], "worker"))
+        self.npu.memory_allocated = lambda i: i * 32
+        self.assertFalse(discovery.process("api", self.identity, [])["no_device_tensors"])
+
+        class Caller:
+            def call(self):
+                return self.compute()
+
+        host = discovery.process("api", self.identity, [("client", Caller())])
+        self.assertTrue(host["operator_user"])
+        plan = classify("python", "definitions.test", "v", in_model=True, graphs=True,
+                        compiled=True, dispatched=bool(target.dispatch))
+        self.assertTrue(plan.recapture)
+        self.assertEqual(plan.levels, ("L0", "L2"))
+        op = registry["op_func"]
+        self.npu.is_current_stream_capturing = lambda: True
+        change = self.change(sites)
+        change.install()
+        self.assertEqual(op(4), 13)
+        self.assertEqual(change.capture_calls, 1)
+        change.seal()
+        self.assertEqual(op(4), 13)
+        change.restore()
+        self.assertEqual(op(4), 9)
+        with patch.object(c, "_dispatch_has_kernel_for_dispatch_key", return_value=False):
+            self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
+        other = types.ModuleType("vllm.another")
+        other.func = op
+        with patch.dict(sys.modules, {"vllm.another": other}):
+            self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
+        self.assertIsNone(discovery._dispatcher(self.module, "fake"))
+        before += "\ndef direct(x):\n    return run(x)\n"
+        self.load(before, before.replace("x + 5", "x + 9"))
+        self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
+
+    def test_mixed_kernel_registration_is_a_saved_callback_not_a_startup_call(self):
+        from vllm_ascend_hotreload.managed.changes import analyze_group
+        before = """import triton
+from vllm.utils.torch_utils import direct_register_custom_op
+@triton.jit
+def kernel(x):
+    x[0] += 3
+def run(x):
+    kernel[(1,)](x)
+    return x
+def fake(x):
+    return x
+direct_register_custom_op(op_name="compute", op_func=run, fake_impl=fake, dispatch_key="PrivateUse1")
+"""
+        after = before.replace("+= 3", "+= 4")
+        (edit,), bundle = analyze_group(snapshot(before, after))
+        self.assertEqual(edit[1]["dependencies"], {"dispatcher_required": ["vllm::compute"]})
+        self.assertEqual(bundle["launches"], [NAME + ".kernel"])
+        for extra in ("run([])", "OTHER = run", "def boot(x=run([])): pass"):
+            with self.assertRaises(restart.NeedsRebuild):
+                analyze_group(snapshot(before + extra, after + extra))
+        with self.assertRaises(restart.NeedsRebuild):
+            analyze_group(snapshot(before, after.replace("def run(x)", "def run(x, b=3)")))
+
     def test_arbitrary_helper_cached_callback_and_unwrapped_restore(self):
         self.load()
         sites, row = self.lookup(graphs=True)

@@ -6,6 +6,26 @@ from .restart import NeedsRebuild, analyze, freeze
 from .source_plan import _ForwardGroup
 
 
+def _foreign_dependency(processes, role):
+    # Importing a registration in the HTTP and scheduler processes does not
+    # dispatch it. Exempt only the exact same PrivateUse1 registration when
+    # there is no device allocation or operator user in the host process.
+    boundaries = {p.get("dispatcher") for p in processes if p["role"] == "worker"}
+    workers = {p.get("pid") for p in processes if p["role"] == "worker"}
+    for p in processes:
+        if p["role"] == role:
+            continue
+        if p.get("receivers") or p.get("references") or p.get("incomplete") or p.get("operator_user"):
+            return True
+        if p.get("module_function") and not (
+                role == "worker" and p["role"] in ("api", "engine")
+                and (p.get("device_uninitialized") is True or p.get("no_device_tensors") is True)
+                and p.get("pid") and p["pid"] not in workers
+                and p.get("dispatcher") and boundaries == {p["dispatcher"]}):
+            return True
+    return False
+
+
 async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None):
     from ..live.family import definition_site
     if workspace is None:
@@ -112,8 +132,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             raise error
         owners.add(role)
         prefixes = ("engine.scheduler.",) if role == "engine" else ("model.", "runner.", "worker.")
-        foreign = any(p["role"] != role and (p.get("receivers") or p["references"]
-                      or p.get("module_function") or p.get("incomplete")) for p in processes)
+        foreign = _foreign_dependency(processes, role)
         if foreign or not paths or not all(p.startswith(prefixes) for p in paths):
             blocked.append({"path": edit.path, "symbol": edit.qualname, "code": "NO_COMPLETE_WORKER_SCOPE",
                             "diagnostics": ([{"reason": "NON_WORKER_DEPENDENCY"}] if foreign else [])

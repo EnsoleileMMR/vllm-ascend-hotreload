@@ -11,7 +11,7 @@ from importlib.util import resolve_name
 from .planner import Rejected
 from .restart import (NeedsRebuild, _GRAPH, _STARTUP, _STEP, _methods,
                       _startup_edges, _state_writes, call_paths)
-from .source import _definition_edit, _tree_hash, _validate_method, plain_jit
+from .source import _definition_edit, _tree_hash, _validate_method, dispatch_declarations, plain_jit
 
 
 @dataclass
@@ -120,7 +120,7 @@ def _kind(fn):
     return "python"
 
 
-def _names(module, key, statements, universe):
+def _names(module, key, statements, universe, *, saved=()):
     """Resolve direct globals, imported helpers, self methods and launch syntax."""
     refs, launches = set(), set()
     statements = list(statements)
@@ -139,6 +139,8 @@ def _names(module, key, statements, universe):
             if parent:
                 return ".".join(x for x in (parent, field, expr.attr) if x)
     for part in (child for stmt in statements for child in ast.walk(stmt)):
+        if part in saved:
+            continue
         if isinstance(part, (ast.Name, ast.Attribute)) and isinstance(part.ctx, ast.Load):
             ref = target(part)
             if ref in universe:
@@ -153,7 +155,7 @@ def _names(module, key, statements, universe):
 
 
 def _edges(modules, universe):
-    refs, launches, early = {}, set(), set()
+    refs, launches, early, registered = {}, set(), set(), {}
     for mod in modules.values():
         for key, (parent, field) in mod.imports.items():
             origin = parent + "." + field if field else parent
@@ -166,10 +168,12 @@ def _edges(modules, universe):
             launches.update(calls)
         from .restart import _eager_expressions
         eager = [stmt for stmt in mod.tree.body if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))]
-        startup, _ = _names(mod, "", _eager_expressions(eager), universe)
+        saved = dispatch_declarations(mod.tree)
+        registered.update((mod.name + "." + node.id, op) for node, op in saved.items())
+        startup, _ = _names(mod, "", _eager_expressions(eager), universe, saved=saved)
         early.update(startup)
         early.update(mod.name + "." + k for k in call_paths(_startup_edges(mod.tree), _STARTUP))
-    return refs, launches, early
+    return refs, launches, early, registered
 
 
 def _closure(edges, keys):
@@ -289,8 +293,10 @@ def _group(snapshot):
             raise Rejected("STRUCTURAL_CHANGE", "module or class initialization changed in " + row.path)
         files[a.name], old[a.name], new[a.name] = row, a, b
     owners = {**_owners(old), **_owners(new)}
-    before, _, init_a = _edges(old, owners)
-    after, launches, init_b = _edges(new, owners)
+    before, _, init_a, registered = _edges(old, owners)
+    after, launches, init_b, new_registrations = _edges(new, owners)
+    if registered != new_registrations:
+        raise Rejected("DISPATCHER_DEPENDENCY", "custom operator registrations changed")
     startup = _closure(before, init_a) | _closure(after, init_b)
     changes, binds, roots, kinds, parameters = {}, {}, set(), {}, {}
     for full, (module, key) in sorted(owners.items()):
@@ -362,6 +368,8 @@ def _group(snapshot):
         raise Rejected("NO_LAUNCHER" if not roots else "RECEIVER_BUDGET", "no complete Python entry scope")
     if (touched | roots) & startup:
         raise Rejected("INITIALIZER_DEPENDENCY", sorted((touched | roots) & startup)[0])
+    if touched & registered.keys():
+        raise Rejected("DISPATCHER_DEPENDENCY", "registered implementation must retain the same call interface")
     covered = _closure(after, roots) | _closure(before, roots)
     if set(changes) - covered:
         raise Rejected("UNREACHED_DEFINITION", sorted(set(changes) - covered)[0])
@@ -395,6 +403,8 @@ def _group(snapshot):
                 if key in paths:
                     break
             info = {label: paths[key]} if key in paths else {}
+            if name in registered:
+                info["dispatcher_required"] = [registered[name]]
             entries.append((edit, {**row.manifest(), "dependencies": info}))
         else:
             if fn:

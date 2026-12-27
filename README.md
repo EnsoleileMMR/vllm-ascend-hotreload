@@ -26,7 +26,7 @@ hr rollback
 - `hr try` 检查整份改动，试跑后恢复基线，默认每阶段测 3 次。只验证功能用 `--benchmark 0`。使用配对验证或已批准的冷启动参考时，默认只验证。返回 `TRIAL_RESTORED` 表示已恢复，性能结论看 `performance.verdict`。
 - `hr reload --dry-run` 只生成计划，查看修改的符号、涉及的进程数、执行层级和重捕图需求。用 `--spec FILE` 或 `--spec -` 代替源码差异可指定已有算子变体或调度参数，同样支持 `hr try`。
 - `hr reload --trial exp-01` 仅应用该轮通过验证的版本。若要限定性能提升，加 `--require-gain`。直接运行 `hr reload` 会验证并应用当前差异。
-- `hr rollback` 撤销最近一次运行时更新，保留磁盘上的编辑。普通 Worker 函数体可以连续发布，下一版须保留上一版的全部目标，且不涉及重捕、联合声明或冷启动授权。
+- `hr rollback` 撤销最近一次运行时更新，保留磁盘上的编辑。普通函数体可以连续发布。保留 Python 和 Triton 的联合修改后，若模块、入口、引用关系和进程角色保持一致，也可[继续调优并逐层撤销](docs/JOINT.zh-CN.md#在已保留的版本上继续调优)。重捕图或冷启动授权的版本仍需先回滚。
 
 命令默认输出单行 JSON，可加 `--full` 查完整证据。Agent 可以将成功试跑的 `apply` 数组、正式更新的 `undo` 数组直接作为下一次进程的参数，二者绑定原目标、会话和版本。不要拼接 shell 字符串。多个本地服务用 `--target NAME`，对应启动时的 `--name NAME`。重试时复用同一 `--session` 和 `--request-id`，换实验用新 ID。重放的历史结果以 `current_revision` 为现状。一次只对一个本地控制器操作。
 
@@ -40,6 +40,7 @@ hr rollback
 | EngineCore 调度器方法 | 在同一编辑区修改调度逻辑，运行 `hr try` | 检查 `coverage.hit_engines`、`coverage.engines` 和 `canary_match`。Worker 参与验证 |
 | 调度器与 Worker 联合改动 | 保存两侧的修改，一次执行 `hr try` | [完整事务](docs/JOINT.zh-CN.md)同时核对两侧的目标、版本和命中，失败时整组恢复 |
 | Python 调用方与 Triton 算子联合修改 | 同一编辑区中新增、替换或拆分算子，运行 `hr try` | 联合路径看 `changes`、`coverage.launches` 和 `retired_calls`。已有适配的单 JIT 路径看 `rebuilt_chain` |
+| 编译图中由 PyTorch 调度的独立算子 | 保持注册和调用接口不变，修改设备实现及其内核，运行 `hr try --full` | [检查设备实现边界和各形状的录制与回放](docs/JOINT.zh-CN.md#编译图中的独立算子) |
 | 受信任的 HC 算子 | 按下方步骤编译，运行 `hr try --spec "$BUILDS/hc512.json"` | 对照 `artifact.sha256`、`coverage` 和 `canary_match` |
 | 调度上限 | `echo '{"settings":{"max_num_seqs":7}}' \| hr try --benchmark 0 --spec -` | 看 `observed` 中各 EngineCore 的峰值。输出变化时检查 `limit_difference` 和 `baseline_restored` |
 
@@ -130,7 +131,7 @@ rsi=(ascend-hotreload --url http://127.0.0.1:8000 --token-file "$RSI_LIVE_TOKEN_
 |---|---|---|
 | L0 | 更新 API 输入输出处理器、调度步骤的检查逻辑、Worker 采样和 Eager 下的模块方法 | 运行时发现唯一对象。无法追踪任意外部闭包和提前保存的绑定方法 |
 | L1 | 预编译候选、隔离 JIT 特化、重绑调用点与已声明别名 | 实测 token 排名、GDN、HC 等站点。外部依赖需随包声明或内联，不扫描任意 Python 工程 |
-| L2 | 排空实例、退役旧图、重新捕获并逐桶验证解码图 | `FULL_DECODE_ONLY`。未实现通用 `torch.compile` 失效与重编译 |
+| L2 | 排空实例、退役旧图、重新捕获并逐桶验证解码图 | `FULL_DECODE_ONLY`。支持保留已有编译图中独立的 PyTorch 调度入口，未实现通用 `torch.compile` 失效与重编译 |
 | L3 | 装载已批准的 Ascend C 动态库，替换 HC 合并运算或挂接张量结果变换 | 只接受声明的 ABI，库在进程中有限常驻。HC 需对应模型使用该算子 |
 | L4 | 调并发、每步 token 预算、竞争时长预填充阈值和可分配 KV 块数 | 不超过启动能力。KV 配额不会释放物理显存。调度改变输出时默认拒绝 |
 

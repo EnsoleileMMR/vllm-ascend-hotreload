@@ -170,6 +170,26 @@ def confirmed(reply, info):
             and all(_hex(s) for s in sample["logits"]))
 
 
+def _coverage(counts, shapes):
+    return (isinstance(counts, dict) and set(counts) == shapes
+            and all(type(n) is int and n > 0 for n in counts.values()))
+
+
+def capture_ok(worker, targets, shapes, capture):
+    """Require per-entry on-stream hits and every planned descriptor."""
+    stats = worker["active"]["stats"]
+    by_site = stats["member_captures"]
+    recorded = worker["recordings"]
+    return bool(shapes and capture and capture <= set(targets) and len(by_site) == len(targets)
+                and len(stats["member_calls"]) == len(targets)
+                and all(type(n) is int and 0 <= n <= calls and (n >= len(shapes) if key in capture else n == 0)
+                        for n, key, calls in zip(by_site, targets, stats["member_calls"]))
+                and type(worker["capture_hits"]) is int and worker["capture_hits"] > 0
+                and type(stats["capture_calls"]) is int and _coverage(recorded, shapes)
+                and sum(recorded.values()) <= min(worker["capture_hits"], stats["capture_calls"])
+                and sum(by_site) == stats["capture_calls"])
+
+
 def verified(engine, plan, action, prior=None):
     """A success code alone cannot certify restored or uninstrumented execution."""
     from ..live.family import evidence_groups, local_targets, matches_owner, source_owner
@@ -214,6 +234,18 @@ def verified(engine, plan, action, prior=None):
                     or any(w["rank"] != i or w["ok"] is not True or w["stage"] != "clean"
                            or w["lineage"] or w["active"] is not None for i, w in enumerate(result["workers"]))):
                 return False
+        if plan["runtime"].get("recapture"):
+            targets = local_targets(spec["targets"], False)
+            capture = set(plan["runtime"].get("capture_targets", targets))
+            probes = result["after"] if removed else result["unwrapped"]
+            for i, row in enumerate(result["workers"]):
+                graph = row["graph"]
+                shapes = set(map(str, graph["shapes"]))
+                if (not shapes or graph["ready"] is not True or graph["kind"] != "full"
+                        or not _coverage(graph["replays"], shapes) or graph["replays"] != probes["replay"][i]
+                        or not _coverage(result["after"]["replay"][i], shapes)
+                        or not removed and not capture_ok(row, targets, shapes, capture)):
+                    return False
         return (result["validation"]["snapshot"] == source["snapshot"] and
                 all(group_ok(result[role], role == "engines", count, size, removed)
                     for role, (count, size) in groups.items()))
