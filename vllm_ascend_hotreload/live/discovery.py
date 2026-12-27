@@ -332,11 +332,17 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
                and stmt.targets[0].id == "__rsi_bundle__"]
     if changes and engine and local == targets:
         raise ValueError("joint module declarations require Worker ownership")
+    active = getattr(participant, "active", None)
+    if active is not None:
+        from .definitions import Definitions
+        if (not isinstance(active, Definitions) or active.joint and not changes
+                or not active.sealed or not active.installed or not active._owned()):
+            raise ValueError("cannot continue from this publication")
     if changes and not engine:
         from .joint import inspect_modules
         declaration, = changes
         recipe = ast.literal_eval(declaration.value)
-        inspect_modules(recipe)
+        inspect_modules(recipe, active.joint if active else None)
         if bundle is not None:
             bundle.update(recipe)
     declaration, = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
@@ -347,12 +353,6 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
         raise ValueError("invalid definition inventory")
     if tuple(sorted(key for _, keys, _ in bindings for key in keys)) != targets:
         raise ValueError("signed inventory does not cover complete scope")
-    active = getattr(participant, "active", None)
-    if active is not None:
-        from .definitions import Definitions
-        if (not isinstance(active, Definitions) or active.joint or changes
-                or not active.sealed or not active.installed or not active._owned()):
-            raise ValueError("cannot continue from this publication")
     required = {m.site for m in active.members} if active is not None else set()
     sites = {}
     for identity, keys, guards in bindings:

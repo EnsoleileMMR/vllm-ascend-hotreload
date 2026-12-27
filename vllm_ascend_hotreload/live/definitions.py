@@ -111,7 +111,7 @@ class Definitions:
     Merely restoring an instance attribute would leave stale bound references.
     """
 
-    def __init__(self, plan, sites, factories, bundle=None, *, standby=None):
+    def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None):
         from .packages import _pin
         self.site = plan.site
         self.variant = self.digest = plan.variant
@@ -153,7 +153,7 @@ class Definitions:
             graph_roots = {f.identity["module"] + "." + f.identity["qualname"] for key, f in factories.items()
                            if key in plan.capture_targets}
             self.joint = Joint(bundle, graph_roots, standby=None if plan.recapture else standby,
-                               revision=plan.variant)
+                               revision=plan.variant, prior=prior)
 
     @property
     def calls(self):
@@ -161,7 +161,7 @@ class Definitions:
 
     def covers(self, previous):
         """The previous layer may be hidden only under its exact successor."""
-        return (isinstance(previous, Definitions) and not self.joint and not previous.joint
+        return (isinstance(previous, Definitions) and (self.joint.prior if self.joint else None) is previous.joint
                 and previous.installed and previous.sealed and not previous.observed
                 and previous.written == previous.changes.keys()
                 and all(fn in self.changes and self.changes[fn][0] is code

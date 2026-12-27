@@ -109,7 +109,7 @@ class Revision(unittest.TestCase):
         self.alias = self.layer.forward
         self.sites = {"model.forward": Target(self.layer, "forward", True)}
 
-    def plan(self, target):
+    def plan(self, target, current=None):
         (self.repo / PATH).write_bytes(target.encode())
 
         async def lookup(body):
@@ -118,17 +118,78 @@ class Revision(unittest.TestCase):
             return {"code": "OK", **lookup_targets(self.sites, **body)}
 
         msg = {"worktree": str(self.repo), "auto_resolve": True}
-        return asyncio.run(definition_plan.resolve(self.ws, msg, 0, lookup))
+        return asyncio.run(definition_plan.resolve(self.ws, msg, 0, lookup, current=current))
 
-    def build(self, target, capture=False, standby=None):
-        proposal = self.plan(target)
+    def build(self, target, capture=False, standby=None, prior=None):
+        proposal = self.plan(target, self.current if prior else None)
         self.assertEqual(proposal["code"], "OK")
         self.source = proposal["source"]
         spec = proposal["spec"]
         paths = tuple(spec["targets"])
         plan = Plan("python", spec["site"], spec["variant"], ("L0", "L1"), (), capture,
                     paths, paths if capture else ())
-        return packages.build_family(plan, self.sites, standby=standby)
+        self.current = {**proposal, "runtime": plan.to_dict(), "base_revision": 0}
+        return packages.build_family(plan, self.sites, standby=standby, prior=prior.joint if prior else None)
+
+    def test_retained_new_module_can_be_tuned_and_restores_exact_prior_launcher(self):
+        self.install(BASE)
+        file = self.repo / "vllm_ascend" / "fused_ops.py"
+        source, layer = FUSED.split("class Layer:")
+        target = "from vllm_ascend.fused_ops import launch\nclass Layer:" + layer
+        revisions = []
+        for offset in (2, 3, 5):
+            file.write_bytes(source.replace(" + bias", f" + bias + {offset} - {offset}").encode())
+            prior = revisions[-1][0] if revisions else None
+            rev = self.build(target, prior=prior)
+            if prior:
+                self.assertTrue(rev.covers(prior))
+                self.assertIs(self.module.launch, saved)
+            rev.install()
+            new = sys.modules["vllm_ascend.fused_ops"]
+            if prior:
+                self.assertIsNot(new.fused, revisions[-1][1])
+            saved = self.module.launch
+            self.assertEqual(self.alias([3]), 8)
+            rev.seal()
+            self.assertTrue(rev._owned())
+            self.assertEqual(len(self.source.get("parent_lineage", [])), len(revisions))
+            revisions.append((rev, new.fused, saved.__code__))
+        while revisions:
+            rev, kernel, code = revisions.pop()
+            self.assertIs(new.fused, kernel)
+            self.assertIs(saved.__code__, code)
+            self.assertEqual(self.alias([4]), 10)
+            rev.restore()
+            if revisions:
+                self.assertTrue(revisions[-1][0]._owned())
+        self.assertNotIn(new.__name__, sys.modules)
+        self.assertFalse(hasattr(self.module, "launch"))
+
+    def test_changed_tile_follows_retained_version_and_lost_binding_is_refused(self):
+        before = BASE.replace("import triton", "import triton\n_BLOCK = 64")
+        before = before.replace("first(x):", "first(x, BLOCK):").replace("first[(1,)](x)", "first[(1,)](x, BLOCK=_BLOCK)")
+        self.install(before)
+        first = self.build(before.replace("64", "128"))
+        first.install()
+        self.assertEqual(self.alias([7]), 16)
+        first.seal()
+        saved = self.module.first
+        with patch.object(self.module, "first", self.module.second):
+            with self.assertRaisesRegex(ValueError, "predecessor changed"):
+                joint.inspect_modules(first.joint.recipe, first.joint)
+        nxt = self.build(before.replace("64", "256"), prior=first)
+        self.assertTrue(nxt.covers(first))
+        self.assertEqual(self.source["parent_parameters"][NAME + ".first"]["BLOCK"], 128)
+        nxt.install()
+        self.assertEqual(self.alias([4]), 10)
+        self.assertEqual(self.module._BLOCK, 256)
+        self.assertIsNot(self.module.first, saved)
+        nxt.seal()
+        nxt.restore()
+        self.assertIs(self.module.first, saved)
+        self.assertEqual(self.module._BLOCK, 128)
+        first.restore()
+        self.assertEqual(self.module._BLOCK, 64)
 
     def test_reuse_requires_verified_retirement_and_exact_revision(self):
         self.install(BASE)

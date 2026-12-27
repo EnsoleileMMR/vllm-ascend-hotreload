@@ -155,11 +155,25 @@ def _changed_kernels(recipe):
             if item["kind"] == "triton" and item["operation"] != "add"]
 
 
-def inspect_modules(bundle):
+def _same_layout(a, b):
+    def definitions(row):
+        return {key: (v["kind"], v["operation"], v["before"]) for key, v in row["definitions"].items()}
+    return (a["base"] == b["base"] and a["imports"] == b["imports"]
+            and a.get("constants", {}).keys() == b.get("constants", {}).keys()
+            and definitions(a) == definitions(b))
+
+
+def inspect_modules(bundle, prior=None):
     """Dry-run validation. Do not import lazy modules or create a JIT object."""
     loaded = {}
+    if prior and (not prior.sealed or not prior.owned() or prior.live.keys() != bundle["modules"].keys()):
+        raise ValueError("joint predecessor changed")
     for name, change in bundle["modules"].items():
-        if change["base"] is None:
+        if prior:
+            if (prior.live[name] is not _module(name)
+                    or not _same_layout(prior.recipe["modules"][name], change)):
+                raise ValueError("joint predecessor has different bindings: " + name)
+        elif change["base"] is None:
             parent, _, leaf = name.rpartition(".")
             owner = _module(parent)
             if (name in sys.modules or leaf in vars(owner) or not hasattr(owner, "__path__")
@@ -168,9 +182,13 @@ def inspect_modules(bundle):
             continue
         mod = _module(name)
         file = vars(mod).get("__file__")
-        if not file or sha256(Path(file).read_bytes()).hexdigest() != change["base"]:
+        if change["base"] is not None and (not file or sha256(Path(file).read_bytes()).hexdigest() != change["base"]):
             raise ValueError("installed dependency differs: " + name)
         loaded[name] = mod
+        if prior:
+            # The previous version owns these live slots. Their installed
+            # source hashes were checked on first activation, before mutation.
+            continue
         for key, (old, _) in change.get("constants", {}).items():
             value = vars(mod).get(key)
             if type(value) is not int or value != old:
@@ -178,7 +196,10 @@ def inspect_modules(bundle):
         for key, item in change["definitions"].items():
             owner, field = _owner(mod, key)
             _check_function(_read(owner, field), item, name + "." + key)
-    missing = set(consumers(_changed_kernels(bundle))) - {row["symbol"] for row in bundle["changes"]}
+    changed = _changed_kernels(bundle)
+    if prior:
+        changed.extend(prior.launches)
+    missing = set(consumers(changed)) - {row["symbol"] for row in bundle["changes"]}
     if missing:
         raise ValueError("unresolved compiled dependency: " + sorted(missing)[0])
     return loaded
@@ -202,8 +223,11 @@ def _leaf_scope(node, code, env):
 
 
 class Joint:
-    def __init__(self, recipe, graph_roots, *, standby=None, revision=None):
-        self.live = inspect_modules(recipe)
+    def __init__(self, recipe, graph_roots, *, standby=None, revision=None, prior=None):
+        self.live = inspect_modules(recipe, prior)
+        self.prior = prior
+        self.sealed = False
+        self.guards = {}
         self.recipe = recipe
         self.slots = _Slots()
         self.probes = _Slots()
@@ -280,16 +304,21 @@ class Joint:
                 raise ValueError("cyclic change to module imports")
             for name in ready:
                 change, owner, env = modules[name], self.live[name], scopes[name]
+                linked = self.prior is not None or change["base"] is not None
                 for key, (old, new) in change.get("constants", {}).items():
+                    if self.prior:
+                        old = self.prior.recipe["modules"][name]["constants"][key][1]
                     if type(_read(owner, key)) is not int or _read(owner, key) != old:
                         raise ValueError("launch constant changed: " + name + "." + key)
                     self.slots.add(owner, key, new)
                     env[key] = new
                 for key, (old, new) in change["imports"].items():
+                    if self.prior:
+                        old = new
                     if _read(owner, key) is not imported(old, False):
                         raise ValueError("stale import: " + name + "." + key)
                     value = imported(new, True)
-                    if change["base"] is not None:
+                    if linked:
                         self.slots.add(owner, key, value)
                     if value is _MISSING:
                         env.pop(key, None)
@@ -318,7 +347,7 @@ class Joint:
                         self._watch_helper(fresh, full, item["source"], name, key)
                     elif old is not _MISSING:
                         replaced[id(old)] = (old, fresh, full)
-                    if change["base"] is not None:
+                    if linked:
                         self.slots.add(obj, field, fresh)
                     if obj is owner:
                         if fresh is _MISSING:
@@ -475,8 +504,11 @@ class Joint:
                 self.slots.written.add(slot)
 
     def owned(self):
-        return (self.slots.owned(self.probes.written)
-                and (not self.probes.written or self.probes.owned()))
+        if not self.slots.owned(self.probes.written) or self.probes.written and not self.probes.owned():
+            return False
+        if self.sealed and self.slots.written:
+            return all(_read(obj, key) is expected for obj, key, expected in self.guards.values())
+        return True
 
     def install(self, observe):
         self.slots.write(True)
@@ -488,6 +520,25 @@ class Joint:
         # Observers close over this revision. Release their references as
         # soon as all slots have been restored, even if cyclic GC is frozen.
         self.probes.entries.clear()
+        if self.sealed or not self.slots.written:
+            return
+        # Freeze the exact installed version, including declarations in a
+        # newly added module and unchanged aliases inherited from any parent.
+        self.guards = self.prior.guards.copy() if self.prior else {}
+        for entry, (owner, key, _, value) in self.slots.entries.items():
+            self.guards[entry] = owner, key, value
+        for name, change in self.recipe["modules"].items():
+            for key in change["imports"].keys() | change["definitions"].keys():
+                owner, field = _owner(self.live[name], key)
+                obj = _read(owner, field)
+                self.guards[id(owner), field] = owner, field, obj
+                item = change["definitions"].get(key)
+                if not item or obj is _MISSING:
+                    continue
+                fn = obj.fn if item["kind"] == "triton" else obj.__func__ if isinstance(obj, staticmethod) else obj
+                if type(fn) is FunctionType:
+                    self.guards[id(fn), "__code__"] = fn, "__code__", fn.__code__
+        self.sealed = True
 
     def restore(self):
         self.seal()

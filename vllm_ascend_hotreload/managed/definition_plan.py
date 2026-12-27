@@ -26,24 +26,35 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                         "next_action": {"action": "rollback", "to": current["base_revision"],
                                         "expected_revision": revision}}
         if not (automatic and not approval and previous.get("scope") == "complete_worktree"
-                and previous.get("strategy") == "swap_definition"
+                and previous.get("strategy") in ("swap_definition", "joint_update")
                 and previous.get("validation") == "unchanged_baseline"
                 and not current["runtime"].get("recapture")):
             raise error
         parents = {(m["path"], m["qualname"]): m for m in previous["definitions"]}
     bundle = None
-    try:
-        edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval)
-    except NeedsRebuild as exc:
-        if current:
-            raise error from exc
-        if (not automatic or any(row.role not in ("python", "support") for row in snapshot.files)
-                or any(item["code"] in ("INITIALIZER_DEPENDENCY", "PERSISTENT_WRITE", "REQUIRES_RESTART",
-                                        "NATIVE_PACKAGE_REQUIRED", "BUILD_REQUIRED")
-                       for item in exc.report["blockers"])):
-            raise
+    if current and previous["strategy"] == "joint_update":
         from .changes import resolve_group
+        if not snapshot.files:
+            raise error
         edits, bundle = await resolve_group(snapshot, workspace, lookup)
+        # Repeated tuning of a retained revision keeps its ownership boundary.
+        # Recheck all imports and bindings on each participant during prepare.
+        def layout(group):
+            return ([(v["symbol"], v["kind"], v["operation"]) for v in group["changes"]],
+                    group["launches"], group["dependencies"])
+        if layout(previous) != layout(bundle) or parents.keys() != {(e.path, e.qualname) for e, _ in edits}:
+            raise error
+    else:
+        try:
+            edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval)
+        except NeedsRebuild as exc:
+            if (not automatic or any(row.role not in ("python", "support") for row in snapshot.files)
+                    or any(item["code"] in ("INITIALIZER_DEPENDENCY", "PERSISTENT_WRITE", "REQUIRES_RESTART",
+                                            "NATIVE_PACKAGE_REQUIRED", "BUILD_REQUIRED")
+                           for item in exc.report["blockers"])):
+                raise
+            from .changes import resolve_group
+            edits, bundle = await resolve_group(snapshot, workspace, lookup)
     if current and (not parents or any(e.kind != "python" for e, _ in edits)
                     or not parents.keys() <= {(e.path, e.qualname) for e, _ in edits}):
         raise error
@@ -170,7 +181,9 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     if current:
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),
-                      parent_definitions=len(parents))
+                      parent_definitions=len(parents), parent_strategy=previous["strategy"])
+        if previous["strategy"] == "joint_update":
+            source["parent_parameters"] = previous.get("parameters", {})
         if owner == "mixed":
             source["parent_receivers"] = [m["receivers"] for m in parents.values()]
     if pin:

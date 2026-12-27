@@ -207,6 +207,9 @@ def compact(reply):
                     name: [s.get("joint", {}).get("launches", {}).get(name, 0) for s in stats]
                     for name in source.get("launches", [])}
                 out["coverage"]["retired_calls"] = sum(s.get("joint", {}).get("retired_calls", 0) for s in stats)
+                reused = [s.get("joint", {}).get("reused_jit", []) for s in stats]
+                if any(reused):
+                    coverage["reused_jit"] = reused
     if isinstance(engine.get("benchmark"), dict) and "performance" in out:
         runs = engine["benchmark"]
         medians = {k: runs[k]["summary"]["tokens_s"]["median"]

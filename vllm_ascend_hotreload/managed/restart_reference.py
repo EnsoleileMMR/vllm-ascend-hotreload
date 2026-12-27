@@ -184,15 +184,16 @@ def verified(engine, plan, action, prior=None):
             raise ValueError("incomplete canary")
         return {"output": value, "logits": scores}
 
-    def joint_ok(stats, graph):
+    def joint_ok(stats, graph, removed):
         from .changes import _closure
         item = stats["joint"]
         roots = {d["module"] + "." + d["qualname"] for d in source["definitions"]}
         helpers = {d["symbol"] for d in source["changes"]
                    if d["kind"] == "python" and d["operation"] in ("add", "modify")} - roots
         calls = item["launches"]
+        parameters = source["parent_parameters"] if removed else source.get("parameters", {})
         if (set(item["helpers"]) != helpers or set(calls) != set(source["launches"])
-                or item.get("parameters", {}) != source.get("parameters", {}) or item.get("parameter_misses", 0)
+                or item.get("parameters", {}) != parameters or item.get("parameter_misses", 0)
                 or any(type(n) is not int or n <= 0 for n in (*calls.values(), *item["helpers"].values()))
                 or item["probes"] != 0 or item["retired_calls"] != 0 or item["unidentified"] != 0
                 or sum(item["binaries"].values()) != sum(calls.values())):
@@ -241,7 +242,8 @@ def verified(engine, plan, action, prior=None):
                 continue
             stats = active["stats"]
             hits = stats["member_calls"]
-            strategy = "swap_definition" if core else source.get("strategy", "swap_definition")
+            strategy = "swap_definition" if core else source.get("parent_strategy" if removed else "strategy",
+                                                                 "swap_definition")
             expected_site = source["parent_site"] if removed else spec["site"]
             expected_lineage = parents if removed else [*parents, spec["variant"]]
             definitions = source["parent_definitions"] if removed else len(source["definitions"])
@@ -254,7 +256,7 @@ def verified(engine, plan, action, prior=None):
                     return False
                 targets = sum(map(len, owned))
             if (strategy not in ("swap_definition", "joint_update") or stats["strategy"] != strategy
-                    or strategy == "joint_update" and not joint_ok(stats, row["graph"])
+                    or strategy == "joint_update" and not joint_ok(stats, row["graph"], removed)
                     or active["site"] != expected_site or active["digest"] != expected_lineage[-1]
                     or row["lineage"] != expected_lineage
                     or stats["sealed"] is not True or stats["installed"] is not True

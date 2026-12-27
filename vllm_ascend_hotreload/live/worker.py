@@ -235,6 +235,7 @@ class Participant:
     def _candidate(self, plan, resolved=None):
         if plan.targets:
             patch = packages.build_family(plan, resolved or discover(self.runner),
+                                          prior=self.active.joint if isinstance(self.active, Definitions) else None,
                                           standby=self._jit_standby if self.managed else None)
             if isinstance(self.active, Definitions) and not patch.covers(self.active):
                 raise ValueError("wrong predecessor code")
