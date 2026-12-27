@@ -14,6 +14,8 @@ from tests.test_collectives import Transport, TOPOLOGY
 from tests.test_live_transaction import CODE, LIMITS, Rank, resources
 from vllm_ascend_hotreload.live import transaction, worker
 from vllm_ascend_hotreload.live.plugin import Gate
+# Keep the modules under test loaded across patch.dict(sys.modules) cleanups.
+from vllm_ascend_hotreload.managed import evaluator, restart_reference as ref
 from vllm_ascend_hotreload.managed.controller import Controller
 from vllm_ascend_hotreload.managed.engine_group import EnginePeer
 from vllm_ascend_hotreload.managed.frontends import ApiMember
@@ -167,7 +169,6 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(w.participant.active is not None, active)
 
     def cold_engine(self):
-        from vllm_ascend_hotreload.managed import restart_reference as ref
         from vllm_ascend_hotreload.managed.ipc import encode
         snapshot = "c"*64
         self.control.restart = {"mode": "cold_boot", "calibratable": True, "profile": "dp2",
@@ -273,7 +274,6 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
         self.stable(2, False)
 
     async def test_workload_mismatch_restores_and_rechecks_each_core_before_reopening(self):
-        from vllm_ascend_hotreload.managed import evaluator
         custom = {"prompts": [[42]], "max_tokens": 4}
         self.engines.vllm_config.model_config.get_vocab_size = lambda: 1000
         stream = evaluator._group_stream
@@ -296,6 +296,19 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(details["workload"]["restored"]["matched"])
         self.assertEqual(len(calls), 3)
         self.stable(0, False)
+
+    async def test_penalty_workloads_reject_invalid_sampling_before_install(self):
+        request = dict(prompts=[[1, 1, 2]], max_tokens=3, repetition_penalty=1.1,
+                       frequency_penalty=-2, presence_penalty=2, logprobs=3)
+        result = await self.req("plan", spec=CODE, workload=request)
+        self.assertEqual(result["code"], "PLANNED")
+        for field, value in (("presence_penalty", True), ("frequency_penalty", 2.01),
+                             ("presence_penalty", -3), ("repetition_penalty", 0),
+                             ("repetition_penalty", -1.0), ("repetition_penalty", "1")):
+            with self.subTest(field=field, value=value):
+                result = await self.req("plan", spec=CODE, workload={**request, field: value})
+                self.assertEqual(result["code"], "INVALID_WORKLOAD")
+        self.assertFalse(self.engines.waves)
 
     async def test_malformed_workload_and_unavailable_vocab_fail_before_install(self):
         self.engines.vllm_config.model_config.get_vocab_size = lambda: 1000
@@ -333,7 +346,6 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
         self.stable(0, False)
 
     async def test_benchmark_rejects_one_changed_replica_and_restores_all(self):
-        from vllm_ascend_hotreload.managed import evaluator
         actual = evaluator._group_stream
 
         async def perturb(c, tokens):

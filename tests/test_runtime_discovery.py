@@ -396,6 +396,37 @@ class Stage:
         self.runner.stage = self.runner.unused
         self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
 
+    def test_nested_processor_requires_a_live_list_and_a_call_from_the_runner(self):
+        before = """def penalty(x):
+    return x + 7
+class Processor:
+    def apply(self, value):
+        return penalty(value)
+class Stage:
+    def transform(self, value):
+        for proc in self.processors:
+            value = proc.apply(value)
+        return value
+    def __call__(self, x):
+        return self.transform(x)
+""" + BASE.replace("self.helper.adjust(x)", "self.stage(x)")
+        self.load(before, before.replace("x + 7", "x + 8"))
+        sampler = self.runner.stage = self.module.Stage()
+        sampler.unused = [self.module.Processor()]
+        sampler.processors = []
+        self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
+        sampler.processors = list(sampler.unused)
+        sites, row = self.lookup(compiled=True, graphs=True)
+        self.assertEqual(row["process"]["dependencies"]["step"],
+                         ["Runner.execute_model", "Stage.__call__", "Stage.transform", "Processor.apply", "penalty"])
+        revision = self.change(sites)
+        revision.install()
+        self.assertEqual(sampler(3), 11)
+        revision.restore()
+        self.assertEqual(sampler(3), 10)
+        self.module.Runner.capture_model = self.module.Runner.execute_model
+        self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
+
     def test_live_import_from_another_module_reaches_step_and_graph(self):
         before = "def score(x):\n    return x + 7\n" + BASE.replace("self.helper.adjust(x)", "external(x)")
         self.load(before, before.replace("x + 7", "x + 9"))

@@ -167,6 +167,61 @@ def _live_edges(cls, symbol, aliases, direct, *, functions=None, runner=None, fi
     return {k: sorted(values) for k, values in edges.items()}
 
 
+def _loop_calls(fn, fields, methods):
+    """Recognize direct calls on members of an observed list (e.g. logits processors)."""
+    if not fields.intersection(fn.__code__.co_names) or not methods.keys() & set(fn.__code__.co_names):
+        return set()
+    try:
+        node = _installed_node(fn)
+    except (OSError, TypeError, SyntaxError, IndexError, ValueError):
+        return set()
+    calls = set()
+    for loop in ast.walk(node):
+        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                and isinstance(loop.iter, ast.Attribute) and loop.iter.attr in fields
+                and isinstance(loop.iter.value, ast.Name) and loop.iter.value.id == "self"):
+            continue
+        name = loop.target.id
+        body = [t for stmt in loop.body for t in ast.walk(stmt)]
+        if any(isinstance(t, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))
+               or isinstance(t, ast.Name) and t.id == name and not isinstance(t.ctx, ast.Load) for t in body):
+            continue
+        for item in body:
+            if (isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)
+                    and isinstance(item.func.value, ast.Name) and item.func.value.id == name
+                    and item.func.attr in methods):
+                calls.add(methods[item.func.attr])
+    return calls
+
+
+def _pipeline(index, cls, edges):
+    """Connect a processor back to its live container and the runner's callable field."""
+    methods = {key.rsplit(".", 1)[1]: key for key in edges if key.rpartition(".")[0] == cls.__qualname__}
+    if not methods or _descriptor(cls, "__getattribute__") is not object.__getattribute__:
+        return set()
+    parents = set()
+    for path, obj in index.owners.items():
+        if not path.startswith("runner.") or path.count(".") != 1:
+            continue
+        parent = type(obj)
+        if _descriptor(parent, "__getattribute__") is not object.__getattribute__:
+            continue
+        fields = {key for key, seq in _mapping(obj).items()
+                  if type(key) is str and type(seq) in (tuple, list) and _descriptor(parent, key) is None
+                  and any(type(item) is cls for item in seq)}
+        if not fields:
+            continue
+        for name, fn in _methods(parent):
+            calls = _loop_calls(fn, fields, methods)
+            if calls:
+                caller = parent.__qualname__ + "." + name
+                edges.setdefault(caller, []).extend(sorted(calls))
+                for label, refs in _live_edges(parent, ("", caller), (), True).items():
+                    edges.setdefault(label, []).extend(refs)
+                parents.add(parent)
+    return parents
+
+
 def dependencies(index, identity, sites, references):
     """Merge controller evidence for old/new code with live MRO, helper and import edges."""
     impact = dict(identity.get("dependencies", {}))
@@ -203,9 +258,12 @@ def dependencies(index, identity, sites, references):
             edges[caller] = sorted(callees)
         # A sampler, for example, can be invoked via runner.sampler(...).
         # __call__ alone is not evidence of step execution.
-        entry = cls.__qualname__ + ".__call__"
-        if runner is not None and entry in edges:
-            attrs = {n for n, value in _mapping(runner).items() if type(n) is str and type(value) is cls
+        stages = _pipeline(index, cls, edges) if runner is not None else set()
+        for stage in stages | {cls}:
+            entry = stage.__qualname__ + ".__call__"
+            if runner is None or entry not in edges:
+                continue
+            attrs = {n for n, value in _mapping(runner).items() if type(n) is str and type(value) is stage
                      and _descriptor(type(runner), n) is None}
             if attrs:
                 parent = _live_edges(type(runner), ("", entry), attrs, True, runner=runner, field_only=True)

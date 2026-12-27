@@ -29,6 +29,12 @@ def _read(owner, name):
     return vars(owner).get(name, _MISSING)
 
 
+def _same_tile(value, expected):
+    if expected is None:
+        return value is _MISSING
+    return type(value) is int and value == expected
+
+
 class _Slots:
     """Compare exact identities before writing, including on a partial abort."""
 
@@ -195,8 +201,7 @@ def inspect_modules(bundle, prior=None):
             # source hashes were checked on first activation, before mutation.
             continue
         for key, (old, _) in change.get("constants", {}).items():
-            value = vars(mod).get(key)
-            if type(value) is not int or value != old:
+            if not _same_tile(_read(mod, key), old):
                 raise ValueError("stale launch constant: " + name + "." + key)
         for key, item in change["definitions"].items():
             owner, field = _owner(mod, key)
@@ -321,7 +326,7 @@ class Joint:
                 for key, (old, new) in change.get("constants", {}).items():
                     if self.prior:
                         old = self.prior.recipe["modules"][name]["constants"][key][1]
-                    if type(_read(owner, key)) is not int or _read(owner, key) != old:
+                    if not _same_tile(_read(owner, key), old):
                         raise ValueError("launch constant changed: " + name + "." + key)
                     self.slots.add(owner, key, new)
                     env[key] = new

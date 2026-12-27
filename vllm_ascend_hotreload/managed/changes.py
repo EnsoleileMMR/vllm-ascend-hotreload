@@ -37,8 +37,8 @@ def _tile(expr):
 
 
 def _tile_arguments(module, key):
-    """Every load must supply a keyword on a direct, local JIT launch."""
-    uses, args, writes = set(), set(), 0
+    """Bind tile literals to launch keywords and grid math in the same wrapper."""
+    uses, args, divisors, writes = set(), set(), set(), 0
     for item in ast.walk(module.tree):
         if isinstance(item, ast.Name) and item.id == key:
             if isinstance(item.ctx, ast.Load):
@@ -47,6 +47,11 @@ def _tile_arguments(module, key):
                 writes += 1
         if isinstance(item, ast.arg) and item.arg == key:
             raise Rejected("CONSTANT_DEPENDENCY", f"shadowed launch constant {module.name}.{key}")
+        if (isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)
+                and isinstance(item.func.value, ast.Name) and item.func.value.id == "triton"
+                and item.func.attr == "cdiv" and len(item.args) == 2 and not item.keywords
+                and isinstance(item.args[1], ast.Name) and item.args[1].id == key):
+            divisors.add(item.args[1])
         if not (isinstance(item, ast.Call) and isinstance(item.func, ast.Subscript)
                 and isinstance(item.func.value, ast.Name)):
             continue
@@ -56,7 +61,16 @@ def _tile_arguments(module, key):
         for kw in item.keywords:
             if kw.arg and isinstance(kw.value, ast.Name) and kw.value.id == key:
                 args.add((name, kw.arg, kw.value))
-    if writes != 1 or not args or uses != {arg[2] for arg in args}:
+    direct = {arg[2] for arg in args}
+    verified = direct.copy()
+    if divisors and module.imports.get("triton") in {("triton", None), ("vllm.triton_utils", "triton")}:
+        for fn in module.defs.values():
+            body = {n for stmt in fn.body for n in ast.walk(stmt)}
+            if (direct & body and not plain_jit(fn)
+                    and not any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+                                for n in body)):
+                verified.update(divisors & body)
+    if writes != 1 or not args or uses != verified:
         raise Rejected("CONSTANT_DEPENDENCY", f"unverified use of {module.name}.{key}")
     return {(name, arg) for name, arg, _ in args}
 
@@ -289,8 +303,14 @@ def _group(snapshot):
         if row.role != "python" or row.operation == "delete":
             raise Rejected("BUILD_REQUIRED" if row.role != "python" else "REMOVE_MODULE", row.path)
         a, b = _parse(row, row.before), _parse(row, row.after)
-        if a.name in files or a.skeleton != b.skeleton or a.future != b.future and row.operation != "add":
+        added = b.constants.keys() - a.constants.keys()
+        new_tiles = {("integer", key) for key in added}
+        if (a.name in files or a.skeleton != [item for item in b.skeleton if item not in new_tiles]
+                or a.future != b.future and row.operation != "add"):
             raise Rejected("STRUCTURAL_CHANGE", "module or class initialization changed in " + row.path)
+        if added and (added & (a.defs.keys() | a.imports.keys())
+                      or any(isinstance(n, ast.Name) and n.id in added for n in ast.walk(a.tree))):
+            raise Rejected("CONSTANT_DEPENDENCY", "existing binding or use of a new tile in " + row.path)
         files[a.name], old[a.name], new[a.name] = row, a, b
     owners = {**_owners(old), **_owners(new)}
     before, _, init_a, registered = _edges(old, owners)
@@ -303,13 +323,13 @@ def _group(snapshot):
     for full, (module, key) in sorted(owners.items()):
         a, b = old[module], new[module]
         f, g = a.defs.get(key), b.defs.get(key)
-        if key in a.constants:
-            if a.constants[key] != b.constants[key]:
+        if key in b.constants:
+            if a.constants.get(key) != b.constants[key]:
                 uses = _tile_arguments(b, key)
-                if full in startup or _tile_arguments(a, key) != uses:
+                if full in startup or key in a.constants and _tile_arguments(a, key) != uses:
                     raise Rejected("CONSTANT_DEPENDENCY", full)
                 kinds[full] = "constant"
-                changes[full] = "modify"
+                changes[full] = "modify" if key in a.constants else "add"
                 for name, arg in sorted(uses):
                     kernel = module + "." + name
                     expected = parameters.setdefault(kernel, {})
@@ -394,9 +414,9 @@ def _group(snapshot):
             "imports": {}, "definitions": {},
         })
         if kinds.get(name) == "constant":
-            group.setdefault("constants", {})[key] = [a.constants[key], b.constants[key]]
-            summary.append({"symbol": name, "operation": "modify", "kind": "constant",
-                            "before": a.constants[key], "after": b.constants[key]})
+            group.setdefault("constants", {})[key] = [a.constants.get(key), b.constants[key]]
+            summary.append({"symbol": name, "operation": changes[name], "kind": "constant",
+                            "before": a.constants.get(key), "after": b.constants[key]})
             continue
         if name in binds:
             group["imports"][key] = (a.imports.get(key), b.imports.get(key))

@@ -15,6 +15,21 @@ hr try --request-id sampling-v2 --workload batch.json --benchmark 3
 
 查看 `coverage`、`workload.matched`、`canary_match`、`performance.verdict` 和 `baseline_restored`。只有 `TRIAL_RESTORED` 表示本次试验成功并恢复。若决定保留，使用返回的 `apply` 数组或 `hr reload --trial sampling-v2`。输入随计划冻结。复用试验时，工具重新检查基线，不能同时换一份输入。正式回滚用 `hr rollback`，自动复核发布前的输出。
 
+## 命中采样惩罚路径
+
+默认请求可能跳过惩罚计算。可在同一批次设置正数 `repetition_penalty`，或范围为 `[-2, 2]` 的 `frequency_penalty` 和 `presence_penalty`。数值随试验计划一起冻结。以下输入包含重复 token，并比较候选分值。
+
+```json
+{
+  "prompts": [[101, 103, 109, 101]],
+  "max_tokens": 4,
+  "repetition_penalty": 1.1,
+  "frequency_penalty": 0.2,
+  "presence_penalty": 0.1,
+  "logprobs": 3
+}
+```
+
 ## 数据与开销
 
 - 每份文件或标准输入最多 16 KiB，整个请求另受本地 IPC 大小限制。一次可传 1 到 16 个非空 token 序列，单条最长 4096，`max_tokens` 为 1 到 256，单批总生成数不超过 1024。引擎在暂停接单前检查词表、上下文和 SamplingParams。只使用非敏感测试数据，完整输入和结果保存在本地实验记录中。

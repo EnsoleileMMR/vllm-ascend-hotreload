@@ -460,6 +460,31 @@ class Revision(unittest.TestCase):
             self.assertIs(self.module.first, parent)
             self.assertEqual(self.module._BLOCK, 12944)
 
+    def test_new_tile_controls_grid_and_launch_and_disappears_on_undo(self):
+        self.install(BASE)
+        self.triton.cdiv = lambda n, block: (n + block - 1) // block
+        update = BASE.replace("import triton", "import triton\n_BLOCK = 4096")
+        update = update.replace("first(x):", "first(x, BLOCK):").replace(
+            "first[(1,)](x)", "n = triton.cdiv(len(x), _BLOCK)\n        first[(n,)](x, BLOCK=_BLOCK)")
+        for other in ("def other(n):\n    return triton.cdiv(n, _BLOCK)",
+                      "def other(_BLOCK):\n    return 1", "DEFAULT = _BLOCK"):
+            with self.assertRaises(restart.NeedsRebuild):
+                self.plan(update + "\n" + other + "\n")
+        previous = self.module.first
+        rev = self.build(update)
+        self.assertNotIn("_BLOCK", vars(self.module))
+        rev.install()
+        self.assertEqual(self.alias([3]), 8)
+        self.assertEqual(self.module._BLOCK, 4096)
+        self.assertEqual(rev.stats()["joint"]["parameters"], {NAME + ".first": {"BLOCK": 4096}})
+        rev.seal()
+        rev.restore()
+        self.assertNotIn("_BLOCK", vars(self.module))
+        self.assertIs(self.module.first, previous)
+        self.module._BLOCK = None
+        with self.assertRaisesRegex(ValueError, "stale launch constant"):
+            self.build(update)
+
     def test_changing_non_launch_global_needs_a_different_update(self):
         before = BASE.replace("import triton", "import triton\n_SIZE = 128").replace("x[0] += 1", "x[0] += _SIZE")
         self.install(before)

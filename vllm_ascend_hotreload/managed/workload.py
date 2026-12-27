@@ -17,8 +17,20 @@ def _ids(seq, limit):
 
 
 def validate(spec):
-    _require(type(spec) is dict and not spec.keys() - {"prompts", "max_tokens", "logprobs", "logprob_token_ids"},
-             "expected token prompts, max_tokens and optional logprobs or logprob_token_ids")
+    penalties = ("repetition_penalty", "frequency_penalty", "presence_penalty")
+    _require(type(spec) is dict and not spec.keys() - {
+        "prompts", "max_tokens", "logprobs", "logprob_token_ids", *penalties},
+        "expected token prompts, max_tokens and optional score or penalty fields")
+    for field in penalties:
+        if field not in spec:
+            continue
+        value = spec[field]
+        _require(type(value) in (int, float) and abs(value) <= 3.4028234663852886e38,
+                 field + " must be a finite float32 value")
+        if field == "repetition_penalty":
+            _require(value > 0, "repetition_penalty must be positive")
+        else:
+            _require(-2 <= value <= 2, field + " must be within [-2, 2]")
     prompts, tokens = spec.get("prompts"), spec.get("max_tokens")
     _require(type(prompts) is list and 1 <= len(prompts) <= 16 and all(_ids(p, 4096) for p in prompts),
              "use 1-16 nonempty lists of token IDs")
