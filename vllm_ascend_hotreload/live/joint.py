@@ -9,9 +9,10 @@ import __future__
 from collections import Counter
 from hashlib import sha256
 from importlib.machinery import ModuleSpec, PathFinder
+import os
 from pathlib import Path
 import sys
-from types import FunctionType, ModuleType
+from types import CodeType, FunctionType, ModuleType
 from uuid import uuid4
 
 from ..managed.source import _compile_body, _installed_node, _tree_hash
@@ -183,8 +184,25 @@ def inspect_modules(bundle):
     return loaded
 
 
+def _leaf_scope(node, code, env):
+    """A leaf may keep Triton objects, never an application module or another JIT."""
+    if len(node.decorator_list) != 1 or ast.unparse(node.decorator_list[0]) != "triton.jit":
+        return
+    fn = next((x for x in code.co_consts if type(x) is CodeType and x.co_name == node.name), None)
+    if fn is None or any(type(x) is CodeType for x in fn.co_consts):
+        return
+    names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    free = names.difference(fn.co_varnames)
+    if ("triton" not in free or not free <= {"tl", "triton"} or not isinstance(env.get("triton"), ModuleType)
+            or env["triton"] is not sys.modules.get("triton")):
+        return
+    if "tl" in free and ("tl" not in env or env["tl"] is not sys.modules.get("triton.language")):
+        return
+    return {key: env[key] for key in free | {"__name__"}}
+
+
 class Joint:
-    def __init__(self, recipe, graph_roots):
+    def __init__(self, recipe, graph_roots, *, standby=None, revision=None):
         self.live = inspect_modules(recipe)
         self.recipe = recipe
         self.slots = _Slots()
@@ -197,6 +215,10 @@ class Joint:
         self.parameters = {}
         self.parameter_misses = 0
         self.unidentified = self.retired_calls = 0
+        self.standby = standby
+        self.revision = revision
+        self.leaves = {}
+        self.reused = []
         self._build()
         from ..managed.changes import _closure
         self.in_graph = sorted((self.launches.keys() | self.helpers.keys())
@@ -314,12 +336,31 @@ class Joint:
         if node.name != key.split(".")[-1]:
             raise ValueError("unexpected declaration")
         flags = __future__.annotations.compiler_flag if change["future"] else 0
+        code = compile(text, filename, "exec", flags=flags, dont_inherit=True)
+        symbol = module + "." + key
+        lease = None
+        if self.standby is not None and item["kind"] == "triton" and symbol in self.launches:
+            leaf = _leaf_scope(node, code, env)
+            if leaf is not None:
+                # Retain only a private namespace and its linecache pin. Keep
+                # Triton's normal argument specialization and dispatch intact.
+                env = leaf
+                env["__rsi_source_pin__"] = self.pins[-1]
+                lease = (self.revision, symbol, filename, flags, env["triton"], env.get("tl"),
+                         env["triton"].jit, sha256(repr(sorted(os.environ.items())).encode()).digest())
+                cached = self.standby.pop(lease, None)
+                if cached is not None:
+                    self.leaves[symbol] = lease, cached
+                    self.reused.append(symbol)
+                    return cached
         local = {}
-        exec(compile(text, filename, "exec", flags=flags, dont_inherit=True), env, local)
+        exec(code, env, local)
         value = local[node.name]
         if item["kind"] == "triton":
             if not callable(getattr(value, "run", None)):
                 raise ValueError("no executable JIT object: " + key)
+            if lease is not None:
+                self.leaves[symbol] = lease, value
             return value
         static = isinstance(value, staticmethod)
         fn = value.__func__ if static else value
@@ -454,8 +495,29 @@ class Joint:
             self._late_aliases()
         self.slots.write(False)
 
+    def retire_trial(self):
+        """Exclusively lend back bounded programs after verified immediate undo."""
+        if (self.slots.written or self.probes.entries or self.retired_calls or self.unidentified
+                or self.parameter_misses):
+            return
+        for symbol, (lease, obj) in self.leaves.items():
+            namespace = getattr(obj, "__dict__", {})
+            caches = namespace.get("device_caches")
+            if (not self.launches[symbol] or not isinstance(caches, dict) or "run" in namespace
+                    or namespace.get("pre_run_hooks")):
+                continue
+            # Unknown backend layouts and large specialization sets expire.
+            if (len(caches) != 1 or not all(isinstance(row, tuple) and row and
+                    isinstance(row[0], dict) and 0 < len(row[0]) <= 8 for row in caches.values())):
+                continue
+            if len(self.standby) >= 4:
+                self.standby.pop(next(iter(self.standby)))
+            self.standby[lease] = obj
+        self.leaves.clear()
+
     def stats(self):
         return {"helpers": dict(self.helpers), "launches": dict(self.launches),
+                "reused_jit": list(self.reused),
                 "parameters": self.parameters.copy(), "parameter_misses": self.parameter_misses,
                 "captures": dict(self.captures), "binaries": dict(self.binaries),
                 "in_graph": self.in_graph, "recordings": self.recordings,

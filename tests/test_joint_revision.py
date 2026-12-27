@@ -120,7 +120,7 @@ class Revision(unittest.TestCase):
         msg = {"worktree": str(self.repo), "auto_resolve": True}
         return asyncio.run(definition_plan.resolve(self.ws, msg, 0, lookup))
 
-    def build(self, target, capture=False):
+    def build(self, target, capture=False, standby=None):
         proposal = self.plan(target)
         self.assertEqual(proposal["code"], "OK")
         self.source = proposal["source"]
@@ -128,7 +128,44 @@ class Revision(unittest.TestCase):
         paths = tuple(spec["targets"])
         plan = Plan("python", spec["site"], spec["variant"], ("L0", "L1"), (), capture,
                     paths, paths if capture else ())
-        return packages.build_family(plan, self.sites)
+        return packages.build_family(plan, self.sites, standby=standby)
+
+    def test_reuse_requires_verified_retirement_and_exact_revision(self):
+        self.install(BASE)
+        standby = {}
+        symbol = NAME + ".fused"
+
+        def trial(target, *, capture=False, specializations=1, retire=True):
+            rev = self.build(target, capture=capture, standby=standby)
+            rev.install()
+            kernel = self.module.fused
+            kernel.device_caches = {0: (dict.fromkeys(range(specializations)),)}
+            self.assertEqual(self.alias([4]), 10)
+            rev.joint.retire_trial()
+            self.assertNotIn(kernel, standby.values())
+            rev.seal()
+            rev.restore()
+            if retire:
+                rev.joint.retire_trial()
+            self.assertNotIn("run", vars(kernel))
+            return kernel, rev.stats()["joint"]["reused_jit"]
+
+        kernel, reused = trial(FUSED)
+        self.assertFalse(reused)
+        self.assertEqual(list(standby.values()), [kernel])
+        self.assertNotIn("Layer", kernel.fn.__globals__)
+        self.assertEqual(trial(FUSED), (kernel, [symbol]))
+        self.assertFalse(trial(FUSED, capture=True)[1])
+        with patch.dict(os.environ, TRITON_DEBUG="1"):
+            self.assertFalse(trial(FUSED)[1])
+        self.assertEqual(trial(FUSED, retire=False), (kernel, [symbol]))
+        self.assertFalse(trial(FUSED, specializations=9)[1])
+        self.assertFalse(trial(FUSED)[1])
+        for n in range(2, 8):
+            changed = FUSED.replace(" + bias", f" + bias + {n} - {n}")
+            self.assertFalse(trial(changed)[1])
+        self.assertEqual(len(standby), 4)
+        self.assertFalse(trial(FUSED)[1])
 
     def test_fuse_then_split_unregistered_kernels(self):
         self.install(BASE)
@@ -252,7 +289,8 @@ class Revision(unittest.TestCase):
         self.install(layer, {"vllm_ascend/tools_joint.py": helpers})
         original = self.module.first, self.module.second, self.module.transform
         (self.repo / "vllm_ascend/tools_joint.py").write_text(helpers.replace("x + 1", "x + 2"))
-        rev = self.build(layer)
+        rev = self.build(layer, standby={})
+        self.assertFalse(rev.joint.leaves)
         self.assertEqual(len(self.source["files"]), 1)
         self.assertEqual(self.source["launches"], [NAME + ".first", NAME + ".second"])
         self.assertEqual(self.alias([7]), 9)

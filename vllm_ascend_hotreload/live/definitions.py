@@ -111,7 +111,7 @@ class Definitions:
     Merely restoring an instance attribute would leave stale bound references.
     """
 
-    def __init__(self, plan, sites, factories, bundle=None):
+    def __init__(self, plan, sites, factories, bundle=None, *, standby=None):
         from .packages import _pin
         self.site = plan.site
         self.variant = self.digest = plan.variant
@@ -152,7 +152,8 @@ class Definitions:
             from .joint import Joint
             graph_roots = {f.identity["module"] + "." + f.identity["qualname"] for key, f in factories.items()
                            if key in plan.capture_targets}
-            self.joint = Joint(bundle, graph_roots)
+            self.joint = Joint(bundle, graph_roots, standby=None if plan.recapture else standby,
+                               revision=plan.variant)
 
     @property
     def calls(self):

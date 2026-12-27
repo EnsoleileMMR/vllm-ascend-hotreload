@@ -66,7 +66,7 @@ def _module(candidate):
     return mod
 
 
-def build_family(plan, sites):
+def build_family(plan, sites, *, standby=None):
     from dataclasses import replace
     from ..managed.source import find_targets
     from .family import FamilyBinding, local_targets, validate_family
@@ -102,7 +102,7 @@ def build_family(plan, sites):
     if definitions:
         from .definitions import Definitions
         recipe = None if engine else getattr(mod, "__rsi_bundle__", None)
-        return Definitions(replace(plan, targets=local), sites, factories, recipe)
+        return Definitions(replace(plan, targets=local), sites, factories, recipe, standby=standby)
     members = [Binding(sites[key], key, plan.variant, digest=grant.digest,
                        replace=factories[key](sites[key].method))
                for key in plan.targets]

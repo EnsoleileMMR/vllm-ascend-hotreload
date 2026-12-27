@@ -533,6 +533,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                 or not _same(immediate["after"], immediate["unwrapped"])):
             raise Uncertain("trial version changed before immediate undo")
         base = immediate["unwrapped"]
+        data["verified_trial"] = True
         out["before_source"] = "trial_unwrapped"
     else:
         try:

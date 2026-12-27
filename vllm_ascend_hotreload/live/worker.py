@@ -73,6 +73,7 @@ class Participant:
         self.epoch = 0
         self.active = self.active_plan = None
         self.layers = []
+        self._jit_standby = {}
         self.managed = bool(os.getenv("ASCEND_HOTRELOAD_SESSION"))
         self.tx = self.pending = self.before = self.plan = None
         self.stage = "clean"
@@ -108,6 +109,7 @@ class Participant:
 
     def status(self):
         return dict(**self._code_status(), compiled=self.compiled, graph_limit=self.graph_limit,
+                    standby_jit=len(self._jit_standby),
                     rss_limit_kb=self.rss_limit_kb,
                     capture_hits=self.capture_hits, recordings=self.recordings, graph=self.graphs.snapshot(),
                     resources=_resources(self.runner), memory=_memory())
@@ -232,7 +234,8 @@ class Participant:
 
     def _candidate(self, plan, resolved=None):
         if plan.targets:
-            patch = packages.build_family(plan, resolved or discover(self.runner))
+            patch = packages.build_family(plan, resolved or discover(self.runner),
+                                          standby=self._jit_standby if self.managed else None)
             if isinstance(self.active, Definitions) and not patch.covers(self.active):
                 raise ValueError("wrong predecessor code")
             return patch
@@ -395,6 +398,9 @@ class Participant:
             if isinstance(self.pending, Definitions) and not self.pending.sealed:
                 raise RuntimeError("definition probes must be removed before commit")
             if self.pending is None:
+                if (data.get("verified_trial") and isinstance(self.before, Definitions)
+                        and self.before.sealed and self.before.joint):
+                    self.before.joint.retire_trial()
                 if self.layers:
                     previous, self.active_plan, self.capture_hits, self.recordings = self.layers.pop()
                     if previous is not self.active:
