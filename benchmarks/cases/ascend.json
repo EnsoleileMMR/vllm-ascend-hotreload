@@ -7,6 +7,7 @@
     "base": "fffd3e8deae4f202ad4fd9d774b2be9f78a185be",
     "target": "8a8e1e05ecb64a30804c99c8f362909f9a0cb5bf",
     "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/8a8e1e05ecb64a30804c99c8f362909f9a0cb5bf.diff",
+    "target_snapshot": "b2e24b9299066e10f7262ab16481968ed845886f71abda9f33c00de799eebe29",
     "files": [
       "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dspark_swa_indices.py",
       "tests/ut/spec_decode/test_dspark_proposer.py",
@@ -75,6 +76,7 @@
     "base": "88aebfb2dad70efb5721c1691a91b12f30299b25",
     "target": "7c227e9bc8102c0d324c2dce29f9e9b1d32ad25a",
     "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/7c227e9bc8102c0d324c2dce29f9e9b1d32ad25a.diff",
+    "target_snapshot": "f7b749693f9133219a1d7bfc28adcea868b6c31ea734d91fc2bfb57ba2147e62",
     "files": [
       "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_pool_key_indexer_triton.py",
       "tests/ut/models/test_glm5next_kpool_model_backend.py",
@@ -134,6 +136,7 @@
     "base": "11d7424480d5fac38b7634c1fa17de6d8bad8c37",
     "target": "d0f7218d9271296d495ec55967f1a9631d531651",
     "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/d0f7218d9271296d495ec55967f1a9631d531651.diff",
+    "target_snapshot": "d4e2eef01511d664bf983c1129205a82465f8c03f10a1e44d9ff44225c7a27a3",
     "files": [
       "csrc/moe/hc_post/op_kernel/hc_post.cpp",
       "csrc/moe/hc_post/op_kernel/hc_post_d_split.h",
@@ -193,6 +196,7 @@
     "base": "37fd48bee54cc9f494ff319a0dcbeedae795e397",
     "target": "7c210225a262aa4147a96455d55f24c830d414c6",
     "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/7c210225a262aa4147a96455d55f24c830d414c6.diff",
+    "target_snapshot": "8d262cd8007e7cf6894bb1e7ab983a39e2ea299f1fe3c268fb6157cf60871f37",
     "files": [
       "tests/ut/attention/test_attention_cp.py",
       "vllm_ascend/attention/attention_cp.py",
@@ -291,6 +295,7 @@
     "base": "0a2793eb2bd1e7e3f3acee8e3ac49f7377da224b",
     "target": "3061cc4605f3cb1fb89e8c60db024e9558c07232",
     "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/3061cc4605f3cb1fb89e8c60db024e9558c07232.diff",
+    "target_snapshot": "145702f8a14ca6f6d0415e3df2f19c2af1ec106aa2766ed751d7944e66f17dc9",
     "files": [
       "release_notes/fragments/21188.yaml",
       "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_token_logprobs.py",
@@ -366,5 +371,190 @@
     "update_s": 0.24204,
     "saved_s": null,
     "status": "verified_on_tp2"
+  },
+  {
+    "id": "ascend-26172",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 26172,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/26172",
+    "base": "6208073b3e59394eef3a3b5461aee544d5687862",
+    "target": "1307d10aaa6dc3a8a7400877ee0141e7475c7329",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/1307d10aaa6dc3a8a7400877ee0141e7475c7329.diff",
+    "target_snapshot": "3b7cd49ad0eb72d5f3764c05085521038af93d2b242c2dab115c4f0b3fda9b44",
+    "files": [
+      "release_notes/fragments/26172.yaml",
+      "tests/ut/ops/test_vocab_parallel_embedding.py",
+      "vllm_ascend/ops/vocab_parallel_embedding.py"
+    ],
+    "symbols": [
+      "AscendVocabParallelEmbedding._forward_with_token_exchange"
+    ],
+    "purpose": "词表分片交换时去掉多余的输出拷贝和掩码写入。",
+    "changes": [
+      "在原 Embedding 输出上执行 torch.where，将同一存储交给 reduce_scatter。更新单元测试和发布说明。"
+    ],
+    "levels": [
+      "L0",
+      "L2"
+    ],
+    "dependencies": [
+      "需保留 all_gather、Embedding、reduce_scatter 的顺序和中间张量地址。"
+    ],
+    "conditions": "PCP_X_TP 或细粒度切分进入 token 交换分支。",
+    "resources": "支持 PCP 或细粒度通信组的多张 NPU。",
+    "support": "已从原始父提交和目标提交静态提取完整差异并识别入口，未验证运行时。",
+    "gap": "需要证明编译后的子图消除了拷贝，并在相同拓扑验证通信。",
+    "verification": "比较分片边界、空批次及不同序列的输出、地址和编译图节点。",
+    "minimal_case": "PCP_X_TP 或细粒度切分进入 token 交换分支。比较分片边界、空批次及不同序列的输出、地址和编译图节点。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-26047",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 26047,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/26047",
+    "base": "804531991645536351b45a5fa5dc3454c5c6c932",
+    "target": "388d679d5b6bebf6263b156522aed01ff6eff497",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/388d679d5b6bebf6263b156522aed01ff6eff497.diff",
+    "target_snapshot": "05a707d91fbfb9ec7679fce1c40df9a4664bb7d8e23757edf5ebcb420b6350b6",
+    "files": [
+      "vllm_ascend/ops/triton/qwen4_exp/qsa.py"
+    ],
+    "symbols": [
+      "_compress_qsa_groups_kernel"
+    ],
+    "purpose": "避免 MRoPE 位置向量在 Ascend 上使用不支持的 INT64 gather。",
+    "changes": [
+      "按三个轴分别归约后选择正确位置，保留位置上界。"
+    ],
+    "levels": [
+      "L1",
+      "L2"
+    ],
+    "dependencies": [
+      "依赖 MRoPE 分段、特化参数、实际发射入口和捕获图。"
+    ],
+    "conditions": "Qwen4Exp 压缩 QSA，打开 LOAD_ROPE_POSITIONS 特化。",
+    "resources": "Qwen4Exp 及匹配的 Ascend 950 运行环境。",
+    "support": "已从原始父提交和目标提交静态提取完整差异并识别入口，未验证运行时。",
+    "gap": "旧实现不支持部分数据类型，不能用其错误输出作数值参照。",
+    "verification": "与独立位置选择参考比较三个轴、边界裁剪和特化分支。",
+    "minimal_case": "Qwen4Exp 压缩 QSA，打开 LOAD_ROPE_POSITIONS 特化。与独立位置选择参考比较三个轴、边界裁剪和特化分支。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-26084",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 26084,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/26084",
+    "base": "f968ad82d79954b83d773034a68f6c52ac17b38b",
+    "target": "73889b2602ad04b867d9348b8a643c558e91ca91",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/73889b2602ad04b867d9348b8a643c558e91ca91.diff",
+    "target_snapshot": "cb4c3f8e4367b93d40a70b7abab674503fe9c1e10b2e697124f7b4427098ee5a",
+    "files": [
+      "vllm_ascend/ops/triton/qwen4_exp/qsa_compressed_cache.py"
+    ],
+    "symbols": [
+      "_compress_qsa_groups_norm_mrope_store_segments_kernel"
+    ],
+    "purpose": "校准 A5 的 QSA 分段 RMSNorm 舍入。",
+    "changes": [
+      "导入 insert_slice，把三个片段组装成一行再按列归约。"
+    ],
+    "levels": [
+      "L0",
+      "L1",
+      "L2"
+    ],
+    "dependencies": [
+      "依赖跨文件 JIT 函数、常量维度、缓存写入及图内发射。"
+    ],
+    "conditions": "Qwen4Exp 分段压缩缓存，BF16，A5 归约。",
+    "resources": "Qwen4Exp 及匹配的 Ascend 950 运行环境。",
+    "support": "已从原始父提交和目标提交静态提取完整差异并识别入口，未验证运行时。",
+    "gap": "不能用旧舍入结果作为新版标准，需要独立基准和实际分支命中。",
+    "verification": "对三个片段和完整缓存按位置比对新版独立启动，检查图回放。",
+    "minimal_case": "Qwen4Exp 分段压缩缓存，BF16，A5 归约。对三个片段和完整缓存按位置比对新版独立启动，检查图回放。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-26070",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 26070,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/26070",
+    "base": "4a155ed8bbbfed15b13b0b73cc1b43dbb93e5acb",
+    "target": "27601f309c21d0411cd36dda4b30a1962b59ce37",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/27601f309c21d0411cd36dda4b30a1962b59ce37.diff",
+    "target_snapshot": "83ee6bad6907ee809774d20939a7343324aa597f554ce1096739e5343b1648e1",
+    "files": [
+      "vllm_ascend/attention/dsa_v41.py"
+    ],
+    "symbols": [
+      "AscendDSAV41Impl._project_output"
+    ],
+    "purpose": "减少 DeepSeek V4.1 O 投影补零的分配和切片写入。",
+    "changes": [
+      "用 F.pad 取代先 new_zeros 再写有效行。"
+    ],
+    "levels": [
+      "L0",
+      "L2"
+    ],
+    "dependencies": [
+      "依赖注意力实现对象、投影缓冲及图中张量维度。"
+    ],
+    "conditions": "DeepSeek V4.1 的输出行数和隐藏层行数不相等。",
+    "resources": "DeepSeek V4.1 及兼容的昇腾部署。",
+    "support": "已从原始父提交和目标提交静态提取完整差异并识别入口，未验证运行时。",
+    "gap": "尚未用目标模型验证行数不等的路径。",
+    "verification": "短行和等长两种形状同时验证投影结果，记录补齐分支命中。",
+    "minimal_case": "DeepSeek V4.1 的输出行数和隐藏层行数不相等。短行和等长两种形状同时验证投影结果，记录补齐分支命中。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-26033",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 26033,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/26033",
+    "base": "901e0afc014ebc3e4f0071f1956d42f368ff37cc",
+    "target": "1d07dc7d68b4ab6936a8ac8df858b03a8fa82087",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/1d07dc7d68b4ab6936a8ac8df858b03a8fa82087.diff",
+    "target_snapshot": "a8743bfc30b1f074481bc947fd65ad436e9394d40c7b624d8c926c0ea6dc6f99",
+    "files": [
+      "tests/ut/models/test_qwen4_exp_cache_config.py",
+      "vllm_ascend/models/qwen4_exp/cache_config.py"
+    ],
+    "symbols": [
+      "build_qwen4_kv_cache_layout"
+    ],
+    "purpose": "修复 Qwen4 BF16 QSA 奇数页导致的交替槽位对齐偏差。",
+    "changes": [
+      "将非 MX 的槽尾对齐提高到原对齐与 128 的最小公倍数，保留页步长和槽内偏移。"
+    ],
+    "levels": [
+      "L0",
+      "L2",
+      "L4"
+    ],
+    "dependencies": [
+      "需重建槽位存储、各层视图和引用物理地址的图，核验 KV 传输协定。"
+    ],
+    "conditions": "BF16 Union GBSA，奇数和偶数页数。",
+    "resources": "Qwen4Exp 及匹配的 Ascend 950 运行环境。",
+    "support": "完整差异已核对，静态规划阻塞，尚未验证运行时。",
+    "gap": "现有逻辑配额更新不能改变已分配的槽位地址。",
+    "verification": "按原测试的 4035、4036 块核查槽首 128 字节对齐和 backing_size，再验证设备读写和回滚。",
+    "minimal_case": "BF16 Union GBSA，奇数和偶数页数。按原测试的 4035、4036 块核查槽首 128 字节对齐和 backing_size，再验证设备读写和回滚。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
   }
 ]

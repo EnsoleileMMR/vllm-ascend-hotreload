@@ -10,6 +10,16 @@ python -m benchmarks.rsi_coverage --context '{"task_id":"fusion-v2","device":"cp
 
 无参数时只统计 [vLLM](../benchmarks/cases/vllm.json) 和 [vLLM-Ascend](../benchmarks/cases/ascend.json) 案例库。案例说明与本次输入的实测结果分开。没有提供回执时，各阶段成功率未知，人工列出的层级、符号和支持说明不计入引擎识别率。
 
+### 核对历史版本
+
+已有可信的本地完整克隆时，可以直接读取 Git 对象。下例不切换分支、不导入目标代码，也不访问服务。
+
+```bash
+python -m benchmarks.pin_history /src/vllm-ascend ascend-26361 ascend-26172 ascend-26047 ascend-26084 ascend-26070 ascend-26033 > pinned.jsonl
+```
+
+工具检查第一父提交、完整文件清单、源树与目标版本各文件摘要。已固定 `target_snapshot` 时还会核对快照。每行列出静态入口或阻塞原因，遇到缺失提交、文件类型或权限变化时中止。静态结果不能作为试验成功回执。独立复现时还需人工核对运行条件、编译制品与实际服务部署。
+
 ### 在原始父提交上复现
 
 [vLLM-Ascend #26361](https://github.com/vllm-project/vllm-ascend/pull/26361) 在单机 950DT、Qwen4-35B-A3B、TP2 下验证。独立启动父提交，在隔离工作树应用完整差异，用 `git write-tree` 核对目标提交的树和四个文件的摘要。固定请求未命中，使用[指定 token 的工作负载](WORKLOAD.zh-CN.md)后每个 Worker 发射新版内核 4 次、旧版 0 次。更新 0.242 秒，暂停接单 10.631 秒，含验证与恢复的试验共 11.273 秒。吞吐差异无法判定。
