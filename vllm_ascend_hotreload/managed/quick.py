@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+import re
 import sys
 import time
 import uuid
@@ -58,6 +59,43 @@ def parse(argv):
     return args
 
 
+def _schedule_result(out, engine):
+    """The old reference and an approved cold target can legitimately differ."""
+    policy = engine.get("policy")
+    if policy not in ("approved-cold-target", "unchanged", "restore-startup"):
+        return
+    if "reference_status" in engine:
+        out["reference_status"] = engine["reference_status"]
+    match = out.pop("matches_reference", None)
+    if type(match) is bool:
+        out["matches_baseline"] = match
+    if policy == "approved-cold-target":
+        out["validation"] = "cold_target"
+        pin = engine.get("reference_pin")
+        if isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin):
+            out["reference_pin"] = pin
+            if out["code"] in ("TRIAL_RESTORED", "COMMITTED"):
+                out["canary_match"] = True
+    else:
+        out["validation"] = "startup" if policy == "restore-startup" else "unchanged_baseline"
+        if type(match) is bool:
+            out["canary_match"] = match
+    restored = (engine.get("restoration") or {}).get("after") or engine.get("restored")
+    observed = {}
+    for phase, sample in (("before", engine.get("before")), ("after", engine.get("after")),
+                          ("restored", restored)):
+        if not sample:
+            continue
+        cores = sample.get("per_core_metrics") or [sample.get("metrics") or {}]
+        peaks = {k: [m[k] for m in cores] for k in ("peak_active_reqs", "peak_scheduled_tokens",
+                                                    "peak_contended_prefill_tokens")
+                 if all(type(m.get(k)) is int for m in cores)}
+        if peaks:
+            observed[phase] = peaks
+    if observed:
+        out["observed"] = observed
+
+
 def compact(reply):
     out = {k: reply[k] for k in ("code", "request_id", "revision", "base_revision", "replayed",
                                  "trial_id", "baseline_restored", "performance", "reason", "next_action",
@@ -103,6 +141,7 @@ def compact(reply):
         key = "matches_target" if validation["basis"] == "cold_target" else "matches_baseline"
         if isinstance(validation.get(key), bool):
             out["canary_match"] = validation[key]
+    _schedule_result(out, engine)
     if runtime.get("kind") in ("python", "native", "triton") and plan.get("modify"):
         stats = [(w.get("active") or {}).get("stats") or {} for w in engine.get("workers", [])]
         targets = len(plan["spec"].get("targets") or [runtime.get("site")])

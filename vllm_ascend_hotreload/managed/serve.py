@@ -45,7 +45,7 @@ def claim(root):
 
 
 async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue_capacity=256, queue_timeout=90,
-                pd_peer=None, limits_profile=None, limits_pins=(), boot_worktree=None,
+                pd_peer=None, limits_profile=None, limits_pins=(), limits_ref=None, boot_worktree=None,
                 restart_profile=None, restart_ref=None, auto_workspace=False, native_dir=None):
     if not 0 <= queue_capacity <= 65536 or not 1 <= queue_timeout <= 3600:
         raise ValueError("queue capacity must be 0–65536 and timeout must be 1–3600 seconds")
@@ -67,7 +67,7 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue
             if Path.cwd().resolve().is_relative_to(Path(workspace)):
                 raise ValueError("launch from outside the editable workspace")
         from ..live.reference import configure
-        configure(env, limits_profile, limits_pins)
+        configure(env, limits_profile, limits_pins, receipt=limits_ref, workspace=workspace or boot_worktree)
         from . import restart_reference
         restart = restart_reference.configure(env, session, native, boot_worktree, restart_profile,
                                               restart_ref, workspace)

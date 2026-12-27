@@ -1245,6 +1245,9 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             self.control.limit_pins = {"a" * 64}
             self.assertEqual((await self.control.handle("limits-reference", self.body("pin", spec)))[0], 409)
             self.control.limit_pins = set()
+            self.control.limit_store = {"root": "/unused"}
+            self.assertEqual((await self.control.handle("limits-reference", self.body("store", spec)))[0], 409)
+            self.control.limit_store = None
             self.client.get_num_unfinished_requests = lambda: 1
             attempt = self.body("busy-cal", spec, on_busy="refuse")
             status, result = await self.control.handle("limits-reference", attempt)

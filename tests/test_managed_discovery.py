@@ -56,7 +56,8 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
             self.commands.append(msg)
             member = {"topology": {"dp": 2}, "serving_port": 8123, "instance": "private"}
             return {"code": "GROUP_READY", "frontends": [member, member], "revision": 3,
-                    "session": "s-1", "spec": {"model": "private"}}
+                    "session": "s-1", "spec": {"settings": {"model": "private", "max_num_active_reqs": 7,
+                                                             "long_prefill_token_threshold": 0, "secret": 10}}}
 
         server = await ipc.listen(ipc.directory(name, create=True) / ipc.CONTROL, snapshot)
         self.addAsyncCleanup(server.wait_closed)
@@ -88,7 +89,9 @@ class Discovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["next_after"], "alpha")
         self.assertEqual(response["deployments"], [{"target": "alpha", "code": "GROUP_READY", "session": "s-1",
                                                    "api_count": 2, "revision": 3, "topology": {"dp": 2},
-                                                   "serving_port": 8123}])
+                                                   "serving_port": 8123,
+                                                   "limits": {"max_num_active_reqs": 7,
+                                                              "long_prefill_token_threshold": 0}}])
         tail = await discovery.discover(after=response["next_after"])
         self.assertIsNone(tail["next_after"])
         self.assertEqual(tail["deployments"][0], {"target": "old", "code": "UNAVAILABLE"})

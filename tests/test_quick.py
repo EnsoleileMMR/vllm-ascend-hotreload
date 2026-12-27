@@ -145,6 +145,42 @@ class Quick(unittest.TestCase):
         self.assertNotIn("baseline_restored", undo)
         self.assertEqual(undo["restored_revision"], 10)
 
+    def test_cold_limit_approval_distinguishes_prior_and_target(self):
+        def sample(*peaks):
+            return {"per_core_metrics": [{"peak_active_reqs": n, "steps": 10} for n in peaks]}
+
+        engine = {"policy": "approved-cold-target", "reference_pin": "a"*64, "matches_reference": False,
+                  "reference_status": "APPROVED",
+                  "limit_difference": {"code": "TOKENS_CHANGED"}, "before": sample(8),
+                  "after": sample(7), "restoration": {"after": sample(8)}}
+        info = quick.compact({"code": "TRIAL_RESTORED", "evidence": {"engine": engine}})
+        self.assertTrue(info["canary_match"])
+        self.assertFalse(info["matches_baseline"])
+        self.assertNotIn("matches_reference", info)
+        self.assertEqual(info["validation"], "cold_target")
+        self.assertEqual(info["reference_pin"], "a"*64)
+        self.assertEqual(info["reference_status"], "APPROVED")
+        self.assertEqual(info["limit_difference"]["code"], "TOKENS_CHANGED")
+        self.assertEqual(info["observed"], {k: {"peak_active_reqs": [n]}
+                                            for k, n in (("before", 8), ("after", 7), ("restored", 8))})
+        for code, pin in (("RECOVERY_REQUIRED", "a"*64), ("COMMITTED", "bad")):
+            info = quick.compact({"code": code, "evidence": {**engine, "reference_pin": pin}})
+            self.assertNotIn("canary_match", info)
+
+    def test_limit_rejection_and_undo_name_the_actual_baseline(self):
+        engine = {"policy": "unchanged", "matches_reference": False,
+                  "after": {"per_core_metrics": [{"peak_scheduled_tokens": 111}, {"peak_scheduled_tokens": 114}]},
+                  "restored": {"metrics": {"peak_scheduled_tokens": 128}}}
+        info = quick.compact({"code": "REJECTED", "evidence": engine})
+        self.assertFalse(info["canary_match"])
+        self.assertEqual(info["validation"], "unchanged_baseline")
+        self.assertEqual(info["observed"]["after"]["peak_scheduled_tokens"], [111, 114])
+        self.assertEqual(info["observed"]["restored"]["peak_scheduled_tokens"], [128])
+        info = quick.compact({"code": "ROLLED_BACK", "evidence": {
+            "engine": {"policy": "restore-startup", "matches_reference": True}}})
+        self.assertEqual(info["validation"], "startup")
+        self.assertTrue(info["canary_match"])
+
     def test_triton_coverage_excludes_sibling_branches(self):
         plan = {"spec": {"kind": "triton"}, "modify": ["worker:0", "worker:1"],
                 "runtime": {"kind": "triton", "levels": ["L1", "L2"], "recapture": True}}

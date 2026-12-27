@@ -134,6 +134,40 @@ ascend-hotreload --target cold limits-reference --prior-max-num-active-reqs 8 \
 
 Run this as the first transaction on that cold service. It closes admission, measures the original workload twice on the new limits and returns a receipt without advancing the publication revision. Check the two samples and metadata. On explicit approval, launch the separate original deployment with the same `--limits-profile BUILD_ID`, `--limits-pin APPROVED_SHA256`, and the original effective limit of 8. Plan a regular scheduler change to 4. The exception applies only to a matching fingerprint, configuration transition and candidate output. Rollback must still match the original baseline. Reuse the request ID for a retry. Paired and grouped engines cannot use this exception.
 
+To keep the original engine resident across calibration rounds, opt in once with
+`hr serve --limits-profile BUILD_ID --limits-ref DIR -- vllm serve ...`.
+Create a dedicated directory outside the edit workspace with mode 0700.
+Only put reviewed approvals in it. A user who can write there can authorize output changes.
+Keep the independent cold service free of both `--limits-ref` and `--limits-pin`.
+Save its full JSON response outside the directory. Review the identity, prior and desired
+settings, both observations, and the output digest before publishing.
+
+```bash
+# On the independent cold deployment, as its first transaction
+ascend-hotreload --target cold limits-reference --prior-max-num-active-reqs 8 \
+  --prior-max-num-scheduled-tokens 2048 --prior-long-prefill-token-threshold 0 \
+  --request-id cold-7 --json > cold-7.json
+
+# On the original host, after explicit review of cold-7.json
+set -eu
+test -n "$DIR" && test -d "$DIR" || exit 1
+pin=$(python -c 'import json, re, sys; p=json.load(open(sys.argv[1]))["pin"]; print(re.fullmatch("[0-9a-f]{64}",p)[0])' cold-7.json)
+install -m 600 cold-7.json "$DIR/$pin.json"
+echo '{"settings":{"max_num_seqs":7}}' | hr try --target dev --spec - --benchmark 0 --request-id test-7
+```
+
+The example assumes the independent service was started with `--max-num-seqs 8 --max-num-active-seqs 7`.
+The directory is consulted only on a changed scheduler result, including a later apply by trial ID.
+An exact pin binds the two samples to the profile, model configuration, runtime versions, workload,
+limits and output. It cannot independently attest to the weights or the origin of a file.
+The receipt must be a single-link, owner-only regular file. Missing or invalid receipts never
+approve a difference. The short response reports `reference_status`, the basis of comparison
+in `validation`, and observed per-core peaks in `observed.before`, `after`, and `restored` when available.
+Move a receipt out of the directory to revoke future approvals. An active publication stays active
+until rollback. Retry changed inputs or a changed approval with a **new** request ID.
+An explicit `--limits-ref FILE` loads a single pin at startup, just like `--limits-pin`.
+Directory removal cannot revoke those startup pins.
+
 ### Experimental paired verification
 
 For two independently managed services using Ascend `MooncakeConnectorV1` and distinct `kv_producer` and `kv_consumer` roles, enroll both sides with `serve --name prefill --pd-peer decode` and `serve --name decode --pd-peer prefill`. Supply the full native vLLM commands after their separators. If the peers run on different hosts, supply an absolute path to a securely forwarded peer controller socket on **each** machine. Use private mode-0700 parent directories and the same trusted operator. This grants full management access. The plugin never creates a tunnel or an extra TCP listener.

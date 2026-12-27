@@ -40,6 +40,13 @@ async def _inspect(path, slots, timeout):
             for field in ("topology", "serving_port"):
                 if members and all(m.get(field) == members[0].get(field) for m in members):
                     row[field] = members[0].get(field)
+            if row["code"] in ("READY", "GROUP_READY"):
+                settings = (reply.get("spec") or {}).get("settings") or {}
+                limits = {k: settings[k] for k in ("max_num_active_reqs", "max_num_scheduled_tokens",
+                                                   "long_prefill_token_threshold", "kv_allocatable_blocks")
+                          if type(settings.get(k)) is int}
+                if limits:
+                    row["limits"] = limits
             return row
         except (OSError, ValueError, RecursionError, asyncio.TimeoutError, asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError):

@@ -33,7 +33,13 @@ hr rollback
 | Python 方法或模块函数 | 改编辑区后运行 `hr try` | 检查 `coverage.hit_workers`、`coverage.workers` 和 `canary_match` |
 | Triton 算子或它的线性内联依赖 | 改一个已有适配的 JIT 定义后运行 `hr try` | `rebuilt_chain` 给出重建顺序。需要重捕图时，`levels` 同时包含 L1 和 L2 |
 | 受信任的 HC 算子 | 按下方步骤编译，运行 `hr try --spec "$BUILDS/hc512.json"` | 对照 `artifact.sha256`、`coverage` 和 `canary_match` |
-| 调度上限 | `echo '{"settings":{"max_num_seqs":7}}' \| hr try --benchmark 0 --spec -` | 不一致时检查 `limit_difference` 和 `baseline_restored` |
+| 调度上限 | `echo '{"settings":{"max_num_seqs":7}}' \| hr try --benchmark 0 --spec -` | 看 `observed` 中各 EngineCore 的峰值。输出变化时检查 `limit_difference` 和 `baseline_restored` |
+
+### 调度变化后如何验证
+
+`hr` 的 `limits` 显示当前已发布的有效上限。调并发可能改变组批方式，即使代码正确，新旧服务的输出也可能不同。默认遇到这种差异会拒绝并验证恢复结果。对单引擎开发服务，可以在启动时加 `--limits-profile BUILD_ID --limits-ref DIR`。将独立冷启动得到并经审核的完整回执放入私有目录后，用新请求 ID 重试，无需重启热服务。[生成、审核和撤销基准](docs/MANAGED.md#independent-scheduler-calibration)
+
+Agent 先看 `code` 判断事务结果，再看 `validation` 和 `canary_match`。当 `validation=cold_target` 时，`matches_baseline=false` 和 `canary_match=true` 可以同时成立，表示与原服务有差异，但匹配经批准的新版冷启动样本。单次抽样无法保证所有输入等价。
 
 ### 在开发服务运行时编译并试用 Ascend C
 

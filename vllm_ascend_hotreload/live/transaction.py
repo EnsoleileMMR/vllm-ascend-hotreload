@@ -11,7 +11,7 @@ import uuid
 
 from .plan import classify
 from . import host, quota_control, schedule_control
-from .reference import limit_difference, reference, valid_prior
+from .reference import approval, limit_difference, reference, valid_prior
 from ..managed import progress
 
 
@@ -613,9 +613,10 @@ async def _change_limits(c, spec, undo, settings, out):
                 "baseline": "startup" if undo else "pre_change",
                 **limit_difference(baseline, trial, replicas),
             }
-        if not undo and not matches and c.limit_pins and not getattr(c, "group", None):
+        if not undo and not matches and (c.limit_pins or c.limit_store) and not getattr(c, "group", None):
             evidence = reference(c, before, prior, desired, trial)
-            if evidence["pin"] in c.limit_pins:
+            out["reference_status"] = approval(c, evidence["pin"])
+            if out["reference_status"] == "APPROVED":
                 out.update(policy="approved-cold-target", reference_pin=evidence["pin"])
                 matches = True
         _require(matches, "changed scheduling alters reference answers or probabilities")
@@ -1006,8 +1007,8 @@ async def handle(c, action, body):
                 }, "unexpected cold target parameters")
                 out.update(await cold_sample(c, on_busy=on_busy))
             elif calibrate:
-                _require(not c.group and os.getenv("RSI_LIVE_LIMITS_PROFILE") and not c.limit_pins,
-                         "use an independent cold service with --limits-profile and no approved pins")
+                _require(not c.group and os.getenv("RSI_LIVE_LIMITS_PROFILE") and not c.limit_pins and not c.limit_store,
+                         "use an independent cold service with --limits-profile and no approved references")
                 _require(set(operation) == {"prior"} and set(body) <= {
                     "instance", "expected_epoch", "request_id", "prior", "on_busy", "max_level"
                 } and cap in ("L4", "L5", "L6"), "unexpected cold reference parameters")

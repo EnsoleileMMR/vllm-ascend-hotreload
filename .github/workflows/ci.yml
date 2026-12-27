@@ -23,6 +23,8 @@ jobs:
           python -c "from vllm_ascend_hotreload.api.api_router import create_app"
           python -c "from vllm_ascend_hotreload.live.plugin import LivePlugin"
           ascend-hotreload --help
+          hr --help
+          hr try --help
       - name: Check launch scripts
         run: |
           for script in run.sh serve_local.sh serve_live.sh boot.sh native/build.sh native/build_live.sh native/hc_build.sh; do bash -n "$script"; done

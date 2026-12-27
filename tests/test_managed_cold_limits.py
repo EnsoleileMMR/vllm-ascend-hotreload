@@ -1,8 +1,10 @@
 """Pin a scheduler target from a separate cold deployment. No NPU required."""
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -60,6 +62,9 @@ class Configuration(unittest.TestCase):
         opt = parse(["serve", "--name", "test", "--limits-profile", "tp2-stock",
                      "--limits-pin", "f" * 64, "--", *native])
         self.assertEqual((opt.limits_profile, opt.limits_pin, opt.native), ("tp2-stock", ["f" * 64], native))
+        opt = parse(["serve", "--name", "test", "--limits-profile", "tp2-stock",
+                     "--limits-ref", "/trusted", "--", *native])
+        self.assertEqual((opt.limits_ref, opt.native), ("/trusted", native))
 
     def test_signing_domain_is_independent_and_default_has_no_effect(self):
         env = {"RSI_LIVE_PROFILE": "random-session", "RSI_LIVE_LIMITS_REFS": "a" * 64}
@@ -90,6 +95,77 @@ class Configuration(unittest.TestCase):
         invalid["evidence"]["desired"]["max_num_active_reqs"] = 2
         self.assertFalse(reference.confirmed(invalid, PRIOR))
         self.assertFalse(reference.confirmed(receipt(), TARGET))
+
+
+@unittest.skipUnless(os.name == "posix", "private local approval store")
+class LimitStore(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.store = self.root / "trusted"
+        self.store.mkdir(mode=0o700)
+        self.pin = receipt()["pin"]
+        self.path = self.store / (self.pin + ".json")
+        self.record = {"code": "REFERENCE", "revision": 0, "profile": "tp2-stock",
+                       "evidence": receipt(), "pin": self.pin}
+        env = {}
+        reference.configure(env, "tp2-stock", [], receipt=self.store)
+        with patch.dict(os.environ, env):
+            self.control = SimpleNamespace(limit_store=reference.approval_store(), profile="tp2-stock",
+                                           instance="live", limit_pins=reference.references())
+
+    def publish(self):
+        self.path.write_text(json.dumps(self.record))
+        self.path.chmod(0o600)
+
+    def test_live_enrollment_and_removal_are_seen_without_restarting(self):
+        self.assertEqual(reference.approval(self.control, self.pin), "MISSING")
+        self.publish()
+        self.assertEqual(reference.approval(self.control, self.pin), "APPROVED")
+        self.assertEqual(reference.approval(self.control, "0" * 64), "MISSING")
+        self.control.instance = "one"
+        self.assertEqual(reference.approval(self.control, self.pin), "INVALID")
+        self.control.instance = "live"
+        self.path.unlink()
+        self.assertEqual(reference.approval(self.control, self.pin), "MISSING")
+
+    def test_reread_rejects_changed_or_misfiled_receipts(self):
+        self.publish()
+        env = {}
+        reference.configure(env, "tp2-stock", [], receipt=self.path)
+        self.assertEqual(env["RSI_LIVE_LIMITS_REFS"], self.pin)
+        for profile, path in (("other", self.path), (None, self.store), ("tp2-stock", "")):
+            with self.assertRaises(ValueError):
+                reference.configure({}, profile, [], receipt=path)
+        with self.assertRaises(ValueError):
+            reference.configure({}, "tp2-stock", [], receipt=self.store, workspace=self.root)
+        self.record["evidence"]["repeat"]["output"] = "a" * 64
+        self.publish()
+        self.assertEqual(reference.approval(self.control, self.pin), "INVALID")
+        self.record["evidence"] = receipt()
+        self.record["revision"] = 1
+        self.publish()
+        self.assertEqual(reference.approval(self.control, self.pin), "INVALID")
+        self.record["revision"] = 0
+        self.record["evidence"]["evidence"]["desired"]["max_num_active_reqs"] = 3
+        self.record["pin"] = self.record["evidence"]["pin"] = reference._hash(self.record["evidence"]["evidence"])
+        self.publish()
+        self.assertEqual(reference.approval(self.control, self.pin), "INVALID")
+
+    def test_permissions_links_and_directory_replacement_fail_closed(self):
+        self.publish()
+        self.path.chmod(0o666)
+        self.assertEqual(reference.approval(self.control, self.pin), "INVALID")
+        self.path.chmod(0o600)
+        other = self.root / "outside"
+        self.path.rename(other)
+        self.path.symlink_to(other)
+        self.assertEqual(reference.approval(self.control, self.pin), "INVALID")
+        self.store.rename(self.root / "old")
+        self.store.mkdir(mode=0o700)
+        self.publish()
+        self.assertEqual(reference.approval(self.control, self.pin), "INVALID")
 
 
 @unittest.skipUnless(os.name == "posix", "fsynced Unix receipt directory")

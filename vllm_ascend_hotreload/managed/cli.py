@@ -47,6 +47,8 @@ def serve_arguments(parser, *, quick=False):
     parser.add_argument("--limits-profile", help="operator ID binding the cold and hot scheduler environments")
     parser.add_argument("--limits-pin", action="append", default=[],
                         help="approve the exact SHA256 from an independent limits-reference run (repeatable)")
+    parser.add_argument("--limits-ref", metavar="FILE_OR_DIR",
+                        help="trust a private limits-reference receipt or directory of approved <pin>.json files")
     parser.add_argument("--pd-peer", help="experimental paired verification with a named peer or private socket")
     parser.add_argument("--queue-capacity", type=int, default=256,
                         help="maximum waiting HTTP requests per frontend during reload (0 to refuse)")
@@ -59,6 +61,7 @@ def launch(args, *, quick=False):
     return serve(args.name, args.native, args.workspace, args.enable_reconfigure,
                  queue_capacity=args.queue_capacity, queue_timeout=args.queue_timeout,
                  pd_peer=args.pd_peer, limits_profile=args.limits_profile, limits_pins=args.limits_pin,
+                 limits_ref=args.limits_ref,
                  boot_worktree=args.boot_worktree, restart_profile=args.restart_profile,
                  restart_ref=args.restart_ref, auto_workspace=quick and not args.boot_worktree,
                  native_dir=getattr(args, "native_dir", None))

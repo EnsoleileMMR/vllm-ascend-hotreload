@@ -4,7 +4,10 @@ import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
 import os
+from pathlib import Path
 import re
+
+_DIRECTORY = "ASCEND_HOTRELOAD_LIMITS_DIRECTORY"
 
 
 def profile():
@@ -13,16 +16,81 @@ def profile():
     return os.getenv("RSI_LIVE_LIMITS_PROFILE") or os.getenv("RSI_LIVE_PROFILE")
 
 
-def configure(env, name, pins):
-    if name is None and not pins:
+def configure(env, name, pins, *, receipt=None, workspace=None):
+    env.pop(_DIRECTORY, None)
+    if name is None and not pins and receipt is None:
         return
     if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
         raise ValueError("supply a stable --limits-profile ID for the exact model and runtime")
+    if receipt is not None:
+        if not receipt:
+            raise ValueError("provide a non-empty --limits-ref path")
+        path = Path(receipt).expanduser().absolute()
+        if path.is_symlink() or path.resolve(strict=True) != path:
+            raise ValueError("use the real scheduler reference path")
+        if workspace and path.is_relative_to(Path(workspace).resolve()):
+            raise ValueError("keep the scheduler references outside the editable workspace")
+        if path.is_dir():
+            env[_DIRECTORY] = json.dumps(_store(path))
+        else:
+            pins = [*pins, _approved_file(path, name)["pin"]]
     if len(pins) > 32 or any(not re.fullmatch(r"[0-9a-f]{64}", p) for p in pins):
         raise ValueError("supply up to 32 SHA256 --limits-pin values")
     env["RSI_LIVE_LIMITS_PROFILE"] = name
     # A named cold run starts with no approved exceptions unless supplied.
     env["RSI_LIVE_LIMITS_REFS"] = ",".join(pins)
+
+
+def _store(path):
+    from ..managed.ipc import private
+    info = private(path).stat()
+    if path.resolve(strict=True) != path:
+        raise ValueError("scheduler reference directory changed")
+    return {"root": str(path), "dev": info.st_dev, "ino": info.st_ino}
+
+
+def approval_store():
+    value = os.getenv(_DIRECTORY)
+    return json.loads(value) if value else None
+
+
+def _approved_file(path, deployment):
+    from ..managed.ipc import MAX_OUT, decode
+    from .approved import _read
+    try:
+        record = decode(_read(path, MAX_OUT, secret=True))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("use a private, valid limits-reference receipt") from exc
+    data = record.get("evidence") if type(record) is dict else None
+    if (not isinstance(data, dict) or record.get("code") != "REFERENCE" or data.get("code") != "REFERENCE"
+            or type(record.get("revision")) is not int or record["revision"] != 0
+            or type(data.get("epoch")) is not int or data["epoch"] != 0
+            or not isinstance(data.get("instance"), str) or not data["instance"]
+            or record.get("profile") != deployment or record.get("pin") != data.get("pin")
+            or not confirmed(data, {}) or data["evidence"]["deployment"] != deployment):
+        raise ValueError("invalid or incompatible cold scheduler receipt")
+    return data
+
+
+def approval(c, pin):
+    """Only the operator can enroll a directory. The request never supplies a path."""
+    if pin in c.limit_pins:
+        return "APPROVED"
+    store = c.limit_store
+    if not store:
+        return "UNLISTED"
+    try:
+        root = Path(store["root"])
+        if not re.fullmatch("[0-9a-f]{64}", pin) or _store(root) != store:
+            return "INVALID"
+        data = _approved_file(root / (pin + ".json"), c.profile)
+        if data["pin"] == pin and data["instance"] != c.instance:
+            return "APPROVED"
+    except FileNotFoundError:
+        return "MISSING"
+    except (OSError, ValueError, RecursionError):
+        pass
+    return "INVALID"
 
 
 def references():

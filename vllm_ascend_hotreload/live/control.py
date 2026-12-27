@@ -4,7 +4,7 @@ from collections import OrderedDict
 import os
 import uuid
 
-from .reference import profile, references
+from .reference import approval_store, profile, references
 from .journal import Journal
 
 
@@ -28,6 +28,7 @@ class Controller:
         self.scheduler_state = self.quota = self.quota_reference = None
         self.profile = profile()
         self.limit_pins = references()
+        self.limit_store = approval_store() if self.managed else None
         self.audit = os.getenv("RSI_LIVE_AUDIT_WEIGHTS") == "1"
         self.journal = Journal(os.getenv("RSI_LIVE_JOURNAL_DIR"), self.instance)
         self.receipts = OrderedDict()
