@@ -140,6 +140,7 @@ class Controller:
                       and isinstance(s.get("operation"), dict)
                       and s["operation"].get("request_id") == self.uncertain]
             return {"code": code, "frontends": members, "pending_recovery": self.uncertain,
+                    **({"workspace": str(self.workspace.root)} if getattr(self, "workspace", None) else {}),
                     **({"restart": {k: v for k, v in self.restart.items() if not k.startswith("_")}}
                        if getattr(self, "restart", None) else {}),
                     "operation": active[0] if len(active) == 1 else None,

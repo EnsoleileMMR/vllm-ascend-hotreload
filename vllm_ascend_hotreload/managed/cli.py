@@ -159,6 +159,18 @@ def parse(argv):
     return args
 
 
+def read_spec(path):
+    """Both clients accept a bounded JSON request from a file or stdin."""
+    if path == Path("-"):
+        content = sys.stdin.buffer.read(16385)
+    else:
+        with path.open("rb") as f:
+            content = f.read(16385)
+    if len(content) > 16384:
+        raise ValueError("spec exceeds 16 KiB")
+    return decode(content)
+
+
 def message(args):
     from ..live_cli import _spec, _Error
     data = {k: v for k, v in vars(args).items() if k in (
@@ -210,14 +222,7 @@ def message(args):
                 "long_prefill_token_threshold", "kv_allocatable_blocks",
             )):
                 raise ValueError("a declarative spec must not be mixed with flags")
-            if args.spec == Path("-"):
-                content = sys.stdin.buffer.read(16385)
-            else:
-                with args.spec.open("rb") as f:
-                    content = f.read(16385)
-            if len(content) > 16384:
-                raise ValueError("spec exceeds 16 KiB")
-            data["desired"] = decode(content)
+            data["desired"] = read_spec(args.spec)
         elif args.worktree is not None:
             if any(getattr(args, key) is not None for key in (
                 "variant", "max_num_active_reqs", "max_num_scheduled_tokens",

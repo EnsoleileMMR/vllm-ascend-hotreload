@@ -2,6 +2,32 @@
 
 [中文架构与 Agent 操作指南](docs/ARCHITECTURE.zh-CN.md) · [用独立冷启动验证热更新](docs/RESTART_EQUIVALENCE.zh-CN.md) · [托管部署与性能验证](docs/MANAGED.md)
 
+### 先跑通一轮
+
+在装有 vLLM 和 vLLM-Ascend 的 Linux 开发环境安装一次。保持原有启动参数，在编辑目录外运行服务。
+
+```bash
+python -m pip install -e . --no-deps --no-build-isolation
+hr serve --workspace /tmp/my-edits -- vllm serve "$MODEL" "${NATIVE_ARGS[@]}"
+```
+
+第一次启动会把两个已安装包的 Python 源码复制到新的 Git 编辑目录。也可省略 `--workspace`，在同一容器的另一终端运行 `hr` 即可查看目录、服务名和版本。只编辑该目录内的源码，保持 Git HEAD 不变。修改完成后运行以下命令。
+
+```bash
+hr try --request-id exp-01
+hr reload --trial exp-01
+hr rollback
+```
+
+- `hr try` 检查整份改动，试跑后恢复基线，默认每阶段测 3 次。只验证功能用 `--benchmark 0`。返回 `TRIAL_RESTORED` 表示已恢复，性能结论看 `performance.verdict`。
+- `hr reload --dry-run` 只生成计划，查看修改的符号、涉及的进程数、执行层级和重捕图需求。用 `--spec FILE` 或 `--spec -` 代替源码差异可指定已有算子变体或调度参数，同样支持 `hr try`。
+- `hr reload --trial exp-01` 仅应用该轮通过验证的版本。若要限定性能提升，加 `--require-gain`。直接运行 `hr reload` 会验证并应用当前差异。
+- `hr rollback` 撤销最近一次运行时更新，保留磁盘上的编辑。更换已生效的整份源码之前先撤销上一版。
+
+命令默认输出单行 JSON，可加 `--full` 查完整证据。Agent 可以将成功试跑的 `apply` 数组、正式更新的 `undo` 数组直接作为下一次进程的参数，二者绑定原目标、会话和版本。不要拼接 shell 字符串。多个本地服务用 `--target NAME`，对应启动时的 `--name NAME`。重试时复用同一 `--session` 和 `--request-id`，换实验用新 ID。重放的历史结果以 `current_revision` 为现状。一次只对一个本地控制器操作。
+
+首版短命令面向 Worker 内可验证的 Python 函数体修改。通过运行时发现已有对象和函数引用，无需手写方法清单。初始化依赖、作用域不完整等情况会拒绝整次更新。默认要求抽样输出与基线相同，独立冷启动验证及其他变更类型请用下方完整命令。
+
 **独立控制器（实验功能）**　使用 `ascend-hotreload serve --name dev -- vllm serve ...` 保留原生业务端口，另开私有 Unix 套接字。通过 `--target dev` 执行计划、试验、正式提交和回滚。[使用方法、能力限制和事务语义](docs/MANAGED.md)
 
 托管模式按实际启动参数发现 API 和引擎。多 API 实例先统一暂停接入，由一个入口收齐每个 EngineCore 和 Worker 的回执。支持的变更由 `plan` 判定。在两张 Ascend 950DT 上实测了 Qwen4-35B-A3B 的单机 TP2、DP2 和 DP2 加专家并行。完整解码图下已验证三个模型方法、每卡 42 个对象一起重捕。跨机 P/D 和生产负载仍待验证。

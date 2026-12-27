@@ -1,4 +1,5 @@
 """Exercise independent cold and live Workers with real signed source and receipt handling."""
+import asyncio
 from copy import deepcopy
 import importlib.util
 import json
@@ -96,6 +97,58 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         for alias in self.aliases:
             self.assertEqual(alias().tolist()[-1], value)
             self.assertNotIn("forward", vars(alias.__self__))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires private Unix credentials")
+    async def test_hr_subprocess_roundtrip(self):
+        from vllm_ascend_hotreload.managed.ipc import CONTROL, directory, listen
+        env = {"ASCEND_HOTRELOAD_HOME": str(self.root / "home")}
+        server = self.deploy("quick")
+
+        async def hr(*args, code, success=True):
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-B", "-m", "vllm_ascend_hotreload.managed.quick", *args,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+            self.assertEqual(proc.returncode, 0 if success else 1, (out[:600], err[:600]))
+            result = json.loads(out)
+            self.assertEqual(result["code"], code, str(result)[:600])
+            self.assertEqual(result["session"], "quick")
+            self.assertEqual(result["target"], "test")
+            return result
+
+        with patch.dict(os.environ, env):
+            async with await listen(directory("test", create=True) / CONTROL, server.handle):
+                await hr("reload", code="NOOP")
+                self.file.write_bytes(EQUAL)
+                preview = await hr("reload", "--dry-run", code="PLANNED")
+                self.assertEqual(preview["affected"], 2)
+                self.assertEqual(server.transactions_started, 0)
+                trial = await hr("try", "--benchmark", "0", code="TRIAL_RESTORED")
+                self.assertTrue(trial["baseline_restored"])
+                self.assertTrue(trial["canary_match"])
+                self.assertEqual(trial["coverage"]["hit_workers"], 2)
+                self.assertGreaterEqual(trial["coverage"]["calls"], 2)
+                self.assertEqual(trial["snapshot"], preview["snapshot"])
+                self.assertEqual(trial["changed"], [NAME + ".Model.forward"])
+                self.assert_clean()
+                save = trial["apply"][1:]
+                self.file.write_bytes(DIFFERENT)
+                await hr(*save, code="STALE_WORKSPACE", success=False)
+                self.file.write_bytes(EQUAL)
+                await hr(*save, "--require-gain", code="GAIN_NOT_PROVEN", success=False)
+                applied = await hr(*save, "--request-id", "keep", code="COMMITTED")
+                replay = await hr(*save, "--request-id", "keep", code="COMMITTED")
+                self.assertTrue(replay["replayed"])
+                self.assertEqual(applied["revision"], replay["revision"])
+                await hr(*applied["undo"][1:], code="ROLLED_BACK")
+                historical = await hr(*save, "--request-id", "keep", code="COMMITTED")
+                self.assertNotIn("undo", historical)
+                self.assertGreater(historical["current_revision"], historical["revision"])
+                self.assertEqual(self.file.read_bytes(), EQUAL)
+                self.assert_clean()
+                await hr("reload", code="COMMITTED")
+                await hr("rollback", code="ROLLED_BACK")
+                self.assert_clean()
 
     async def test_new_process_runs_changed_constructor_and_reports_lazy_shadowed_or_changed_modules(self):
         startup = BEFORE.replace(b"    def forward(self):", b"""    def __init__(self):
