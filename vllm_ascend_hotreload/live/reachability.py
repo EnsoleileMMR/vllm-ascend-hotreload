@@ -4,7 +4,7 @@ import types
 
 from ..managed.restart import _GRAPH, _STARTUP, _STEP, call_paths
 from ..managed.source import _installed_node
-from .discovery import _function, _symbol
+from .discovery import _descriptor, _function, _mapping, _symbol
 
 
 def _methods(cls):
@@ -26,13 +26,37 @@ def _methods(cls):
             yield name, fn
 
 
-def _calls(fn, possible, *, direct):
+def _capture_calls(node, runner):
+    """Prune only inactive capture setup branches on the actual runner.
+
+    A capture entry may also profile a feature via dummy execute_model calls.
+    Never erase edges inside a forward, a capture stream or an initializer.
+    """
+    storage = _mapping(runner)
+    for stmt in ast.walk(node):
+        if not isinstance(stmt, ast.If):
+            continue
+        guard = stmt.test
+        tests = guard.values if isinstance(guard, ast.BoolOp) and isinstance(guard.op, ast.And) else (guard,)
+        for expr in tests:
+            if (isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.IsNot)
+                    and isinstance(expr.comparators[0], ast.Constant) and expr.comparators[0].value is None
+                    and isinstance(expr.left, ast.Attribute) and isinstance(expr.left.value, ast.Name)
+                    and expr.left.value.id == "self" and expr.left.attr in storage
+                    and storage[expr.left.attr] is None and _descriptor(type(runner), expr.left.attr) is None):
+                stmt.body = []
+                break
+
+
+def _calls(fn, possible, *, direct, capture_runner=None):
     """Check actual call expressions. Merely storing a bound method is not a call."""
     try:
         node = _installed_node(fn)
     except (OSError, TypeError, SyntaxError, IndexError, ValueError):
         # Unavailable source can only add dependencies, never discharge them.
         return possible
+    if capture_runner is not None:
+        _capture_calls(node, capture_runner)
     names = set()
     for item in ast.walk(node):
         if not isinstance(item, ast.Call):
@@ -51,7 +75,7 @@ def _calls(fn, possible, *, direct):
     return possible & names
 
 
-def _live_edges(cls, symbol, aliases, direct, *, module_function=False):
+def _live_edges(cls, symbol, aliases, direct, *, module_function=False, runner=None):
     """Trace callers back to lifecycle roots, avoiding a full scan of imported files."""
     methods = list(_methods(cls))
     owner, name = symbol[1].rsplit(".", 1) if "." in symbol[1] else ("", symbol[1])
@@ -79,7 +103,8 @@ def _live_edges(cls, symbol, aliases, direct, *, module_function=False):
                         refs[name] = target
             if not refs:
                 continue
-            called = _calls(fn, refs.keys(), direct=direct and not module_function)
+            called = _calls(fn, refs.keys(), direct=direct and not module_function,
+                            capture_runner=runner if method == "capture_model" else None)
             if called:
                 if caller not in edges:
                     extra[method] = caller
@@ -113,8 +138,13 @@ def dependencies(index, identity, sites, references):
     if standalone:
         for obj in index.owners.values():
             classes.setdefault(type(obj), (set(), False))
+    runner = index.owners.get("runner")
+    if runner is not None and (_descriptor(type(runner), "__getattribute__") is not object.__getattribute__
+                               or sum(type(o) is type(runner) for o in index.owners.values()) > 1):
+        runner = None
     for cls, (aliases, direct) in classes.items():
-        edges = _live_edges(cls, symbol, aliases, direct, module_function=standalone)
+        edges = _live_edges(cls, symbol, aliases, direct, module_function=standalone,
+                            runner=runner if cls is type(runner) else None)
         for kind, roots in (("startup", _STARTUP), ("graph", _GRAPH), ("step", _STEP)):
             chain = call_paths(edges, roots).get(symbol[1])
             if chain and (kind not in impact or len(chain) < len(impact[kind])):

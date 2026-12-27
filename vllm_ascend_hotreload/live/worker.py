@@ -79,7 +79,13 @@ class Participant:
         self._check_binding(a)
         lineage = []
         if self.stage == "clean":
-            for patch, plan, _, _ in self.layers:
+            for i, (patch, plan, _, _) in enumerate(self.layers):
+                if isinstance(patch, Definitions):
+                    successor = self.layers[i + 1][0] if i + 1 < len(self.layers) else a
+                    if not isinstance(successor, Definitions) or not successor.covers(patch):
+                        raise RuntimeError("underlying source revision drifted")
+                    lineage.append(patch.digest)
+                    continue
                 stats = patch.stats()
                 if not stats["current"] or stats.get("errors"):
                     raise RuntimeError("underlying publication drifted")
@@ -134,7 +140,8 @@ class Participant:
             targets = tuple(spec["targets"])
             if site.startswith("definitions."):
                 from .discovery import resolve_signed
-                live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets)
+                bundle = {}
+                live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets, bundle=bundle)
                 if resolved is not None:
                     resolved.update(live)
                 scopes = [live[key].in_model for key in targets]
@@ -171,13 +178,26 @@ class Participant:
             result = replace(result, targets=targets)
             if site.startswith("definitions."):
                 actions = ["swap_definition" if a == "bind_method" else a for a in result.actions]
+                if bundle:
+                    actions.insert(actions.index("swap_definition"), "link_revision")
+                    levels = ["L0"]
+                    if bundle["jit"]:
+                        actions.insert(actions.index("swap_definition"), "rebuild_changed_jit")
+                        levels.append("L1")
+                    if result.recapture:
+                        levels.append("L2")
+                    result = replace(result, levels=tuple(levels))
                 actions.insert(actions.index("commit"), "remove_probes_and_reverify")
                 graph_targets = tuple(key for key in targets if live[key].in_model and result.recapture)
                 result = replace(result, actions=tuple(actions), capture_targets=graph_targets)
         if self.managed and self.active is not None:
             existing = [self.active_plan, *(plan for _, plan, _, _ in self.layers)]
             occupied = {key for plan in existing for key in (plan.targets or (plan.site,))}
-            if occupied.intersection(targets or (site,)):
+            if isinstance(self.active, Definitions):
+                if (not site.startswith("definitions.") or not occupied.issubset(targets)
+                        or self.active_plan.recapture or len(site.split(".")) != 3):
+                    raise ValueError("incomplete or incompatible definition successor")
+            elif occupied.intersection(targets or (site,)):
                 raise ValueError("site already published, undo it before replacing it")
             if result.recapture:
                 raise ValueError("overlapping graph ownership requires a joint recapture plan")
@@ -201,7 +221,10 @@ class Participant:
 
     def _candidate(self, plan, resolved=None):
         if plan.targets:
-            return packages.build_family(plan, resolved or discover(self.runner))
+            patch = packages.build_family(plan, resolved or discover(self.runner))
+            if isinstance(self.active, Definitions) and not patch.covers(self.active):
+                raise ValueError("wrong predecessor code")
+            return patch
         if plan.kind == "native" and plan.site == hc_native.SITE and not packages.signed(plan.variant):
             return hc_native.prepare(plan.site, plan.variant)
         if packages.signed(plan.variant):
@@ -267,6 +290,9 @@ class Participant:
             from ..managed.restart_reference import boot_targets
             return boot_targets(self.runner, self.worker, compiled=self.compiled, graphs=self.graphs.plan)
         if action == "source_targets":
+            if data["identity"].get("kind") == "jit_consumers" and self.managed:
+                from .joint import consumers
+                return {"matches": consumers(data["identity"]["symbols"])}
             if data["identity"].get("kind") == "triton":
                 from ..managed.triton_edit import find_kernels
                 return {"matches": find_kernels(data["identity"], data["checkout"])}

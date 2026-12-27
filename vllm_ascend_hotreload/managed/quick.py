@@ -33,6 +33,8 @@ def parse(argv):
         sub.add_argument("--request-id", help="reuse for retries within the same session")
         sub.add_argument("--session", help="pin the service launch for safe retries")
         sub.add_argument("--expected-revision", type=int)
+        sub.add_argument("--max-level", choices=tuple(f"L{i}" for i in range(7)),
+                         help="upper bound on the inferred plan, default L4. Does not authorize restart")
         sub.add_argument("--full", action="store_true", help="include the complete controller receipt")
         sub.add_argument("--json", action="store_true", help="JSON is the default")
         if name != "rollback":
@@ -109,6 +111,11 @@ def compact(reply):
         out["changed"] = [source["module"] + "." + source["qualname"]]
     if source.get("snapshot"):
         out["snapshot"] = source["snapshot"]
+    if source.get("changes"):
+        out.update(changes=source["changes"], launches=source["launches"])
+        out["changed"] = [row["symbol"] for row in source["changes"] if row["operation"] != "observe"]
+        if reply["code"] == "PLANNED":
+            out["dependencies"] = source["dependencies"]
     if source.get("blockers"):
         out["blockers"] = [{k: v for k, v in item.items() if k != "processes"}
                            for item in source["blockers"][:8]]
@@ -119,6 +126,8 @@ def compact(reply):
     runtime = plan.get("runtime") or {}
     if runtime.get("levels"):
         out["levels"] = runtime["levels"]
+        out["route"] = ("graph_recapture" if runtime.get("recapture") else
+                        "jit_rebuild" if "L1" in out["levels"] else "in_place")
     if source.get("scope") == "native_artifact":
         out["artifact"] = {k: source[k] for k in ("site", "abi", "sha256")}
     if reply["code"] == "PLANNED":
@@ -126,6 +135,17 @@ def compact(reply):
                    invalidate_prefix_cache=plan["invalidate_prefix_cache"])
     evidence = reply.get("evidence") or {}
     engine = evidence.get("engine") or evidence
+    if engine.get("outcome"):
+        out["outcome"] = engine["outcome"]
+    if "executor_fence_s" in engine:
+        out["executor_fence_s"] = round(engine["executor_fence_s"], 4)
+    if engine.get("resource_delta"):
+        out["resource_delta"] = engine["resource_delta"]
+    if engine.get("timings"):
+        fields = ("prepare", "install", "rebuild", "seal", "commit")
+        timings = engine["timings"]
+        if any(field in timings for field in fields):
+            out["update_s"] = round(sum(timings.get(k, 0) for k in fields), 5)
     for record in (engine, evidence):
         for key in ("reason", "failure_at", "baseline_restored", "limit_difference", "matches_reference"):
             if key in record:
@@ -154,6 +174,11 @@ def compact(reply):
                 out["coverage"]["capture_calls"] = sum(s.get("capture_calls", 0) for s in stats)
             if stats[0].get("rebuilt_chain"):
                 out["rebuilt_chain"] = stats[0]["rebuilt_chain"]
+            if "joint" in stats[0]:
+                out["coverage"]["launches"] = {
+                    name: [s.get("joint", {}).get("launches", {}).get(name, 0) for s in stats]
+                    for name in source.get("launches", [])}
+                out["coverage"]["retired_calls"] = sum(s.get("joint", {}).get("retired_calls", 0) for s in stats)
     if isinstance(engine.get("benchmark"), dict) and "performance" in out:
         runs = engine["benchmark"]
         medians = {k: runs[k]["summary"]["tokens_s"]["median"]
@@ -209,6 +234,8 @@ async def execute(args):
         fields = {"session": session}
     if args.expected_revision is not None:
         fields["expected_revision"] = args.expected_revision
+    if args.max_level is not None:
+        fields["max_level"] = args.max_level
     if args.action == "reload" and args.trial:
         fields["trial_id"] = args.trial
         if args.require_gain:

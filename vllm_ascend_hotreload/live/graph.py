@@ -107,9 +107,11 @@ class Graphs:
         had_attr = "_capture_stream" in vars(manager)
         attr = vars(manager).get("_capture_stream")
         starts, counts = [], {}
+        joint = getattr(candidate, "joint", None)
 
         def counters():
-            return getattr(candidate, "capture_vector", (candidate.capture_calls,))
+            roots = getattr(candidate, "capture_vector", (candidate.capture_calls,))
+            return roots, joint.capture_vector() if joint else ()
 
         def observe(desc):
             stream = old(desc)
@@ -120,10 +122,12 @@ class Graphs:
         try:
             yield counts
             ends = [n for _, n in starts[1:]] + [counters()]
-            for (size, start), end in zip(starts, ends):
+            for (size, (start, first)), (end, last) in zip(starts, ends):
                 if str(size) in counts:
                     raise RuntimeError("duplicate graph capture descriptor")
                 deltas = [b - a for a, b in zip(start, end)]
+                if joint:
+                    joint.record(size, first, last)
                 members = getattr(candidate, "capture_members", getattr(candidate, "members", ()))
                 if members:
                     if len(deltas) != len(members):

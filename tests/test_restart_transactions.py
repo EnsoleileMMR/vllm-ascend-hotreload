@@ -256,6 +256,42 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             damaged.pop(field)
             self.assertFalse(ref.verified(damaged, kept["plan"], "apply"))
 
+    async def test_trial_and_retained_successors_revert_to_their_real_parent(self):
+        service = self.deploy("chain")
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        initial = [f.__func__.__code__ for f in self.aliases]
+        versions = [initial]
+        lineage = []
+        for depth in (1, 2, 3):
+            self.file.write_bytes(BEFORE.replace(b"3.0])", b"3.0])" + b".clone()" * depth))
+            trial = await service.handle({**msg, "action": "trial", "request_id": f"try-{depth}"})
+            self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:800])
+            self.assertEqual(trial["plan"]["source"].get("parent_lineage", []), lineage)
+            for f, prev in zip(self.aliases, versions[-1]):
+                self.assertIs(f.__func__.__code__, prev)
+            keep = await service.handle({"action": "apply", "trial_id": f"try-{depth}",
+                                         "request_id": f"keep-{depth}"})
+            self.assertEqual(keep["code"], "COMMITTED", str(keep)[:800])
+            lineage.append(keep["plan"]["spec"]["variant"])
+            for w in keep["evidence"]["workers"]:
+                self.assertEqual(w["lineage"], lineage)
+            versions.append([f.__func__.__code__ for f in self.aliases])
+            self.assertEqual((await service.handle({**msg, "action": "plan"}))["code"], "NOOP")
+            self.aliases_are(3)
+        self.file.write_bytes(DIFFERENT)
+        rejected = await service.handle({**msg, "action": "trial", "request_id": "drift"})
+        self.assertEqual(rejected["code"], "REJECTED", str(rejected)[:400])
+        self.aliases_are(3)
+        self.file.write_bytes(BEFORE)
+        self.assertEqual((await service.handle({**msg, "action": "plan"}))["code"], "ACTIVE_REVISION")
+        for idx in range(2, -1, -1):
+            back = await service.handle({"action": "rollback", "request_id": f"undo-{idx}"})
+            self.assertEqual(back["code"], "ROLLED_BACK", str(back)[:500])
+            self.assertEqual(back["evidence"]["validation"]["basis"], "previous" if idx else "startup")
+            for f, prev in zip(self.aliases, versions[idx]):
+                self.assertIs(f.__func__.__code__, prev)
+        self.assert_clean()
+
     async def test_graphs_capture_once_each_way_and_leave_no_probe(self):
         self.file.write_bytes(EQUAL)
         service = self.deploy("graphs", shapes=(1, 2))

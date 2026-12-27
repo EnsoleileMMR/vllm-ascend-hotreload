@@ -51,7 +51,7 @@ def configure(env, session, native, boot, profile, receipt, workspace):
         from .source import Workspace
         from .restart import NeedsRebuild, analyze, freeze, materialize
         tree = Workspace(boot, session, {})
-        frozen = freeze(tree, str(tree.root))
+        frozen = freeze(tree, str(tree.root), complete=True)
         dest = materialize(frozen, session / "cold")
         files = enroll(env, frozen)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(dest), env.get("PYTHONPATH"))))
@@ -59,8 +59,12 @@ def configure(env, session, native, boot, profile, receipt, workspace):
         try:
             edits = analyze(frozen)
         except NeedsRebuild as exc:
-            blockers = exc.report["blockers"]
-            edits = []
+            from .changes import analyze_group
+            try:
+                edits, _ = analyze_group(frozen)
+            except NeedsRebuild:
+                blockers = exc.report["blockers"]
+                edits = []
         identities = [{**edit.identity(), "before": edit.after, "file_hash": file["target"],
                        "dependencies": file["dependencies"]}
                       for edit, file in edits]
@@ -170,12 +174,35 @@ def verified(engine, plan, action, prior=None):
     """A success code alone cannot certify restored or uninstrumented execution."""
     source, spec = plan["source"], plan["spec"]
     count = len(plan["modify"])
+    parents = source.get("parent_lineage", [])
 
     def sample(data):
         value, scores = data["output"], data["logits"]
         if not (_hex(value) and type(scores) is list and len(scores) == count and all(_hex(s) for s in scores)):
             raise ValueError("incomplete canary")
         return {"output": value, "logits": scores}
+
+    def joint_ok(stats, graph):
+        from .changes import _closure
+        item = stats["joint"]
+        roots = {d["module"] + "." + d["qualname"] for d in source["definitions"]}
+        helpers = {d["symbol"] for d in source["changes"]
+                   if d["kind"] == "python" and d["operation"] in ("add", "modify")} - roots
+        calls = item["launches"]
+        if (set(item["helpers"]) != helpers or set(calls) != set(source["launches"])
+                or any(type(n) is not int or n <= 0 for n in (*calls.values(), *item["helpers"].values()))
+                or item["probes"] != 0 or item["retired_calls"] != 0 or item["unidentified"] != 0
+                or sum(item["binaries"].values()) != sum(calls.values())):
+            return False
+        captured = set(plan["runtime"].get("capture_targets", []))
+        graph_roots = {d["module"] + "." + d["qualname"] for d in source["definitions"]
+                       if captured.intersection(d["receivers"])}
+        expected = _closure(source["dependencies"], graph_roots) & (helpers | calls.keys())
+        recordings = item["recordings"]
+        return (set(item["in_graph"]) == expected and (not expected or
+                (bool(graph["shapes"]) and set(recordings) == set(map(str, graph["shapes"]))
+                 and all(set(row) == expected and all(type(n) is int and n > 0 for n in row.values())
+                         for row in recordings.values()))))
 
     def workers(result, removed=False):
         rows = result["workers"]
@@ -187,24 +214,31 @@ def verified(engine, plan, action, prior=None):
                     or row["stage"] != "clean"):
                 return False
             active = row["active"]
-            if removed:
+            if removed and not parents:
                 if active is not None or row["lineage"]:
                     return False
                 continue
             stats = active["stats"]
             hits = stats["member_calls"]
-            if (active["site"] != spec["site"] or active["digest"] != spec["variant"]
-                    or row["lineage"] != [spec["variant"]] or stats["strategy"] != "swap_definition"
+            strategy = source.get("strategy", "swap_definition")
+            expected_site = source["parent_site"] if removed else spec["site"]
+            expected_lineage = parents if removed else [*parents, spec["variant"]]
+            definitions = source["parent_definitions"] if removed else len(source["definitions"])
+            targets = source["parent_targets"] if removed else len(spec["targets"])
+            if (strategy not in ("swap_definition", "joint_update") or stats["strategy"] != strategy
+                    or strategy == "joint_update" and not joint_ok(stats, row["graph"])
+                    or active["site"] != expected_site or active["digest"] != expected_lineage[-1]
+                    or row["lineage"] != expected_lineage
                     or stats["sealed"] is not True or stats["installed"] is not True
                     or stats["current"] is not True or stats["errors"] != 0
-                    or stats["definitions"] != len(source["definitions"]) or len(hits) != len(spec["targets"])
+                    or stats["definitions"] != definitions or len(hits) != targets
                     or not all(type(v) is int and v > 0 for v in hits) or stats["calls"] != sum(hits)):
                 return False
         return True
 
     def restored(result, baseline):
         check = result["validation"]
-        return (check["basis"] == "startup" and check["matches_baseline"] is True
+        return (check["basis"] == ("previous" if parents else "startup") and check["matches_baseline"] is True
                 and check["matches_target"] is None and sample(result["after"]) == baseline
                 and workers(result, removed=True))
 

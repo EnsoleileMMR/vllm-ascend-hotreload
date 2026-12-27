@@ -22,14 +22,29 @@ _BASIC = ("max_num_active_reqs", "max_num_scheduled_tokens")
 class Refused(Exception):
     """A known precondition failure or a reversible candidate failure."""
 
+    def __init__(self, message="", *, outcome=None):
+        super().__init__(message)
+        self.outcome = outcome
+
 
 class Uncertain(Exception):
     """Engine state cannot be proven. Do not resume user traffic."""
 
 
-def _require(condition, message):
+def _require(condition, message, *, outcome=None):
     if not condition:
-        raise Refused(message)
+        raise Refused(message, outcome=outcome)
+
+
+def _resource_delta(before, after):
+    """Compare the two already collected Worker snapshots. Never poll live traffic."""
+    if not before or len(before) != len(after):
+        return {}
+    result = {}
+    for key in ("rss_kb", "fds", "allocated", "reserved"):
+        if all(type(w.get("memory", {}).get(key)) is int for w in (*before, *after)):
+            result[key] = sum(b["memory"][key] - a["memory"][key] for a, b in zip(before, after))
+    return result
 
 
 def _canonical(value):
@@ -394,7 +409,8 @@ async def _change_code(c, spec, undo, reject_rank, out):
         expected = _golden(c, base, undo, out)
     wanted = approval["evidence"]["canary"] if approval else expected
     if definitions:
-        out["validation"] = {"basis": "startup" if undo else "cold_target" if approval else "unchanged_baseline",
+        restore_to = "previous" if len(c.code_stack) > 1 else "startup"
+        out["validation"] = {"basis": restore_to if undo else "cold_target" if approval else "unchanged_baseline",
                              "snapshot": spec["site"].split(".")[1],
                              "pin": approval["pin"] if approval else None}
         if approval:
@@ -435,7 +451,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
             out["validation"] = {"basis": "startup" if undo and len(c.code_stack) == 1 else "unchanged_baseline"}
         out["validation"].update(matches_baseline=_same(expected, got),
                                  matches_target=_same(wanted, got) if approval else None)
-        _require(_same(wanted, got), "canary tokens, probabilities or full logits differ")
+        _require(_same(wanted, got), "canary tokens, probabilities or full logits differ", outcome="ACCURACY_FAILED")
         snapshot = await ranks(c, "status")
         _check(snapshot, baseline, epoch=c.code_epoch, stage="built", digest=digest)
         for a, b, w in zip(before, built, snapshot):
@@ -446,6 +462,22 @@ async def _change_code(c, spec, undo, reject_rank, out):
                     _require(w["memory"]["rss_kb"] < w["rss_limit_kb"], "Worker RSS limit reached")
                 stats = w["active"]["stats"]
                 _require(not stats.get("errors"), "unsupported output at call site")
+                if "link_revision" in plan["actions"]:
+                    joint = stats.get("joint") or {}
+                    initial = b["active"]["stats"]["joint"]
+                    _require(joint and not joint["retired_calls"], "retired kernel still reached", outcome="NOT_HIT")
+                    _require(not joint["unidentified"], "cannot identify a new compiled kernel", outcome="NOT_HIT")
+                    for label in ("helpers", "launches"):
+                        for symbol, count in joint[label].items():
+                            if symbol in joint["in_graph"]:
+                                records = joint["recordings"]
+                                hit = (bool(shapes) and set(records) == set(map(str, shapes))
+                                       and all(row.get(symbol, 0) > 0 for row in records.values()))
+                            else:
+                                hit = count > initial[label][symbol]
+                            _require(hit, "new implementation not reached: " + symbol, outcome="NOT_HIT")
+                    _require(sum(joint["binaries"].values()) == sum(joint["launches"].values()),
+                             "incomplete compiled kernel evidence")
                 if plan.get("targets"):
                     n = len(plan["targets"])
                     current = stats.get("member_calls", [])
@@ -462,7 +494,8 @@ async def _change_code(c, spec, undo, reject_rank, out):
                     else:
                         missed = [site for site, x, y in zip(plan["targets"], prior, current) if y <= x]
                         if missed:
-                            raise Refused(f"model group member not reached: missed={len(missed)}, first={missed[0]}")
+                            raise Refused(f"model group member not reached: missed={len(missed)}, first={missed[0]}",
+                                          outcome="NOT_HIT")
                 if plan["kind"] == "triton":
                     _require(stats.get("jit") and not stats.get("unidentified_jit_launches"),
                              "cannot identify the running JIT specialization")
@@ -484,6 +517,9 @@ async def _change_code(c, spec, undo, reject_rank, out):
             _check(sealed, baseline, epoch=c.code_epoch, stage="built", digest=digest)
             _require(all(w["active"]["stats"].get("sealed") is True for w in sealed),
                      "temporary receiver probes are still installed")
+            if "link_revision" in plan["actions"]:
+                _require(all(w["active"]["stats"]["joint"]["probes"] == 0 for w in sealed),
+                         "a temporary declaration probe remains installed")
             progress.mark(c, "verify_unwrapped")
             out["unwrapped"] = await verify(c, shapes)
             _require(_same(got, out["unwrapped"]), "removing receiver probes changed the result")
@@ -516,6 +552,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
     if c.managed:
         _healthy(c, result)
     out["workers"] = result
+    out["resource_delta"] = _resource_delta(before, result)
 
 
 def _limits(state):
@@ -619,7 +656,7 @@ async def _change_limits(c, spec, undo, settings, out):
             if out["reference_status"] == "APPROVED":
                 out.update(policy="approved-cold-target", reference_pin=evidence["pin"])
                 matches = True
-        _require(matches, "changed scheduling alters reference answers or probabilities")
+        _require(matches, "changed scheduling alters reference answers or probabilities", outcome="ACCURACY_FAILED")
     except Refused as exc:
         progress.remember_error(c, exc)
         if undo:
@@ -642,6 +679,7 @@ async def _change_limits(c, spec, undo, settings, out):
     c.limit_reference = None if undo else original
     c.journal.record("limits_commit", out["request_id"], policy=out["policy"], output=trial["output"])
     out["scheduler"] = state
+    out["resource_delta"] = _resource_delta(before, after)
 
 
 async def _release(c):
@@ -755,6 +793,12 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
     if on_busy == "refuse" and (c.gate.requests or getattr(c.client, "get_num_unfinished_requests", lambda: 0)()):
         raise Refused("BUSY: service has outstanding requests")
     progress.mark(c, "drain", phase="admission")
+    fenced_at = time.perf_counter()
+
+    def reopen():
+        c.gate.open = True
+        out["executor_fence_s"] = time.perf_counter() - fenced_at
+
     settings = await _drain(c)
     c.journal.record("begin", out["request_id"], spec=spec, undo=undo, epoch=c.epoch)
     out["timings"]["drain"] = time.perf_counter()-out.pop("_start")
@@ -793,7 +837,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         await _confirm_drain(c)
         c.journal.record("rejected", out["request_id"], epoch=c.epoch)
         await _release(c)
-        c.gate.open = True
+        reopen()
         if not undo and "restored" in out:
             out["baseline_restored"] = True
         raise
@@ -849,7 +893,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         out["baseline_restored"] = True
         c.journal.record("gate_restored" if rejected else "trial_restored", rid, epoch=c.epoch)
         await _release(c)
-        c.gate.open = True
+        reopen()
         if pair_rejected:
             raise Refused("candidate P/D output changed or remote KV transfer was not verified")
         if rejected:
@@ -865,7 +909,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         c.history.append((out["request_id"], spec))
     c.epoch += 1
     c.journal.record("resumed", out["request_id"], epoch=c.epoch)
-    c.gate.open = True
+    reopen()
 
 
 def _publication_slot(spec):
@@ -881,8 +925,13 @@ def _can_publish(c, spec):
     def whole(entry):
         return any(str(item.get("site", "")).startswith("definitions.") for item in unpack(entry))
     if whole(spec):
-        _require(c.managed and not c.history and spec["kind"] == "python",
-                 "a complete Worker snapshot must be the sole publication")
+        _require(c.managed and spec["kind"] == "python" and
+                 all(previous["kind"] == "python" and whole(previous)
+                     and len(previous["site"].split(".")) == len(spec["site"].split(".")) == 3
+                     and set(previous["targets"]).issubset(spec["targets"]) for _, previous in c.history),
+                 "a complete Worker snapshot must own every previous definition")
+        # Workers verify the actual parent digest and function identities at prepare.
+        return
     elif any(whole(item) for _, item in c.history):
         raise Refused("restore the complete Worker revision before publishing another change")
     if spec["kind"] == "batch" or c.managed:
@@ -1035,6 +1084,8 @@ async def handle(c, action, body):
         except Refused as exc:
             status = 409
             out.update(code="REJECTED", reason=str(exc))
+            if exc.outcome:
+                out["outcome"] = exc.outcome
         except (Exception, asyncio.CancelledError) as exc:
             if (c.managed and action in ("plan", "sites", "kv") and not c.history and c.gate.open
                     and not isinstance(exc, asyncio.CancelledError)):

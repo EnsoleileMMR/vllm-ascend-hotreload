@@ -335,10 +335,16 @@ class Controller:
                 if not whole_jit and (not source or source.get("scope") != "complete_worktree"):
                     raise Rejected("INVALID_SCOPE", "use a complete --restart-equivalent worktree")
                 if state.get("publications") or state.get("rollback_target"):
-                    raise Rejected("ACTIVE_REVISION", "restore the launch baseline before replacing the whole tree")
+                    prior = self.records.get(state["rollback_target"]) if state.get("rollback_target") else None
+                    parent = prior["result"].get("plan", {}) if prior else {}
+                    if (not source.get("parent_lineage") or source["parent_lineage"][-1] !=
+                            parent.get("spec", {}).get("variant")):
+                        raise Rejected("ACTIVE_REVISION", "restore the launch baseline before replacing the whole tree")
+                elif source.get("parent_lineage"):
+                    raise Rejected("STALE_PLAN", "active source revision changed")
                 if plan:
                     from .restart import freeze
-                    frozen = await asyncio.to_thread(freeze, self.workspace, str(self.workspace.root))
+                    frozen = await asyncio.to_thread(freeze, self.workspace, str(self.workspace.root), complete=True)
                     if frozen.id != source["snapshot"]:
                         raise Rejected("STALE_WORKSPACE", "source changed after planning, create a new plan")
                 if approved:

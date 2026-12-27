@@ -13,6 +13,8 @@ MANIFEST = "ASCEND_HOTRELOAD_BOOT_MANIFEST"
 def enroll(env, snapshot):
     files = []
     for item in snapshot.files:
+        if item.role == "support":
+            continue
         path = item.path.removeprefix("src/")
         module = path[:-3].replace("/", ".").removesuffix(".__init__")
         files.append({"module": module, "path": path, "sha256": item.manifest()["target"]})
@@ -33,6 +35,9 @@ def inspect_worker():
     for item in data["files"]:
         name = item["module"]
         loaded = sys.modules.get(name)
+        if item["sha256"] is None:
+            modules[name] = "removed" if loaded is None and not (root / item["path"]).exists() else "still_present"
+            continue
         if loaded is None:
             modules[name] = "not_loaded"
             continue
@@ -81,7 +86,11 @@ def report(reply, policy, topology):
                    or row.get("snapshot") != policy["snapshot"] or not isinstance(row.get("modules"), dict)
                    or set(row["modules"]) != names for i, row in enumerate(rows))):
         return {"code": "UNAVAILABLE", "reason": "inconsistent cold Worker manifests"}
-    values = [state for row in rows for state in row["modules"].values()]
+    expected = {f["module"]: "removed" if f.get("sha256", "present") is None else "loaded"
+                for f in policy["_files"]}
+    values = ["loaded" if state == expected[name] else "not_loaded" if state == "not_loaded"
+              and expected[name] == "loaded" else "mismatch"
+              for row in rows for name, state in row["modules"].items()]
     if any(s not in ("loaded", "not_loaded") for s in values):
         code = "BOOT_MISMATCH"
     else:

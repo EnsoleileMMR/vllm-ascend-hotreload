@@ -1,0 +1,359 @@
+"""One revision for changes to launchers, helpers, imports and JIT definitions.
+
+The structural comparison never executes the worktree. Only existing Python
+entry points become live receivers. Everything they need is signed together.
+"""
+
+import ast
+from dataclasses import dataclass
+from importlib.util import resolve_name
+
+from .planner import Rejected
+from .restart import (NeedsRebuild, _GRAPH, _STARTUP, _STEP, _methods,
+                      _startup_edges, _state_writes, call_paths)
+from .source import _definition_edit, _tree_hash, _validate_method, plain_jit
+
+
+@dataclass
+class Module:
+    name: str
+    tree: ast.Module
+    defs: dict
+    imports: dict
+    skeleton: list
+    future: bool
+
+
+def _parse(row, source):
+    name = row.path.removeprefix("src/")[:-3].replace("/", ".").removesuffix(".__init__")
+    package = name if row.path.endswith("/__init__.py") else name.rpartition(".")[0]
+    tree = ast.parse(source)
+    defs = _methods(tree)
+    imports, skeleton = {}, []
+    future = False
+    count = 0
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            count += 1
+            continue
+        if isinstance(node, ast.ClassDef):
+            members = [child for child in node.body if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            count += len(node.body) - len(members)
+            skeleton.append((node.name, tuple(map(ast.dump, node.bases + node.keywords + node.decorator_list)),
+                             tuple(map(ast.dump, members))))
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            if [a.name for a in node.names] == ["annotations"]:
+                future = True
+                continue
+        elif isinstance(node, (ast.ImportFrom, ast.Import)) and all(
+                a.name != "*" and (not isinstance(node, ast.Import) or a.asname or "." not in a.name)
+                for a in node.names):
+            parent = None
+            if isinstance(node, ast.ImportFrom):
+                parent = resolve_name("." * node.level + (node.module or ""), package)
+            for item in node.names:
+                key = item.asname or item.name
+                value = (parent, item.name) if parent else (item.name, None)
+                if key in imports and imports[key] != value:
+                    raise Rejected("AMBIGUOUS_IMPORT", name + "." + key)
+                imports[key] = value
+            continue
+        if (row.operation == "add" and node is tree.body[0] and isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant) and type(node.value.value) is str):
+            continue
+        skeleton.append(ast.dump(node))
+    if count != len(defs) or imports.keys() & defs.keys():
+        raise Rejected("AMBIGUOUS_SOURCE", "ambiguous module binding in " + name)
+    return Module(name, tree, defs, imports, skeleton, future)
+
+
+def _kind(fn):
+    if plain_jit(fn):
+        return "triton"
+    return "python"
+
+
+def _names(module, key, statements, universe):
+    """Resolve direct globals, imported helpers, self methods and launch syntax."""
+    refs, launches = set(), set()
+    statements = list(statements)
+    local = {a.asname or a.name: node.module + "." + a.name
+             for stmt in statements for node in ast.walk(stmt)
+             if isinstance(node, ast.ImportFrom) and node.module and not node.level for a in node.names}
+
+    def target(expr):
+        if isinstance(expr, ast.Name):
+            return local.get(expr.id, module.name + "." + expr.id)
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            obj = expr.value.id
+            if obj == "self" and "." in key:
+                return module.name + "." + key.split(".")[0] + "." + expr.attr
+            parent, field = module.imports.get(obj, (None, None))
+            if parent:
+                return ".".join(x for x in (parent, field, expr.attr) if x)
+    for part in (child for stmt in statements for child in ast.walk(stmt)):
+        if isinstance(part, (ast.Name, ast.Attribute)) and isinstance(part.ctx, ast.Load):
+            ref = target(part)
+            if ref in universe:
+                refs.add(ref)
+        if isinstance(part, ast.Call):
+            f = part.func
+            if isinstance(f, ast.Subscript) or isinstance(f, ast.Attribute) and f.attr == "run":
+                ref = target(f.value)
+                if ref in universe:
+                    launches.add(ref)
+    return refs, launches
+
+
+def _edges(modules, universe):
+    refs, launches, early = {}, set(), set()
+    for mod in modules.values():
+        for key, (parent, field) in mod.imports.items():
+            origin = parent + "." + field if field else parent
+            name = mod.name + "." + key
+            if origin in universe and origin != name:
+                refs[name] = {origin}
+        for key, fn in mod.defs.items():
+            name = mod.name + "." + key
+            refs[name], calls = _names(mod, key, fn.body, universe)
+            launches.update(calls)
+        from .restart import _eager_expressions
+        eager = [stmt for stmt in mod.tree.body if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        startup, _ = _names(mod, "", _eager_expressions(eager), universe)
+        early.update(startup)
+        early.update(mod.name + "." + k for k in call_paths(_startup_edges(mod.tree), _STARTUP))
+    return refs, launches, early
+
+
+def _closure(edges, keys):
+    found = set(keys)
+    todo = list(keys)
+    for key in todo:
+        for dep in edges.get(key, ()):
+            if dep not in found:
+                found.add(dep)
+                todo.append(dep)
+    return found
+
+
+def _owners(modules):
+    return {m.name + "." + k: (m.name, k) for m in modules.values()
+            for k in m.defs.keys() | m.imports.keys()}
+
+
+def _header(fn):
+    node = ast.parse(ast.unparse(fn)).body[0]
+    node.body = [ast.Pass()]
+    return ast.dump(node)
+
+
+def _check_new(fn, module, symbol):
+    if not plain_jit(fn):
+        _validate_method(fn, module, symbol)
+        if _state_writes(fn):
+            raise Rejected("PERSISTENT_WRITE", symbol)
+    defaults = [x for x in fn.args.defaults + fn.args.kw_defaults if x is not None]
+    for node in defaults:
+        try:
+            value = ast.literal_eval(node)
+        except (ValueError, TypeError) as exc:
+            raise Rejected("INITIALIZER_DEPENDENCY", "nonliteral default in " + symbol) from exc
+        if not isinstance(value, (int, float, str, bool, type(None))):
+            raise Rejected("INITIALIZER_DEPENDENCY", "mutable default in " + symbol)
+    for child in ast.walk(fn):
+        if isinstance(child, (ast.arg, ast.FunctionDef)):
+            ann = child.annotation if isinstance(child, ast.arg) else child.returns
+            if ann and any(isinstance(part, ast.Call) for part in ast.walk(ann)):
+                raise Rejected("INITIALIZER_DEPENDENCY", "annotation call in " + symbol)
+
+
+def analyze_group(snapshot):
+    try:
+        return _group(snapshot)
+    except (Rejected, ImportError, SyntaxError, RecursionError, ValueError) as exc:
+        raise NeedsRebuild(snapshot, [{"code": getattr(exc, "code", "UNRESOLVED_DEPENDENCY"),
+                                       "reason": str(exc)}]) from exc
+
+
+async def resolve_group(snapshot, workspace, lookup):
+    """Include unchanged consumers in preparation without adding files to the source diff."""
+    import asyncio
+    from .restart import File, Snapshot
+
+    def seeds():
+        symbols = []
+        for row in snapshot.files:
+            if row.role != "python" or row.operation == "add":
+                continue
+            old, new = _methods(ast.parse(row.before)), _methods(ast.parse(row.after))
+            module = row.path.removeprefix("src/")[:-3].replace("/", ".").removesuffix(".__init__")
+            for key, fn in old.items():
+                if plain_jit(fn) and (key not in new or _tree_hash(new[key]) != _tree_hash(fn)):
+                    symbols.append(module + "." + key)
+        return sorted(symbols)
+
+    changed = await asyncio.to_thread(seeds)
+    callers = []
+    if changed:
+        result = await lookup({"identity": {"kind": "jit_consumers", "symbols": changed},
+                               "checkout": str(workspace.root)})
+        if result.get("code") != "OK":
+            raise NeedsRebuild(snapshot, [{"code": result.get("code", "OWNER_MISMATCH")}])
+        callers = result["matches"]
+
+    def collect():
+        rows = list(snapshot.files)
+        seen = {row.path.removeprefix("src/") for row in rows}
+        for module in sorted({name.rpartition(".")[0] for name in callers}):
+            if not all(x.isidentifier() for x in module.split(".")):
+                raise NeedsRebuild(snapshot, [{"code": "INVALID_MODULE", "module": module}])
+            leaf = module.replace(".", "/")
+            names = (leaf + ".py", leaf + "/__init__.py")
+            if seen.intersection(names):
+                continue
+            paths = [p for n in names for p in (n, "src/" + n) if (workspace.root / p).is_file()]
+            if len(paths) != 1 or len(rows) > 128:
+                raise NeedsRebuild(snapshot, [{"code": "EXTERNAL_JIT_CALLER", "module": module}])
+            path, = paths
+            data = workspace._git("show", workspace.base + ":" + path)
+            rows.append(File(path, data, data))
+        expanded = Snapshot(snapshot.base_tree, tuple(rows))
+        try:
+            entries, bundle = analyze_group(expanded)
+        except NeedsRebuild as exc:
+            raise NeedsRebuild(snapshot, exc.report["blockers"]) from exc
+        bundled = {item["symbol"] for item in bundle["changes"]}
+        if set(callers) - bundled:
+            missing = sorted(set(callers) - bundled)
+            raise NeedsRebuild(snapshot, [{"code": "UNRESOLVED_JIT_CALLER", "symbols": missing}])
+        return entries, bundle
+    return await asyncio.to_thread(collect)
+
+
+def _group(snapshot):
+    files, old, new = {}, {}, {}
+    for row in snapshot.files:
+        if row.role == "support":
+            continue
+        if row.role != "python" or row.operation == "delete":
+            raise Rejected("BUILD_REQUIRED" if row.role != "python" else "REMOVE_MODULE", row.path)
+        a, b = _parse(row, row.before), _parse(row, row.after)
+        if a.name in files or a.skeleton != b.skeleton or a.future != b.future and row.operation != "add":
+            raise Rejected("STRUCTURAL_CHANGE", "module or class initialization changed in " + row.path)
+        files[a.name], old[a.name], new[a.name] = row, a, b
+    owners = {**_owners(old), **_owners(new)}
+    before, _, init_a = _edges(old, owners)
+    after, launches, init_b = _edges(new, owners)
+    startup = _closure(before, init_a) | _closure(after, init_b)
+    changes, binds, roots, kinds = {}, {}, set(), {}
+    for full, (module, key) in sorted(owners.items()):
+        a, b = old[module], new[module]
+        f, g = a.defs.get(key), b.defs.get(key)
+        if key in a.imports or key in b.imports:
+            if f or g:
+                raise Rejected("REPLACED_IMPORT", full)
+            if a.imports.get(key) != b.imports.get(key):
+                binds[full] = "add" if key not in a.imports else "delete" if key not in b.imports else "modify"
+            continue
+        kinds[full] = _kind(g or f)
+        if f and g and _tree_hash(f) == _tree_hash(g):
+            continue
+        if f and g and _kind(f) != _kind(g):
+            raise Rejected("CALL_ABI_CHANGED", full)
+        if key.rsplit(".", 1)[-1] in _STARTUP or full in startup:
+            raise Rejected("INITIALIZER_DEPENDENCY", full)
+        if f and g and kinds[full] == "python":
+            if _state_writes(f) != _state_writes(g):
+                raise Rejected("PERSISTENT_WRITE", full)
+            if _header(f) == _header(g):
+                roots.add(full)
+            elif "." in key:
+                raise Rejected("METHOD_ABI_CHANGED", full)
+        if f and not g and not plain_jit(f):
+            _validate_method(f, module, key)
+        changes[full] = "delete" if not g else "add" if not f else "modify"
+
+    removed = {k for k, op in {**changes, **binds}.items() if op == "delete"}
+    for key, refs in after.items():
+        if refs & removed:
+            raise Rejected("REMOVED_DEPENDENCY", key + " still uses " + sorted(refs & removed)[0])
+    # Follow JIT callers and from-import edges back to an actual Python entry.
+    # A common helper can feed multiple launch kernels, all rebuilt in one step.
+    touched = set(changes).difference(roots) | binds.keys()
+    while True:
+        extra = set()
+        for full, refs in after.items():
+            if full in touched or not refs & touched:
+                continue
+            if full in kinds:
+                if kinds[full] == "python":
+                    roots.add(full)
+                    continue
+                changes[full] = "rebuild"
+            else:
+                binds[full] = "rebind"
+            extra.add(full)
+        if not extra:
+            break
+        touched.update(extra)
+    if not roots or len(roots) > 8:
+        raise Rejected("NO_LAUNCHER" if not roots else "RECEIVER_BUDGET", "no complete Python entry scope")
+    if (touched | roots) & startup:
+        raise Rejected("INITIALIZER_DEPENDENCY", sorted((touched | roots) & startup)[0])
+    covered = _closure(after, roots) | _closure(before, roots)
+    if set(changes) - covered:
+        raise Rejected("UNREACHED_DEFINITION", sorted(set(changes) - covered)[0])
+    if len(changes) + len(binds) > 128:
+        raise Rejected("DECLARATION_BUDGET", "too many live bindings in one patch")
+    entries, modules, summary = [], {}, []
+    for name in sorted(touched | roots):
+        module, key = owners[name]
+        a, b, row = old[module], new[module], files[module]
+        group = modules.setdefault(module, {
+            "path": row.path, "base": row.manifest()["base"], "future": b.future,
+            "imports": {}, "definitions": {},
+        })
+        if name in binds:
+            group["imports"][key] = (a.imports.get(key), b.imports.get(key))
+            summary.append({"symbol": name, "operation": binds[name], "kind": "import"})
+            continue
+        fn = b.defs.get(key)
+        op = changes.get(name, "observe")
+        if name in roots:
+            edit = _definition_edit(row.path, module, a.defs, b.defs, key, complete=True)
+            if ast.get_docstring(a.defs[key], clean=False) != ast.get_docstring(fn, clean=False):
+                raise Rejected("METHOD_METADATA", name)
+            for label, boundary in (("graph", _GRAPH), ("step", _STEP)):
+                paths = call_paths(_startup_edges(b.tree), boundary)
+                if key in paths:
+                    break
+            info = {label: paths[key]} if key in paths else {}
+            entries.append((edit, {**row.manifest(), "dependencies": info}))
+        else:
+            if fn:
+                _check_new(fn, module, key)
+            group["definitions"][key] = {
+                "kind": kinds[name], "operation": op, "source": ast.unparse(fn) if fn else None,
+                "before": _tree_hash(a.defs[key]) if key in a.defs else None,
+            }
+        summary.append({"symbol": name, "operation": op, "kind": kinds[name]})
+    # Every JIT dependency must end at a launch we can count. Inlined callees
+    # are reported as rebuilt, never as independently launched kernels.
+    kernels = {name for name in changes if name not in removed and kinds[name] == "triton"}
+    launched = kernels & _closure(after, launches)
+    terminals = set()
+    for call in launches:
+        direct = call
+        seen = set()
+        while direct not in kinds and direct not in seen and len(after.get(direct, ())) == 1:
+            seen.add(direct)
+            direct = next(iter(after[direct]))
+        if direct in kernels:
+            terminals.add(direct)
+    if kernels - launched or kernels - _closure(after, terminals):
+        raise Rejected("UNOBSERVABLE_JIT", "a changed kernel has no observable launch")
+    edges = {k: sorted(v & (touched | roots)) for k, v in sorted(after.items()) if k in touched | roots}
+    return entries, {"modules": modules, "changes": summary, "launches": sorted(terminals),
+                     "dependencies": {k: v for k, v in edges.items() if v},
+                     "jit": any(kinds[k] == "triton" for k in changes)}

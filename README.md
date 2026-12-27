@@ -1,5 +1,9 @@
 # vLLM-Ascend Hot Reload
 
+[最高产品原则 · 面向 RSI 的快速验证](docs/PRINCIPLES.zh-CN.md) · [联合源码更新](docs/JOINT.zh-CN.md) · [真实 PR 与覆盖率统计](docs/RSI-COVERAGE.zh-CN.md)
+
+一次完整优化是一次实验。Agent 修改源码后运行 `hr try`，查看命中、正确性、性能和恢复结果。热加载内核也可单独使用。
+
 [中文架构与 Agent 操作指南](docs/ARCHITECTURE.zh-CN.md) · [用独立冷启动验证热更新](docs/RESTART_EQUIVALENCE.zh-CN.md) · [托管部署与性能验证](docs/MANAGED.md)
 
 ### 先跑通一轮
@@ -22,16 +26,16 @@ hr rollback
 - `hr try` 检查整份改动，试跑后恢复基线，默认每阶段测 3 次。只验证功能用 `--benchmark 0`。使用配对验证或已批准的冷启动参考时，默认只验证。返回 `TRIAL_RESTORED` 表示已恢复，性能结论看 `performance.verdict`。
 - `hr reload --dry-run` 只生成计划，查看修改的符号、涉及的进程数、执行层级和重捕图需求。用 `--spec FILE` 或 `--spec -` 代替源码差异可指定已有算子变体或调度参数，同样支持 `hr try`。
 - `hr reload --trial exp-01` 仅应用该轮通过验证的版本。若要限定性能提升，加 `--require-gain`。直接运行 `hr reload` 会验证并应用当前差异。
-- `hr rollback` 撤销最近一次运行时更新，保留磁盘上的编辑。更换已生效的整份源码之前先撤销上一版。
+- `hr rollback` 撤销最近一次运行时更新，保留磁盘上的编辑。普通 Worker 函数体可以连续发布，下一版须保留上一版的全部目标，且不涉及重捕、联合声明或冷启动授权。
 
 命令默认输出单行 JSON，可加 `--full` 查完整证据。Agent 可以将成功试跑的 `apply` 数组、正式更新的 `undo` 数组直接作为下一次进程的参数，二者绑定原目标、会话和版本。不要拼接 shell 字符串。多个本地服务用 `--target NAME`，对应启动时的 `--name NAME`。重试时复用同一 `--session` 和 `--request-id`，换实验用新 ID。重放的历史结果以 `current_revision` 为现状。一次只对一个本地控制器操作。
 
-源码模式支持运行时发现的 Worker Python 函数，或单个已有适配的 Triton 定义。两种源码改动混在一起、涉及初始化或无法确认全部调用方时，工具会拒绝整轮更新。默认要求抽样输出与基线相同。独立冷启动对照请用下方完整命令。
+源码模式能把新文件、导入、Python 调用方和多处 Triton 定义放进同一轮更新。已有调用入口从运行中的对象发现。默认要求所有参与者实际命中新实现，取下探针后再跑一次，抽样输出与基线相同。初始化状态、未解析的依赖、无法失效的编译图会阻止整轮发布，不会自动重启。用 `--max-level L1` 等选项可以限制本轮允许的最高影响级别。
 
 | 修改内容 | Agent 操作 | 如何判断结果 |
 |---|---|---|
 | Python 方法或模块函数 | 改编辑区后运行 `hr try` | 检查 `coverage.hit_workers`、`coverage.workers` 和 `canary_match` |
-| Triton 算子或它的线性内联依赖 | 改一个已有适配的 JIT 定义后运行 `hr try` | `rebuilt_chain` 给出重建顺序。需要重捕图时，`levels` 同时包含 L1 和 L2 |
+| Python 调用方与 Triton 算子联合修改 | 同一编辑区中新增、替换或拆分算子，运行 `hr try` | 联合路径看 `changes`、`coverage.launches` 和 `retired_calls`。已有适配的单 JIT 路径看 `rebuilt_chain` |
 | 受信任的 HC 算子 | 按下方步骤编译，运行 `hr try --spec "$BUILDS/hc512.json"` | 对照 `artifact.sha256`、`coverage` 和 `canary_match` |
 | 调度上限 | `echo '{"settings":{"max_num_seqs":7}}' \| hr try --benchmark 0 --spec -` | 看 `observed` 中各 EngineCore 的峰值。输出变化时检查 `limit_difference` 和 `baseline_restored` |
 

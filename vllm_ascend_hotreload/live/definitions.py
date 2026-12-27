@@ -106,7 +106,7 @@ class Definitions:
     Merely restoring an instance attribute would leave stale bound references.
     """
 
-    def __init__(self, plan, sites, factories):
+    def __init__(self, plan, sites, factories, bundle=None):
         from .packages import _pin
         self.site = plan.site
         self.variant = self.digest = plan.variant
@@ -125,7 +125,8 @@ class Definitions:
                 raise ValueError("one source definition resolved to different functions")
             if original not in self.changes:
                 factory(target.method)  # recheck signature, guards, class closure and source
-                _compiled_body(original, factory.identity)
+                if not factory.identity.get("parent"):
+                    _compiled_body(original, factory.identity)
                 code = factory.code
                 if code.co_freevars != original.__code__.co_freevars:
                     raise ValueError("incompatible method closure")
@@ -140,10 +141,24 @@ class Definitions:
             self.members.append(member)
         self.written = set()
         self.observed = set()
+        self.joint = None
+        if bundle:
+            from .joint import Joint
+            graph_roots = {f.identity["module"] + "." + f.identity["qualname"] for key, f in factories.items()
+                           if key in plan.capture_targets}
+            self.joint = Joint(bundle, graph_roots)
 
     @property
     def calls(self):
         return sum(m.calls for m in self.members)
+
+    def covers(self, previous):
+        """The previous layer may be hidden only under its exact successor."""
+        return (isinstance(previous, Definitions) and not self.joint and not previous.joint
+                and previous.installed and previous.sealed and not previous.observed
+                and previous.written == previous.changes.keys()
+                and all(fn in self.changes and self.changes[fn][0] is code
+                        for fn, (_, code) in previous.changes.items()))
 
     @property
     def capture_members(self):
@@ -158,6 +173,8 @@ class Definitions:
         return sum(self.capture_vector)
 
     def _owned(self):
+        if self.joint and not self.joint.owned():
+            return False
         for member, original in zip(self.members, self.bodies):
             if _receiver(member.target) is not original:
                 return False
@@ -173,6 +190,8 @@ class Definitions:
     def install(self):
         if self.installed or not self._owned():
             raise RuntimeError("definition changed before install")
+        if self.joint:
+            self.joint.install(not self.sealed)
         for fn, (_, updated) in self.changes.items():
             if fn not in self.written:
                 if not self.sealed:
@@ -197,6 +216,8 @@ class Definitions:
             fn.__code__ = updated
             self.probes[fn].remove()
             self.observed.remove(fn)
+        if self.joint:
+            self.joint.seal()
         self.sealed = True
         if not self._owned():
             raise RuntimeError("definition owner changed while removing probes")
@@ -214,12 +235,16 @@ class Definitions:
             if fn in self.observed:
                 self.probes[fn].remove()
                 self.observed.remove(fn)
+        if self.joint:
+            self.joint.restore()
         if not self._owned():
             raise RuntimeError("failed to restore original code")
 
     def stats(self):
         return {
-            "strategy": "swap_definition", "definitions": len(self.changes), "sealed": self.sealed,
+            "strategy": "joint_update" if self.joint else "swap_definition",
+            **({"joint": self.joint.stats()} if self.joint else {}),
+            "definitions": len(self.changes), "sealed": self.sealed,
             "calls": self.calls, "errors": sum(m.errors for m in self.members),
             "installed": self.installed, "current": self.installed and self._owned(),
             "capture_calls": self.capture_calls,

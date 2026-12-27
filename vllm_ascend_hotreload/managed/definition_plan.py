@@ -10,7 +10,9 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     from ..live.family import definition_site
     if workspace is None:
         raise Rejected("WORKSPACE_NOT_ENROLLED", "start the service with --workspace DIR")
-    snapshot = await asyncio.to_thread(freeze, workspace, msg["worktree"])
+    snapshot = await asyncio.to_thread(freeze, workspace, msg["worktree"], complete=bool(msg.get("auto_resolve")))
+    automatic = bool(msg.get("auto_resolve"))
+    parents = {}
     if current:
         # The imported bytecode is now deliberately different from Git HEAD.
         # Resolve the active revision before inspecting V1 descriptors or treating
@@ -23,8 +25,28 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         error.report = {**snapshot.report(), "active_snapshot": previous.get("snapshot"),
                         "next_action": {"action": "rollback", "to": current["base_revision"],
                                         "expected_revision": revision}}
+        if not (automatic and not approval and previous.get("scope") == "complete_worktree"
+                and previous.get("strategy") == "swap_definition"
+                and previous.get("validation") == "unchanged_baseline"
+                and not current["runtime"].get("recapture")):
+            raise error
+        parents = {(m["path"], m["qualname"]): m for m in previous["definitions"]}
+    bundle = None
+    try:
+        edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval)
+    except NeedsRebuild as exc:
+        if current:
+            raise error from exc
+        if (not automatic or any(row.role not in ("python", "support") for row in snapshot.files)
+                or any(item["code"] in ("INITIALIZER_DEPENDENCY", "PERSISTENT_WRITE", "REQUIRES_RESTART",
+                                        "NATIVE_PACKAGE_REQUIRED", "BUILD_REQUIRED")
+                       for item in exc.report["blockers"])):
+            raise
+        from .changes import resolve_group
+        edits, bundle = await resolve_group(snapshot, workspace, lookup)
+    if current and (not parents or any(e.kind != "python" for e, _ in edits)
+                    or not parents.keys() <= {(e.path, e.qualname) for e, _ in edits}):
         raise error
-    edits = await asyncio.to_thread(analyze, snapshot, allow_triton=bool(msg.get("auto_resolve") and not approval))
     if not edits:
         return {"code": "NOOP", "revision": revision, "snapshot": snapshot.id}
     if len(edits) == 1 and edits[0][0].kind == "triton":
@@ -33,14 +55,42 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         if result["code"] == "OK":
             result["source"].update(snapshot.report(), scope="triton_worktree", strategy="rebuild_jit",
                                     excluded_files=0)
-        return result
+            return result
+        if result["code"] != "NO_LIVE_TARGET":
+            return result
+        from .changes import resolve_group
+        edits, bundle = await resolve_group(snapshot, workspace, lookup)
     blocked, methods, members, targets, bindings = [], [], [], set(), []
+    if bundle:
+        # Auxiliary Python bindings can be used in another process even if
+        # the changed launch site itself only exists on the Worker.
+        for module, group in bundle["modules"].items():
+            for key, item in group["definitions"].items():
+                if item["kind"] != "python" or not item["before"]:
+                    continue
+                identity = {"module": module, "qualname": key, "kind": "python", "before": item["before"],
+                            "file_hash": group["base"]}
+                row = await lookup({"identity": identity, "checkout": str(workspace.root)})
+                if row.get("code") != "OK" or any(
+                        p.get("incomplete") or p["role"] != "worker" and
+                        (p["receivers"] or p["references"] or p.get("module_function"))
+                        or item["operation"] == "delete" and p["references"]
+                        for p in row.get("processes", [])):
+                    blocked.append({"path": group["path"], "symbol": key, "code": "EXTERNAL_DEPENDENCY"})
     for edit, file in edits:
         identity = {**edit.identity(), "file_hash": file["base"], "dependencies": file["dependencies"]}
+        parent = parents.get((edit.path, edit.qualname))
+        if parent:
+            # Resolve from the live version, not the file originally imported at boot.
+            if edit.before != parent["before"]:
+                raise error
+            identity.update(before=parent["after"], parent=current["spec"]["variant"])
         row = await lookup({"identity": identity, "checkout": str(workspace.root)})
         if row["code"] != "OK":
             return {**row, "source": edit.summary()}
         paths = tuple(sorted(row["matches"]))
+        if parent and list(paths) != parent["receivers"]:
+            raise error
         processes = row.get("processes", [])
         foreign = any(p["role"] != "worker" and (p["receivers"] or p["references"]
                       or p.get("module_function") or p.get("incomplete")) for p in processes)
@@ -72,6 +122,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         "from vllm_ascend_hotreload.managed.source import method_factory",
         f"__rsi_snapshot__ = {snapshot.id!r}",
         f"__rsi_bindings__ = {tuple(bindings)!r}",
+        *([f"__rsi_bundle__ = {bundle!r}"] if bundle else []),
         "__rsi_methods__ = (", *methods, ")",
         "def replace(original, *args, **kwargs):",
         "    raise RuntimeError('definition scope requires full Worker preparation')", "",
@@ -83,6 +134,13 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
               "strategy": "swap_definition", "definitions": members, "excluded_files": 0,
               "validation": "unchanged_baseline"}
+    if bundle:
+        source.update(strategy="joint_update", changes=bundle["changes"], launches=bundle["launches"],
+                      dependencies=bundle["dependencies"])
+    if current:
+        source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
+                      parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),
+                      parent_definitions=len(parents))
     if pin:
         source.update(validation="cold_target", approved_pin=pin)
     return {"code": "OK", "spec": spec, "source": source}

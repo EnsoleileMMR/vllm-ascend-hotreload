@@ -267,25 +267,46 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
     return sites, {"matches": sorted(sites), "process": info}
 
 
-def resolve_signed(grant, participant, targets):
+def resolve_signed(grant, participant, targets, *, bundle=None):
     """Read inert metadata from an authenticated grant, without executing the candidate."""
     import ast
     statements = ast.parse(grant.payload).body
+    changes = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
+               and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+               and stmt.targets[0].id == "__rsi_bundle__"]
+    if changes:
+        from .joint import inspect_modules
+        declaration, = changes
+        recipe = ast.literal_eval(declaration.value)
+        inspect_modules(recipe)
+        if bundle is not None:
+            bundle.update(recipe)
     declaration, = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
                     and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
                     and stmt.targets[0].id == "__rsi_bindings__"]
     bindings = ast.literal_eval(declaration.value)
     if type(bindings) is not tuple or not 1 <= len(bindings) <= 8:
         raise ValueError("invalid definition inventory")
+    active = getattr(participant, "active", None)
+    if active is not None:
+        from .definitions import Definitions
+        if (not isinstance(active, Definitions) or active.joint or changes
+                or not active.sealed or not active.installed or not active._owned()):
+            raise ValueError("cannot continue from this publication")
+    required = {m.site for m in active.members} if active is not None else set()
     sites = {}
     for identity, keys, guards in bindings:
+        if required.intersection(keys) or "parent" in identity:
+            if not required.issuperset(keys) or not active or identity.get("parent") != active.digest:
+                raise ValueError("wrong parent definition")
+            required.difference_update(keys)
         found, row = discover_definition(participant.runner, identity, worker=participant.worker,
                                          compiled=participant.compiled, graphs=participant.graphs.plan)
         if (not found or tuple(sorted(found)) != keys or sites.keys() & found.keys()
                 or row["process"]["guard"] not in guards):
             raise ValueError("live definition or dependencies changed since discovery")
         sites.update(found)
-    if tuple(sorted(sites)) != targets:
+    if required or tuple(sorted(sites)) != targets:
         raise ValueError("incomplete definition inventory")
     return sites
 

@@ -94,7 +94,7 @@ def build_family(plan, sites):
         raise ValueError("signed receiver set does not match the plan")
     if definitions:
         from .definitions import Definitions
-        return Definitions(plan, sites, factories)
+        return Definitions(plan, sites, factories, getattr(mod, "__rsi_bundle__", None))
     members = [Binding(sites[key], key, plan.variant, digest=grant.digest,
                        replace=factories[key](sites[key].method))
                for key in plan.targets]

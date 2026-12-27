@@ -48,6 +48,16 @@ class Runner:
 """
 
 
+class OptionalProfile:
+    """Inherited vLLM capture setup lives in a different file from the backend."""
+    def capture_model(self, profile_only=False):
+        if self.adaptive is not None and not profile_only:
+            self.profile_adaptive()
+
+    def profile_adaptive(self):
+        self.execute_model(1)
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=Path.cwd())
@@ -111,6 +121,18 @@ class Report(unittest.TestCase):
         self.assertIs(callback.__func__.__code__, baseline)
         self.assertEqual(callback(10), 13)
         self.assertEqual(set(vars(self.module)), keys)
+
+    def test_capture_setup_only_reaches_step_when_the_optional_manager_is_live(self):
+        self.load(BASE.replace("class Runner:", """from tests.test_runtime_discovery import OptionalProfile
+class Runner(OptionalProfile):"""))
+        self.runner.adaptive = None
+        sites, row = self.lookup(compiled=True, graphs=True)
+        self.assertIn("runner.my_custom_function", sites, row)
+        for enabled in (False, object()):
+            self.runner.adaptive = enabled
+            self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
+        del self.runner.adaptive
+        self.assertFalse(self.lookup(compiled=True)[0])
 
     def test_actual_model_helper_requires_graph_coverage_and_compile_is_blocked(self):
         self.load(BASE, BASE.replace("x * 2", "x * 3"))

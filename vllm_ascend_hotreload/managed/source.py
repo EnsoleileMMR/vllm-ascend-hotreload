@@ -102,6 +102,10 @@ def _validate_method(node, module, qualname):
     for part in ast.walk(node):
         if part is node:
             continue
+        if isinstance(part, ast.ImportFrom) and not part.level and part.module and (
+                part.module.split(".")[0] in {"vllm", "vllm_ascend", "torch", "triton"}
+                and all(alias.name != "*" for alias in part.names)):
+            continue
         if isinstance(part, forbidden):
             raise Rejected("UNSUPPORTED_METHOD", "nested code, imports, generators or static class access need review")
     return static or standalone, guarded
@@ -307,7 +311,12 @@ def matches(original, identity, checkout=None):
         filename = inspect.getsourcefile(func)
         if not filename or (checkout and Path(filename).resolve().is_relative_to(checkout)):
             return False
-        if "file_hash" in identity and _hash(Path(filename).read_bytes()) != identity["file_hash"]:
+        if identity.get("parent"):
+            # The predecessor's immutable text is pinned in linecache only while
+            # its code is retained. The participant checks ownership as well.
+            if not filename.startswith("<ascend-hr-"):
+                return False
+        elif "file_hash" in identity and _hash(Path(filename).read_bytes()) != identity["file_hash"]:
             return False
         node = _installed_node(func)
         static, guarded = _validate_method(node, identity["module"], identity["qualname"])
@@ -495,11 +504,11 @@ class Workspace:
         env["RSI_LIVE_PROFILE"] = self.profile
         env["RSI_LIVE_PUBKEY_HEX"] = self._signer.public_key().public_bytes_raw().hex()
 
-    def _git(self, *args):
+    def _git(self, *args, stdin=None):
         cmd = ["git", "--no-optional-locks", "-C", str(self.root), "-c", "core.fsmonitor=false", *args]
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
-            return subprocess.run(cmd, check=True, timeout=15, env=env,
+            return subprocess.run(cmd, check=True, timeout=15, env=env, input=stdin,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
         except (OSError, subprocess.SubprocessError) as exc:
             raise Rejected("GIT_ERROR", "cannot read enrolled Git baseline") from exc

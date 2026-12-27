@@ -10,8 +10,9 @@
 |---|---|---|
 | 调整实现，预期数值不变 | `serve --workspace DIR`，随后 `plan --worktree DIR --restart-equivalent` | 候选与 V1 一致。`matches_target` 为 `null`，尚未比较独立 V2 |
 | 允许数值按设计变化 | 独立生成 V2 参考。在 V1 服务上指定 `--restart-profile` 和 `--restart-ref` | 候选与独立 V2 一致。允许 `matches_baseline=false`，必须有 `matches_target=true` |
-| 改构造方法、字段初始化、模块结构或导入 | `COLD_START_REQUIRED`，在单独的服务名下 `serve --boot-worktree DIR` | 全新进程运行初始化。`boot-check` 只核实文件来源，另用业务请求验收 |
-| 新增文件、删除文件、修改原生库、算子包或安装布局 | 按返回的文件或构建错误处理 | 先构建完整发布物。工作区覆盖只处理已跟踪的 Python 文件 |
+| 新增 Python 文件、导入、包装函数和 Triton 核 | 先用 `hr reload --dry-run`。无法证明所有引用时保留原服务 | 自动模式包含未被 Git 忽略的新文件，检查完整快照和逐进程命中 |
+| 改构造方法、字段初始化、删除模块或改变类布局 | 在单独的服务名下 `serve --boot-worktree DIR` | 全新进程运行初始化。`boot-check` 只核实文件来源，另用业务请求验收 |
+| 修改原生库、算子包或安装布局 | 根据构建错误和制品信任策略处理 | Python 工作区覆盖不会代替原生构建 |
 
 模型可以照常使用原生部署参数。计划会根据现场拓扑、执行模式和改动位置判断当前适配器能否安全更新。单机多 API、多 DP 和单机 TP 都有校验路径。独立 V2 参考不能直接用于 P/D 双端服务，原有的 P/D、调度、Triton 和原生算子接口保持独立。
 
@@ -25,7 +26,7 @@
 
 整树适配器根据改动的模块名和函数名，在 Worker、runner、已加载的模型和可达的辅助对象中[查找当前实现](../vllm_ascend_hotreload/live/discovery.py)。普通方法和模块级 Python 函数无需提前登记。它会检查实际绑定、保留的引用和[初始化、执行、捕图之间的调用关系](../vllm_ascend_hotreload/live/reachability.py)。每份快照最多检查 32 个变更文件，原地更新最多 8 个函数和 128 个调用位置。发现范围有界，动态分派、实例覆盖、进程范围不完整、分段图和通用 `torch.compile` 重编译都可能导致拒绝。旧的 `--file`、`--site` 和 `--all-matches` 仍用于选择性实验。
 
-日常操作可以用 `hr reload --dry-run` 查看计划。只改了一个可识别的 Triton 定义时，`hr` 还可选择签名 JIT 更新路径。独立冷启动对照仍使用单独的 Python 验证流程。
+日常操作可以用 `hr reload --dry-run` 查看计划。已有适配的单个 Triton 定义可以走签名 JIT 路径。自动模式还会分析[跨文件 Python 与多核联合修改](JOINT.zh-CN.md)。下文的显式 `--restart-equivalent` 保留原有的严格检查。
 
 ## 给 Agent 的操作流程
 

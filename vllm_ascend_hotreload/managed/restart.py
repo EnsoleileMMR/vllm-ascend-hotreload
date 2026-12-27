@@ -1,7 +1,7 @@
 """Freeze a complete source delta and separate runtime edits from startup dependencies.
 
-Only the trusted controller reads the checkout. A snapshot includes every changed
-tracked file. Cold boot uses the same bytes as analysis and never imports the
+Only the trusted controller reads the checkout. Automatic planning includes added,
+modified and removed files. Cold boot uses the same bytes as analysis and never imports the
 mutable checkout. The application always owns its unchanged installed packages.
 """
 import ast
@@ -20,10 +20,29 @@ class File:
     path: str
     before: bytes
     after: bytes
+    operation: str = "modify"
+
+    @property
+    def role(self):
+        path = self.path.removeprefix("src/")
+        root = path.split("/", 1)[0]
+        if root in ("docs", "tests", "benchmarks", "release_notes") or path.endswith((".md", ".rst")):
+            return "support"
+        if root in PACKAGES and path.endswith(".py"):
+            return "python"
+        if path.endswith((".cpp", ".hpp", ".cc", ".c", ".h", ".cu", ".asc", ".so", ".cuh")):
+            return "native"
+        return "build"
 
     def manifest(self):
-        return {"path": self.path, "base": sha256(self.before).hexdigest(),
-                "target": sha256(self.after).hexdigest()}
+        row = {"path": self.path, "base": sha256(self.before).hexdigest(),
+               "target": sha256(self.after).hexdigest()}
+        if self.operation != "modify":
+            row.update(operation=self.operation)
+            row["base" if self.operation == "add" else "target"] = None
+        if self.role != "python":
+            row["role"] = self.role
+        return row
 
 
 @dataclass(frozen=True)
@@ -39,34 +58,103 @@ class Snapshot:
         return {"snapshot": self.id, "base_tree": self.base_tree, "files": [f.manifest() for f in self.files]}
 
 
-def freeze(workspace, requested):
+def _baseline(workspace, paths):
+    """Fetch all immutable preimages in one batch after bounding their total size."""
+    from .source import _MAX_SOURCE
+    index = workspace._git("ls-tree", "-lz", "--full-tree", workspace.base, "--",
+                           *(":(literal)" + path for path in paths))
+    entries = {}
+    for item in index.split(b"\0"):
+        if not item:
+            continue
+        entry, name = item.split(b"\t", 1)
+        mode, kind, oid, size = entry.split()
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            raise Rejected("BUILD_REQUIRED", "linked files and submodules require a separate build")
+        entries[os.fsdecode(name)] = oid, int(size)
+    if not entries:
+        return {}
+    sizes = [size for _, size in entries.values()]
+    if max(sizes) > _MAX_SOURCE or sum(sizes) > 32 * 1024**2:
+        raise Rejected("BUILD_REQUIRED", "baseline exceeds the local management budget")
+    raw = workspace._git("cat-file", "--batch", stdin=b"".join(oid + b"\n" for oid, _ in entries.values()))
+    blobs, pos = {}, 0
+    for path, (oid, size) in entries.items():
+        head = oid + b" blob " + str(size).encode() + b"\n"
+        start, end = pos + len(head), pos + len(head) + size
+        if not raw.startswith(head, pos) or raw[end:end+1] != b"\n":
+            raise Rejected("GIT_ERROR", "missing or truncated baseline blob")
+        blobs[path], pos = raw[start:end], end + 1
+    if pos != len(raw):
+        raise Rejected("GIT_ERROR", "unexpected data in baseline")
+    return blobs
+
+
+def _read_delta(workspace, names, *, prior=None):
+    """Re-read mutable files twice. The baseline is pinned to one Git commit."""
+    from .source import _MAX_SOURCE
+    paths = [os.fsdecode(n) for n in sorted(set(names))]
+    if (len(paths) > 256 or sum(map(len, paths)) > 64000 or any(
+            not path or len(path) > 1024 or "\\" in path or any(part in ("", ".", "..", ".git")
+            for part in path.split("/")) or not path.isprintable() for path in paths)):
+        raise Rejected("BUILD_REQUIRED", "unsupported or oversized worktree inventory")
+    if not paths:
+        return []
+    blobs = (_baseline(workspace, paths) if prior is None else
+             {f.path: f.before for f in prior if f.operation != "add"})
+    rows, size = [], 0
+    for path in paths:
+        full = workspace.root / path
+        if (not full.is_relative_to(workspace.root) or full.is_symlink()
+                or full.resolve() != full or full.exists() and not full.is_file()):
+            raise Rejected("INVALID_FILE", f"not a regular file in the enrolled workspace: {path}")
+        if path not in blobs and not full.is_file():
+            raise Rejected("STALE_WORKSPACE", f"source disappeared during planning: {path}")
+        op = "add" if path not in blobs else "modify" if full.is_file() else "delete"
+        old = blobs.get(path, b"")
+        new = b""
+        if op != "delete":
+            with full.open("rb") as stream:
+                new = stream.read(_MAX_SOURCE + 1)
+        size += len(old) + len(new)
+        if max(len(old), len(new)) > _MAX_SOURCE or size > 32 * 1024**2:
+            raise Rejected("BUILD_REQUIRED", "source snapshot exceeds the local management budget")
+        rows.append(File(path, old, new, op))
+    return rows
+
+
+def freeze(workspace, requested, *, complete=False):
     """Never fall back to a selected file when a full-tree request fails."""
     changed, unknown = workspace._inventory(requested)
-    if unknown:
+    if unknown and not complete:
         raise Rejected("UNTRACKED_SOURCE", "track new files in a separate release or remove them from the checkout")
-    if len(changed) > 32:
+    if len(changed) > 32 and not complete:
         raise Rejected("COLD_START_REQUIRED", "more than 32 changed files require a separate build")
-    files = []
+    rows = (_read_delta(workspace, changed + unknown) if complete else
+            [File(*workspace._snapshot(changed, unknown, os.fsdecode(p))) for p in sorted(changed)])
     seen = set()
-    for name in sorted(changed):
-        path = os.fsdecode(name)
+    for row in rows:
+        path = row.path
         package = path.removeprefix("src/")
-        if not path.endswith(".py") or package.split("/")[0] not in PACKAGES:
-            raise Rejected("BUILD_REQUIRED", "the complete delta must contain only tracked vllm or vllm_ascend Python")
+        if row.role != "python":
+            if complete and not (row.role == "build" and path.endswith(".py")):
+                continue
+            raise Rejected("BUILD_REQUIRED", f"outside the installed vllm or vllm_ascend package: {path}")
+        if not all(part.isidentifier() for part in package[:-3].split("/")):
+            raise Rejected("INVALID_FILE", f"invalid import path: {path}")
         if package in seen:
             raise Rejected("AMBIGUOUS_SOURCE", "duplicate installed module path")
         seen.add(package)
-        row = File(*workspace._snapshot(changed, unknown, path))
         try:
             compile(row.after, row.path, "exec", dont_inherit=True)
         except (ValueError, SyntaxError, RecursionError) as exc:
             raise Rejected("INVALID_SOURCE", f"cannot compile {path} at line {getattr(exc, 'lineno', '?')}") from exc
-        files.append(row)
     tree = workspace._git("rev-parse", "--verify", workspace.base + "^{tree}").decode().strip()
-    snapshot = Snapshot(tree, tuple(files))
+    snapshot = Snapshot(tree, tuple(rows))
     # Detect a concurrent editor or checkout switch before issuing any grants.
-    if workspace._inventory(requested) != (changed, unknown) or any(
-            workspace._snapshot(changed, unknown, f.path)[2] != f.after for f in files):
+    if workspace._inventory(requested) != (changed, unknown) or (
+            _read_delta(workspace, changed + unknown, prior=rows) != rows if complete else any(
+                workspace._snapshot(changed, unknown, f.path)[2] != f.after for f in rows)):
         raise Rejected("STALE_WORKSPACE", "the working tree changed while it was being read")
     return snapshot
 
@@ -219,6 +307,15 @@ def _blocker(f, exc):
 def analyze(snapshot, *, allow_triton=False):
     edits, blockers = [], []
     for f in snapshot.files:
+        if f.role == "support":
+            continue
+        if f.role in ("native", "build") and not f.path.endswith(".py"):
+            blockers.append({"path": f.path, "code": "NATIVE_PACKAGE_REQUIRED" if f.role == "native" else
+                             "BUILD_REQUIRED"})
+            continue
+        if f.operation != "modify":
+            blockers.append({"path": f.path, "code": "MODULE_" + f.operation.upper()})
+            continue
         try:
             changes = analyze_all(f.path, f.before, f.after, complete=True)
         except Rejected as exc:
@@ -251,7 +348,7 @@ def analyze(snapshot, *, allow_triton=False):
     if len(edits) > 8:
         blockers.append({"code": "TOO_MANY_DEFINITIONS"})
     if len(edits) > 1 and any(edit.kind == "triton" for edit, _ in edits):
-        blockers.append({"code": "MIXED_JIT_SCOPE", "reason": "isolate one JIT edit before running a trial"})
+        blockers.append({"code": "MIXED_JIT_SCOPE", "reason": "the launchers require one joint update"})
     if blockers:
         raise NeedsRebuild(snapshot, blockers)
     return edits
@@ -268,16 +365,23 @@ def materialize(snapshot, dest):
         raise Rejected("NO_SOURCE_CHANGE", "a cold target requires a non-empty source delta")
     roots, changed = {}, {}
     for row in snapshot.files:
+        if row.role == "support":
+            continue
+        if row.role != "python":
+            raise Rejected("BUILD_REQUIRED", f"an installed build is needed for {row.path}")
         rel = Path(row.path.removeprefix("src/"))
         name = rel.parts[0]
         if name not in roots:
             roots[name] = _locate(name)
         root = roots[name]
         src = root.joinpath(*rel.parts[1:])
-        if (not src.is_file() or src.resolve() != src or src.read_bytes() != row.before
-                or not src.is_relative_to(root)):
+        correct = (not src.exists() if row.operation == "add" else
+                   src.is_file() and src.read_bytes() == row.before)
+        if not src.is_relative_to(root) or src.resolve() != src or not correct:
             raise Rejected("BASELINE_MISMATCH", f"installed source differs at {row.path}")
-        changed[rel] = row.after
+        changed[rel] = None if row.operation == "delete" else row.after
+    if not roots:
+        raise Rejected("NO_SOURCE_CHANGE", "no runtime files to boot")
 
     def mirror(src, rel):
         out = dest / rel
@@ -287,7 +391,8 @@ def materialize(snapshot, dest):
                 continue
             key = rel / entry.name
             if key in changed:
-                (dest / key).write_bytes(changed[key])
+                if changed[key] is not None:
+                    (dest / key).write_bytes(changed[key])
             elif any(k.is_relative_to(key) for k in changed):
                 mirror(entry, key)
             else:
@@ -297,6 +402,13 @@ def materialize(snapshot, dest):
     for name, src in roots.items():
         mirror(src, Path(name))
     for rel, frozen in changed.items():
-        if (dest / rel).read_bytes() != frozen:
+        target = dest / rel
+        if frozen is not None and not target.exists():
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.resolve() != target:
+                raise Rejected("INVALID_FILE", "cannot create a module through a linked directory")
+            with target.open("xb") as stream:
+                stream.write(frozen)
+        if target.exists() != (frozen is not None) or frozen is not None and target.read_bytes() != frozen:
             raise Rejected("STALE_WORKSPACE", "could not reproduce cold target")
     return dest
