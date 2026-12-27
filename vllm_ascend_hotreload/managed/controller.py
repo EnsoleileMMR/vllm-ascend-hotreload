@@ -10,9 +10,10 @@ from .desired import SettingsBlocked, diff, view
 from .planner import Plan, Rejected, digest, level
 from .receipts import Records, valid_id
 
-WRITES = ("trial", "apply", "rollback", "limits-reference")
+WRITES = ("trial", "apply", "rollback", "limits-reference", "restart-reference")
 _VERSION = {"max_level", "expected_revision"}
-_PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref"}
+_PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref",
+                    "restart_equivalent"}
 _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
@@ -21,6 +22,8 @@ _ALLOWED = {
     "apply": _PLAN | _WRITE | {"plan_id", "trial_id", "require_gain"},
     "rollback": _VERSION | _WRITE | {"to"},
     "limits-reference": _WRITE | {"prior"},
+    "restart-reference": _WRITE,
+    "boot-check": set(),
 }
 
 
@@ -29,6 +32,9 @@ def _validate(msg):
     if not isinstance(action, str) or action not in _ALLOWED:
         return "INVALID_ACTION"
     if msg.keys() - {"action"} - _ALLOWED[action] or ("site" in msg and "worktree" not in msg):
+        return "INVALID_FIELDS"
+    if "restart_equivalent" in msg and (msg["restart_equivalent"] is not True or "worktree" not in msg
+                                        or msg.keys() & {"site", "file", "files", "all_matches"}):
         return "INVALID_FIELDS"
     if "all_matches" in msg and (msg["all_matches"] is not True or "site" in msg or "worktree" not in msg):
         return "INVALID_FIELDS"
@@ -57,13 +63,14 @@ def _validate(msg):
 
 
 class Controller:
-    def __init__(self, folder, workspace=None, *, pd_peer=None):
+    def __init__(self, folder, workspace=None, *, pd_peer=None, restart=None):
         self.folder = private(folder)
         self.records = Records(folder)
         self.plans = OrderedDict()
         self.lock = asyncio.Lock()
         self.uncertain = None
         self.workspace = workspace
+        self.restart = restart or {}
         self.companion = None
         if pd_peer:
             from .pd_control import Companion
@@ -133,6 +140,8 @@ class Controller:
                       and isinstance(s.get("operation"), dict)
                       and s["operation"].get("request_id") == self.uncertain]
             return {"code": code, "frontends": members, "pending_recovery": self.uncertain,
+                    **({"restart": {k: v for k, v in self.restart.items() if not k.startswith("_")}}
+                       if getattr(self, "restart", None) else {}),
                     "operation": active[0] if len(active) == 1 else None,
                     "transactions_started": self.transactions_started, "session": self.folder.name,
                     "spec": view(members[0]) if revision is not None else None, "revision": revision}
@@ -156,6 +165,8 @@ class Controller:
                     return {"code": "RECOVERY_REQUIRED", "request_id": self.uncertain}
                 if isinstance(exc, SettingsBlocked):
                     return {"code": exc.code, "reason": str(exc), "blocked_settings": exc.blocked}
+                if hasattr(exc, "report"):
+                    return {"code": exc.code, "reason": str(exc), "source": exc.report}
                 return {"code": exc.code, "reason": str(exc)}
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 return {"code": "RECOVERY_REQUIRED" if self.uncertain else "UNAVAILABLE", "request_id": rid}
@@ -183,6 +194,13 @@ class Controller:
             path, state = members[0]
         if state["code"] != "READY":
             return state
+        if action == "boot-check":
+            from .boot import report
+            if self.restart.get("mode") != "cold_boot":
+                raise Rejected("COLD_START_REQUIRED", "start a new service with --boot-worktree DIR")
+            if isinstance(path, FrontendGroup) and not path.engines:
+                raise Rejected("UNSUPPORTED", "no all-Worker inspection adapter")
+            return report(await self.request(path, state, action, {}), self.restart, state["topology"])
         paired = state["features"].get("kv_transfer")
         if paired and (not self.companion or not isinstance(path, FrontendGroup) or not path.engines):
             raise Rejected("PAIR_UNAVAILABLE", "a supported all-core peer is required")
@@ -204,11 +222,24 @@ class Controller:
             raise Rejected("INVALID_BENCHMARK", "use between 3 and 15 samples per trial phase")
         plan = None
         source = None
+        policy = getattr(self, "restart", {})
+        approved = policy.get("mode") in ("approved_cold_target", "cold_directory")
         ref = msg.get("logprob_ref")
         if "logprob_ref" in msg:
             from .reference import validate
             validate(ref)
-        if action == "limits-reference":
+        if action == "restart-reference":
+            if policy.get("mode") == "cold_boot" and policy.get("blockers"):
+                return {"code": "COLD_START_REQUIRED", "reason": "this revision requires fresh processes "
+                        "and cannot authorize a live swap", "source": {"snapshot": policy["snapshot"],
+                        "blockers": policy["blockers"], "next_action": "boot-check"}}
+            if ((isinstance(path, FrontendGroup) and not path.engines) or paired or not self.restart.get("calibratable")
+                    or expected != 0 or self.transactions_started):
+                raise Rejected("COLD_START_REQUIRED", "use a fresh local --boot-worktree and --restart-profile")
+            if isinstance(path, FrontendGroup):
+                path.restart = self.restart
+            spec = {}
+        elif action == "limits-reference":
             from ..live.reference import valid_prior
             if isinstance(path, FrontendGroup) or paired:
                 raise Rejected("UNSUPPORTED", "scheduler reference requires one independent local engine")
@@ -244,12 +275,25 @@ class Controller:
                 if spec is None:
                     return {"code": "NOOP", "revision": state["revision"], "spec": view(state)}
             elif "worktree" in msg:
-                from .source_plan import resolve
+                options = {}
+                if approved and msg.keys() & {"site", "file", "files", "all_matches"}:
+                    raise Rejected("INVALID_SCOPE", "a cold target requires a complete worktree")
+                if approved or msg.get("restart_equivalent"):
+                    from .definition_plan import resolve
+                    if approved:
+                        options["approval"] = policy
+                    if state.get("rollback_target"):
+                        record = self.records.get(state["rollback_target"])
+                        if not record or record["result"].get("code") != "COMMITTED":
+                            raise Rejected("UNKNOWN_REVISION", "missing active publication")
+                        options["current"] = record["result"]["plan"]
+                else:
+                    from .source_plan import resolve
 
                 async def lookup(identity):
                     return await self.request(path, state, "source_targets", identity)
 
-                proposal = await resolve(self.workspace, msg, state["revision"], lookup)
+                proposal = await resolve(self.workspace, msg, state["revision"], lookup, **options)
                 if proposal["code"] != "OK":
                     return proposal
                 spec, source = proposal["spec"], proposal["source"]
@@ -276,6 +320,23 @@ class Controller:
                 spec = msg["spec"]
                 if type(spec) is not dict:
                     raise Rejected("INVALID_CANDIDATE", "expected a change spec")
+            if isinstance(spec.get("site"), str) and spec["site"].startswith("definitions."):
+                if not source or source.get("scope") != "complete_worktree":
+                    raise Rejected("INVALID_SCOPE", "use a complete --restart-equivalent worktree")
+                if state.get("publications") or state.get("rollback_target"):
+                    raise Rejected("ACTIVE_REVISION", "restore the launch baseline before replacing the whole tree")
+                if plan:
+                    from .restart import freeze
+                    frozen = await asyncio.to_thread(freeze, self.workspace, str(self.workspace.root))
+                    if frozen.id != source["snapshot"]:
+                        raise Rejected("STALE_WORKSPACE", "source changed after planning, create a new plan")
+                if approved:
+                    if paired or benchmark or ref is not None:
+                        raise Rejected("UNSUPPORTED", "use an independent deployment with one validation policy")
+                    from .restart_reference import authorized
+                    pin = await asyncio.to_thread(authorized, policy, source["snapshot"], spec["targets"])
+                    if pin != source.get("approved_pin") or not spec["site"].endswith("." + pin):
+                        raise Rejected("STALE_PLAN", "cold approval changed after planning")
             if len(encode(spec)) > MAX_IN - 1024:
                 raise Rejected("REQUEST_TOO_LARGE", "reduce the number or size of selected edits")
             runtime = await self.request(path, state, "plan", spec)
@@ -311,6 +372,18 @@ class Controller:
         if len(encode(body)) > MAX_IN - (2048 if paired else 1024):
             raise Rejected("REQUEST_TOO_LARGE", "reduce the reference or candidate size before submitting")
         fingerprint = digest(msg)
+        verify = None
+        if action in ("trial", "apply", "rollback"):
+            publication = published if action == "rollback" else plan.as_dict()
+            if (publication.get("source") or {}).get("scope") == "complete_worktree":
+                from .restart_reference import verified
+                previous = prior["result"]["evidence"] if action == "rollback" else None
+
+                def verify(engine):
+                    return verified(engine, publication, action, previous)
+
+                if isinstance(path, FrontendGroup):
+                    path.verify_publication = verify
         intent = {"code": "IN_PROGRESS", "request_id": rid, "base_revision": expected}
         self.records.save(rid, fingerprint, intent)
         self.transactions_started += 1
@@ -329,7 +402,13 @@ class Controller:
             reply = await self.request(path, state, action, body)
         code = reply["code"]
         want = {"trial": "TRIAL_RESTORED", "apply": "COMMITTED", "rollback": "ROLLED_BACK",
-                "limits-reference": "REFERENCE"}[action]
+                "limits-reference": "REFERENCE", "restart-reference": "REFERENCE"}[action]
+        if code == want and action == "restart-reference":
+            from .restart_reference import confirmed
+            if not confirmed(reply, self.restart):
+                code = "RECOVERY_REQUIRED"
+        if code == want and verify and not verify(reply.get("engine", reply)):
+            code = "RECOVERY_REQUIRED"
         if code == want and action == "limits-reference":
             from ..live.reference import confirmed
             if not confirmed(reply, msg["prior"]):

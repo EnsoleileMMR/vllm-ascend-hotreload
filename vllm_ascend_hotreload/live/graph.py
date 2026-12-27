@@ -124,7 +124,7 @@ class Graphs:
                 if str(size) in counts:
                     raise RuntimeError("duplicate graph capture descriptor")
                 deltas = [b - a for a, b in zip(start, end)]
-                members = getattr(candidate, "members", ())
+                members = getattr(candidate, "capture_members", getattr(candidate, "members", ()))
                 if members:
                     if len(deltas) != len(members):
                         raise ValueError("incomplete recording evidence for the model group")

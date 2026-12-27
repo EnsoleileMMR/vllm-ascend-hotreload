@@ -61,6 +61,12 @@ def parse(argv):
         parser.add_argument("--api-key-env", help="name of an environment variable holding the stock API key")
         parser.add_argument("--json", action="store_true")
         return parser.parse_args(argv)
+    if argv[:1] == ["verify-restart"]:
+        parser.add_argument("action", choices=["verify-restart"])
+        for stage in ("cold", "trial", "apply", "rollback"):
+            parser.add_argument("--" + stage, required=True, type=Path, help="trusted JSON receipt")
+        parser.add_argument("--json", action="store_true")
+        return parser.parse_args(argv)
     if argv[:1] == ["pair"]:
         parser.add_argument("action", choices=["pair"])
         parser.add_argument("--prefill", required=True, type=Path, help="prefill kv-format report")
@@ -74,6 +80,10 @@ def parse(argv):
         parser.add_argument("--enable-reconfigure", action="store_true",
                             help="serve RFC-compatible HTTP methods on a private admin.sock")
         parser.add_argument("--workspace", help="trust code edits from this separate local Git checkout")
+        parser.add_argument("--boot-worktree", help="cold boot a private snapshot of this trusted checkout")
+        parser.add_argument("--restart-profile", help="same release ID for fresh target and hot deployment")
+        parser.add_argument("--restart-ref", type=Path, metavar="FILE_OR_DIR",
+                            help="trusted receipt or private directory containing <snapshot>.json cold references")
         parser.add_argument("--limits-profile", help="operator ID binding the cold and hot scheduler environments")
         parser.add_argument("--limits-pin", action="append", default=[],
                             help="approve the exact SHA256 from an independent limits-reference run (repeatable)")
@@ -93,18 +103,18 @@ def parse(argv):
     parser.add_argument("--timeout", type=int, default=1550)
     subs = parser.add_subparsers(dest="action", required=True)
     for name in ("status", "sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "kv-format",
-                 "limits-reference"):
+                 "limits-reference", "restart-reference", "boot-check"):
         p = subs.add_parser(name, allow_abbrev=False)
         p.add_argument("--json", action="store_true", help="emit compact JSON")
         if name == "sites":
             p.add_argument("--prefix", default="")
             p.add_argument("--after", default="")
-        if name in ("trial", "apply", "rollback", "receipt", "limits-reference"):
+        if name in ("trial", "apply", "rollback", "receipt", "limits-reference", "restart-reference"):
             p.add_argument("--request-id", required=name == "receipt")
         if name == "receipt":
             p.add_argument("--archived", action="store_true", default=None,
                            help="read this session's on-disk receipt without contacting any service")
-        if name in ("trial", "apply", "rollback", "limits-reference"):
+        if name in ("trial", "apply", "rollback", "limits-reference", "restart-reference"):
             p.add_argument("--on-busy", choices=("refuse", "drain"), default="refuse")
         if name == "limits-reference":
             p.add_argument("--prior-max-num-active-reqs", type=int, required=True)
@@ -123,6 +133,8 @@ def parse(argv):
             group = p.add_mutually_exclusive_group(required=True)
             group.add_argument("--kind", choices=("python", "triton", "native", "scheduler"))
             group.add_argument("--worktree", type=Path, help="scan changes in the enrolled Git checkout")
+            p.add_argument("--restart-equivalent", action="store_true",
+                           help="analyze the entire checkout and change original Worker definitions together")
             group.add_argument("--spec", type=Path, help="desired JSON file, or - to read JSON from stdin")
             if name != "plan":
                 group.add_argument("--plan", dest="plan_id")
@@ -153,13 +165,17 @@ def message(args):
         "max_level", "on_busy", "expected_revision", "to", "plan_id", "trial_id", "request_id",
         "benchmark", "require_gain", "session", "archived"
     ) and v is not None}
-    if args.action in ("trial", "apply", "rollback", "limits-reference"):
+    if args.action in ("trial", "apply", "rollback", "limits-reference", "restart-reference"):
         data.setdefault("request_id", uuid.uuid4().hex)
     if args.action == "limits-reference":
         data["prior"] = {k[6:]: v for k, v in vars(args).items() if k.startswith("prior_") and v is not None}
     if args.action == "sites":
         data["selector"] = {"prefix": args.prefix, "after": args.after}
     if hasattr(args, "kind"):
+        if args.restart_equivalent:
+            if args.worktree is None or args.file is not None or args.site is not None or args.all_matches:
+                raise ValueError("--restart-equivalent requires the entire --worktree without a selector")
+            data["restart_equivalent"] = True
         if args.file is not None:
             if args.worktree is None:
                 raise ValueError("--file requires --worktree")
@@ -228,7 +244,8 @@ def main(argv):
             return asyncio.run(serve(args.name, args.native, args.workspace, args.enable_reconfigure,
                                      queue_capacity=args.queue_capacity, queue_timeout=args.queue_timeout,
                                      pd_peer=args.pd_peer, limits_profile=args.limits_profile,
-                                     limits_pins=args.limits_pin))
+                                     limits_pins=args.limits_pin, boot_worktree=args.boot_worktree,
+                                     restart_profile=args.restart_profile, restart_ref=args.restart_ref))
         if args.action == "list":
             from .discovery import discover
             result = asyncio.run(discover(after=args.after, timeout=args.timeout, limit=args.limit))
@@ -238,6 +255,9 @@ def main(argv):
         elif args.action == "reference":
             from .reference import collect
             result = collect(args)
+        elif args.action == "verify-restart":
+            from .restart_audit import files
+            result = files(args)
         elif args.action == "pair":
             from .kv_format import compare
             from .ipc import MAX_OUT

@@ -9,6 +9,7 @@ import time
 
 from .graph import Graphs
 from .family import FamilyBinding, validate_family
+from .definitions import Definitions, missing_receivers
 from . import hc_native, packages
 from .sites import Binding, discover, python_binding
 from .native import catalog, native_binding
@@ -106,7 +107,7 @@ class Participant:
     def _check_binding(self, patch):
         if isinstance(patch, Binding):
             self._owner(patch.site)
-        elif isinstance(patch, FamilyBinding):
+        elif isinstance(patch, (FamilyBinding, Definitions)):
             live = discover(self.runner)
             for member in patch.members:
                 self._owner(member.site, live)
@@ -129,9 +130,15 @@ class Participant:
                 raise ValueError("model group requires managed eager execution or full graphs")
             targets = tuple(spec["targets"])
             live = discover(self.runner)
-            if not all(self._owner(key, live).in_model for key in targets):
+            scopes = [self._owner(key, live).in_model for key in targets]
+            if site.startswith("definitions."):
+                registered = [live[key].method for key in targets]
+                identities = {(f.__module__, f.__qualname__) for f in registered}
+                if missing_receivers(self.runner, identities, targets):
+                    raise ValueError("a shared, overridden or newly added receiver is outside the complete plan")
+            if not site.startswith("definitions.") and not all(scopes):
                 raise ValueError("model group contains a non-model target")
-            in_model = True
+            in_model = any(scopes)
         elif kind == "native" and site == hc_native.SITE:
             if site not in active_variants() or (not signed and variant not in hc_native.catalog()):
                 raise ValueError("unavailable native kernel")
@@ -157,6 +164,10 @@ class Participant:
                           compiled=self.compiled)
         if targets:
             result = replace(result, targets=targets)
+            if site.startswith("definitions."):
+                actions = ["swap_definition" if a == "bind_method" else a for a in result.actions]
+                actions.insert(actions.index("commit"), "remove_probes_and_reverify")
+                result = replace(result, actions=tuple(actions))
         if self.managed and self.active is not None:
             existing = [self.active_plan, *(plan for _, plan, _, _ in self.layers)]
             occupied = {key for plan in existing for key in (plan.targets or (plan.site,))}
@@ -242,13 +253,26 @@ class Participant:
                 raise ValueError("missing on-stream recording evidence after rebuild")
 
     def run(self, action, data):
+        if action == "boot_status" and self.managed:
+            from ..managed.boot import inspect_worker
+            return inspect_worker()
         import torch
+        if action == "boot_targets" and self.managed:
+            from ..managed.restart_reference import boot_targets
+            return boot_targets(discover(self.runner), self.runner)
         if action == "source_targets":
             if data["identity"].get("kind") == "triton":
                 from ..managed.triton_edit import find_kernels
                 return {"matches": find_kernels(data["identity"], data["checkout"])}
             from ..managed.source import lookup_targets
-            return lookup_targets(self.sites, data["identity"], data["checkout"])
+            identity = data["identity"]
+            found = lookup_targets(self.sites, identity, data["checkout"])
+            if "file_hash" in identity and found["matches"]:
+                names = {(identity["module"], identity["qualname"])}
+                missing = missing_receivers(self.runner, names, found["matches"])
+                if missing:
+                    return {"matches": [], "diagnostics": missing}
+            return found
         if action == "sites":
             return self.describe(data["prefix"], data.get("after", ""))
         if action == "plan":
@@ -309,7 +333,12 @@ class Participant:
                 self._recapture()
             self.stage = "built"
             return self.status()
+        if action == "seal" and self.stage == "built" and isinstance(self.pending, Definitions):
+            self.pending.seal()
+            return self.status()
         if action == "commit" and self.stage == "built":
+            if isinstance(self.pending, Definitions) and not self.pending.sealed:
+                raise RuntimeError("definition probes must be removed before commit")
             if self.pending is None:
                 if self.layers:
                     previous, self.active_plan, self.capture_hits, self.recordings = self.layers.pop()

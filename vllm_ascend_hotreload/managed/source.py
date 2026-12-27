@@ -306,6 +306,8 @@ def matches(original, identity, checkout=None):
         filename = inspect.getsourcefile(func)
         if not filename or (checkout and Path(filename).resolve().is_relative_to(checkout)):
             return False
+        if "file_hash" in identity and _hash(Path(filename).read_bytes()) != identity["file_hash"]:
+            return False
         node = _installed_node(func)
         static, guarded = _validate_method(node, identity["module"], identity["qualname"])
         wrapped = func is not getattr(original, "__func__", original)
@@ -361,6 +363,8 @@ def method_factory(identity, source):
 
         return replace
     prepare.identity = identity
+    prepare.code = code
+    prepare.source = source
     return prepare
 
 
@@ -368,7 +372,20 @@ def find_targets(sites, identity, checkout):
     """Only registered, non-shared runtime sites participate. Do not import missing code."""
     if identity.get("kind", "python") != "python":
         return []
-    return sorted(key for key, target in sites.items() if matches(target.method, identity, checkout))
+    # Repeated decoder blocks typically share the same underlying function.
+    # Cache the file and AST comparison only for this inventory, never across revisions.
+    result, checked = [], {}
+    for key, target in sites.items():
+        method = target.method
+        if "file_hash" in identity and inspect.ismethod(method) and inspect.isfunction(method.__func__):
+            if method.__func__ not in checked:
+                checked[method.__func__] = matches(method, identity, checkout)
+            matched = checked[method.__func__]
+        else:
+            matched = matches(method, identity, checkout)
+        if matched:
+            result.append(key)
+    return sorted(result)
 
 
 def lookup_targets(sites, identity, checkout):

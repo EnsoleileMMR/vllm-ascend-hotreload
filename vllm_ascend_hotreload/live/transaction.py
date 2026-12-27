@@ -64,7 +64,7 @@ async def ranks(c, action, data=None):
         raise Uncertain("incomplete rank set")
     failed = [f'rank {r["rank"]} {r["error"]}' for r in results if not r["ok"]]
     if failed:
-        if action in ("prepare", "install", "rebuild", "plan"):
+        if action in ("prepare", "install", "rebuild", "plan", "seal", "boot_targets"):
             raise Refused("; ".join(failed))
         raise Uncertain("; ".join(failed))
     return results
@@ -372,6 +372,11 @@ async def _change_code(c, spec, undo, reject_rank, out):
     _healthy(c, before)
     _graph_scope(c, before)
     old, baseline = c.active_digest, c.baseline
+    definitions = spec["site"].startswith("definitions.")
+    approval = None
+    if definitions and not undo:
+        from ..managed.restart_reference import expected as cold_target
+        approval = cold_target(c, before, spec)
     shapes = before[0]["graph"]["shapes"]
     if shapes:
         _check_shapes(c, shapes, await sched(c))
@@ -382,7 +387,18 @@ async def _change_code(c, spec, undo, reject_rank, out):
     except Refused as exc:
         raise Uncertain("baseline probe failed") from exc
     out["before"] = base
-    expected = _golden(c, base, undo, out)
+    if undo and getattr(c, "restart_target", None) is not None:
+        expected = c.golden
+        out["drift_before_rollback"] = not _same(c.restart_target, base)
+    else:
+        expected = _golden(c, base, undo, out)
+    wanted = approval["evidence"]["canary"] if approval else expected
+    if definitions:
+        out["validation"] = {"basis": "startup" if undo else "cold_target" if approval else "unchanged_baseline",
+                             "snapshot": spec["site"].split(".")[1],
+                             "pin": approval["pin"] if approval else None}
+        if approval:
+            out["validation"]["reference"] = approval["evidence"]
     out["timings"]["baseline"] = tick()-start
 
     async def phase(action):
@@ -415,7 +431,10 @@ async def _change_code(c, spec, undo, reject_rank, out):
         got = await verify(c, shapes)
         out["after"] = got
         out["timings"]["verify"] = tick()-start
-        _require(_same(expected, got), "canary tokens, probabilities or full logits differ")
+        if definitions:
+            out["validation"].update(matches_baseline=_same(expected, got),
+                                     matches_target=_same(wanted, got) if approval else None)
+        _require(_same(wanted, got), "canary tokens, probabilities or full logits differ")
         snapshot = await ranks(c, "status")
         _check(snapshot, baseline, epoch=c.code_epoch, stage="built", digest=digest)
         for a, b, w in zip(before, built, snapshot):
@@ -434,8 +453,9 @@ async def _change_code(c, spec, undo, reject_rank, out):
                              "incomplete model group evidence")
                     if plan["recapture"]:
                         per_member = stats.get("member_captures", [])
-                        _require(len(per_member) == n and all(type(v) is int and v >= len(shapes)
-                                                              for v in per_member),
+                        _require(len(per_member) == n and all(
+                            type(v) is int and v >= len(shapes) if key.startswith("model.") else y > x
+                            for key, v, x, y in zip(plan["targets"], per_member, prior, current)),
                                  "model group member missed graph capture")
                     else:
                         missed = [site for site, x, y in zip(plan["targets"], prior, current) if y <= x]
@@ -457,6 +477,14 @@ async def _change_code(c, spec, undo, reject_rank, out):
                                  "candidate missed one or more full graph buckets")
                 else:
                     _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
+        if not undo and definitions:
+            sealed = await phase("seal")
+            _check(sealed, baseline, epoch=c.code_epoch, stage="built", digest=digest)
+            _require(all(w["active"]["stats"].get("sealed") is True for w in sealed),
+                     "temporary receiver probes are still installed")
+            progress.mark(c, "verify_unwrapped")
+            out["unwrapped"] = await verify(c, shapes)
+            _require(_same(got, out["unwrapped"]), "removing receiver probes changed the result")
     except Refused as exc:
         progress.remember_error(c, exc)
         try:
@@ -467,7 +495,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
             _healthy(c, await ranks(c, "status"))
         except Refused as failure:
             raise Uncertain("cannot verify recovery") from failure
-        if not _same(expected, out["restored"]):
+        if not _same(base if undo else expected, out["restored"]) or out.get("drift_before_rollback"):
             raise Uncertain("failed restoration check") from exc
         raise
     await _confirm_drain(c)
@@ -477,6 +505,8 @@ async def _change_code(c, spec, undo, reject_rank, out):
     _check(result, baseline, epoch=c.code_epoch+1, stage="clean", digest=digest)
     c.code_epoch += 1
     c.active_digest = digest
+    if definitions:
+        c.restart_target = approval["evidence"]["canary"] if approval else None
     if undo:
         c.code_stack.pop()
     else:
@@ -842,6 +872,14 @@ def _publication_slot(spec):
 
 def _can_publish(c, spec):
     from .batch import check_slots
+    from ..managed.desired import unpack
+    def whole(entry):
+        return any(str(item.get("site", "")).startswith("definitions.") for item in unpack(entry))
+    if whole(spec):
+        _require(c.managed and not c.history and spec["kind"] == "python",
+                 "a complete Worker snapshot must be the sole publication")
+    elif any(whole(item) for _, item in c.history):
+        raise Refused("restore the complete Worker revision before publishing another change")
     if spec["kind"] == "batch" or c.managed:
         _require(c.managed, "batch publication requires deployment ownership")
         check_slots(c, spec)
@@ -916,7 +954,7 @@ async def handle(c, action, body):
                 return 200, {**info, "plan": await describe(c, spec)}
             undo = action == "rollback"
             trial = action == "trial"
-            calibrate = c.managed and action == "limits-reference"
+            calibrate = c.managed and action in ("limits-reference", "restart-reference")
             _require(action == "apply" or trial or undo or calibrate, "unknown action")
             rid = body.get("request_id")
             _require(type(rid) is str and re.fullmatch(r"[\w.-]{1,72}", rid), "bad request_id")
@@ -957,7 +995,13 @@ async def handle(c, action, body):
             _require(reject_rank is None or (c.testing and type(reject_rank) is int and
                      0 <= reject_rank < c.tp and not undo and operation.get("kind") != "scheduler"),
                      "invalid failure injection")
-            if calibrate:
+            if calibrate and action == "restart-reference":
+                from ..managed.restart_reference import calibrate as cold_sample
+                _require(not operation and set(body) <= {
+                    "instance", "expected_epoch", "request_id", "on_busy", "max_level"
+                }, "unexpected cold target parameters")
+                out.update(await cold_sample(c, on_busy=on_busy))
+            elif calibrate:
                 _require(not c.group and os.getenv("RSI_LIVE_LIMITS_PROFILE") and not c.limit_pins,
                          "use an independent cold service with --limits-profile and no approved pins")
                 _require(set(operation) == {"prior"} and set(body) <= {

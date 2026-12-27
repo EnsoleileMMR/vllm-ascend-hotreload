@@ -2,6 +2,18 @@
 
 This experimental Linux interface is separate from the legacy HTTP benchmark. Use it only in an isolated development service. An installed package alone does not opt a vLLM service into management.
 
+## Comparing a complete Worker edit with a fresh service
+
+See the [Chinese walkthrough and experiment results](RESTART_EQUIVALENCE.zh-CN.md). This is an opt-in policy for development. Keep the editable checkout outside the installed packages and the approval store outside the checkout. Only use trusted code and trusted references.
+
+* Use `plan --worktree DIR --restart-equivalent` to check the complete tracked delta. The current adapter recognizes registered model forward and runner methods. It swaps each original function's code once and keeps its identity. Temporary call probes are removed before the final inference check. A plan and a restored trial become stale on subsequent source changes.
+* Without a cold reference the check is against the running baseline. A changed answer or a changed logits digest causes recovery of the prior state. `matches_target` is null. This policy cannot certify a new intended behavior.
+* To change behavior, run an independent `serve --name fresh --boot-worktree DIR --restart-profile ID -- vllm serve ...` using the same release, weights, runtime and arguments. Only the HTTP port may differ. Use `--target fresh boot-check --json` to inspect the changed files on each Worker. `--target fresh restart-reference --request-id sample --json` measures two matching waves on every supported rank. Protect this receipt like a code approval. Its SHA-256 identifier does not authenticate the author.
+* Launch the live service with `--workspace DIR --restart-profile ID --restart-ref FILE_OR_DIR`. A private directory can start empty. A plan reports `REFERENCE_REQUIRED` and the expected filename until the operator installs the receipt as `<snapshot>.json`. Use a separate directory for each profile. A change in approval between plan, trial and apply cannot silently select a different target. The full-worktree policy is automatic for worktree proposals in this mode.
+* After `trial`, `apply` and `rollback`, run `ascend-hotreload verify-restart --cold cold.json --trial trial.json --apply apply.json --rollback rollback.json --json` for an offline consistency check. This compares the observed probes, scope and resource identities, with no access to a running service.
+
+The reference is a sampled behavioral contract. It does not prove equivalence for untested inputs, hidden state or arbitrary Python dependencies. Only one complete revision may be active. Undo it before switching to a different snapshot. Startup-dependent changes require a fresh service. No running process is restarted automatically.
+
 ## Quick start
 
 Use the Python environment that runs vLLM. Install this project there, then pass the complete native invocation after the separator.

@@ -96,6 +96,15 @@ class ApiMember:
                            "missing P/D verification lease")
                     return await self.peer.step(body["request"])
                 if action == "engine_write" and self.peer:
+                    if body["operation"] == "restart-reference":
+                        _check(self.tx == body["tx"] and self.phase == "fenced" and not self.gate.open
+                               and not self.record and not self.epoch, "cold reference requires a fresh fenced group")
+                        self._check_leader()
+                        self.phase = "sampling"
+                        sample = await self.peer.reference(body["request"])
+                        if sample["code"] in ("REFERENCE", "BUSY", "REJECTED"):
+                            self.phase = "fenced"
+                        return sample
                     _check(self.tx == body["tx"] and self.phase == "engine_prepared", "missing group fence")
                     self._check_leader()
                     request = body["request"]
@@ -307,7 +316,7 @@ class FrontendGroup:
         return rows
 
     async def read(self, action, body):
-        if self.engines and action == "plan" and engine_group.is_engine_spec(body):
+        if self.engines and (action == "boot-check" or (action == "plan" and engine_group.is_engine_spec(body))):
             return await engine_group.lead(self, action, body)
         rows = await self.send(action, body)
         if any(not isinstance(r, dict) for r in rows):
@@ -325,6 +334,8 @@ class FrontendGroup:
         return rows[0]
 
     async def execute(self, action, body, decide):
+        if action == "restart-reference":
+            return await engine_group.reference(self, body, decide)
         undo = action == "rollback"
         spec = self.state["publications"][-1]["spec"] if undo else body
         if engine_group.is_engine_spec(spec):

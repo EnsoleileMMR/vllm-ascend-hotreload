@@ -1,10 +1,16 @@
 # vLLM-Ascend Hot Reload
 
-[中文架构与 Agent 操作指南](docs/ARCHITECTURE.zh-CN.md) · [托管部署与性能验证](docs/MANAGED.md)
+[中文架构与 Agent 操作指南](docs/ARCHITECTURE.zh-CN.md) · [用独立冷启动验证热更新](docs/RESTART_EQUIVALENCE.zh-CN.md) · [托管部署与性能验证](docs/MANAGED.md)
 
 **独立控制器（实验功能）**　使用 `ascend-hotreload serve --name dev -- vllm serve ...` 保留原生业务端口，另开私有 Unix 套接字。通过 `--target dev` 执行计划、试验、正式提交和回滚。[使用方法、能力限制和事务语义](docs/MANAGED.md)
 
 托管模式按实际启动参数发现 API 和引擎。多 API 实例先统一暂停接入，由一个入口收齐每个 EngineCore 和 Worker 的回执。支持的变更由 `plan` 判定。在两张 Ascend 950DT 上实测了 Qwen4-35B-A3B 的单机 TP2、DP2 和 DP2 加专家并行。完整解码图下已验证三个模型方法、每卡 42 个对象一起重捕。跨机 P/D 和生产负载仍待验证。
+
+### 按整份源码更新 Worker
+
+在下方托管服务上使用 `plan --worktree /work/edits --restart-equivalent`。控制器先检查整份差异。可原地更新的方法会保留原函数对象，已有实例、事先保存的方法引用和后续新建实例都能使用新实现。临时探针在恢复接单前移除，并再次校验推理结果。
+
+没有新版参考时，工具要求校验结果与旧版相同。允许改变输出时，用 `--boot-worktree` 独立启动新版，生成 `restart-reference`，再把经审核的记录交给热服务。改到构造函数等启动逻辑会返回 `COLD_START_REQUIRED`，不会只发布一部分。[分步操作和实机结果](docs/RESTART_EQUIVALENCE.zh-CN.md)
 
 ### 托管模式快速开始
 

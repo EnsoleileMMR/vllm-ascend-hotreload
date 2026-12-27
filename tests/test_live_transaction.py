@@ -186,7 +186,7 @@ class Client:
     async def collective_rpc(self, method, *, timeout, args):
         assert method == "live_reload_action"
         action, data = args[:2]
-        if action not in ("plan", "sites", "status", "source_targets"):
+        if action not in ("plan", "sites", "status", "source_targets", "boot_status"):
             assert self.paused and not self.gate.open
         self.calls[action] += 1
         replies = []

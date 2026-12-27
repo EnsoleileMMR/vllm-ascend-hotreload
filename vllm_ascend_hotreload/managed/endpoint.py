@@ -137,12 +137,15 @@ class ManagedEndpoint:
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
-                          "limits-reference"):
+                          "limits-reference", "restart-reference", "boot-check"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}
         if type(msg.get("body")) is not dict:
             return {"code": "INVALID_REQUEST"}
+        if action == "boot-check":
+            from .boot import check
+            return await check(c)
         if action == "source_targets":
             from ..live import host
             from ..live.transaction import ranks, Refused, Uncertain

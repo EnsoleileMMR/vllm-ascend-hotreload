@@ -66,6 +66,9 @@ class EnginePeer:
         if blocker:
             return {"code": "BUSY", "reason": blocker}
         try:
+            if operation == "boot-check":
+                from .boot import check
+                return await check(c)
             if operation == "source_targets":
                 from .source import worker_targets
                 rows = await ranks(c, "source_targets", body)
@@ -87,6 +90,17 @@ class EnginePeer:
                     "cores": c.group.identity(), "engine_revision": c.epoch}}
         except (Refused, Uncertain) as exc:
             return {"code": "UNSUPPORTED", "reason": str(exc)}
+
+    async def reference(self, request):
+        """Called on the elected leader while all public ingress gates remain closed."""
+        c = self.control
+        if self.peer or c.history or c.epoch or request["expected_epoch"] != 0:
+            return {"code": "REJECTED", "reason": "use a fresh, unpaired engine group"}
+        _, result = await c.handle("restart-reference", {**request, "instance": c.instance})
+        if (c.quarantined or not c.gate.open or result.get("instance") != c.instance
+                or result.get("request_id") != request["request_id"] or result.get("epoch") != 0):
+            return {"code": "RECOVERY_REQUIRED"}
+        return {**result, "cores": c.group.identity()}
 
     async def write(self, operation, request):
         c = self.control
@@ -134,6 +148,36 @@ async def lead(group, operation, body, *, write=False):
     return await call(path, msg, timeout=1500)
 
 
+async def reference(group, body, decide):
+    """No publication, no epoch increment. Require all ranks before releasing the fence."""
+    from .restart_reference import confirmed
+    base = {"instance": group.state["instance"], "epoch": 0, "request_id": body["request_id"]}
+    if (not group.engines or group.state["revision"] or group.state["publications"]
+            or not getattr(group, "restart", {}).get("calibratable") or getattr(group, "companion", None)):
+        raise Rejected("COLD_START_REQUIRED", "expected an independent cold engine group")
+    try:
+        await group.phase("fence", epoch=0, policy=body["on_busy"])
+    except Rejected as exc:
+        await group.phase("cancel")
+        return {**base, "code": "BUSY" if exc.code == "BUSY" else "REJECTED", "reason": str(exc)}
+    decide({"phase": "reference", "tx": group.tx, "members": [s["instance"] for _, s in group.members]})
+    result = await lead(group, "restart-reference", body, write=True)
+    if result.get("code") in ("REJECTED", "BUSY"):
+        await group.phase("cancel")
+        return {**base, "code": result["code"], "reason": result.get("reason")}
+    layout = group.state["topology"]
+    dp, width = layout["dp"], layout["tp"] * layout.get("pcp", 1)
+    if (result.get("request_id") != body["request_id"] or result.get("epoch") != 0
+            or not confirmed(result, group.restart)
+            or result["evidence"].get("dp") != dp or result["evidence"].get("width") != width
+            or result["evidence"]["tp"] != layout["tp"]
+            or len(result.get("cores", [])) != dp):
+        return {**base, "code": "RECOVERY_REQUIRED"}
+    # Sampling never entered a publication phase. Cancel only releases an unchanged fence.
+    await group.phase("cancel")
+    return {**result, **base, "members": len(group.members)}
+
+
 async def execute(group, action, body, decide):
     """Public admission stays closed until the engine and all entrypoints agree."""
     undo = action == "rollback"
@@ -172,6 +216,9 @@ async def execute(group, action, body, decide):
         return {**base, "code": "RECOVERY_REQUIRED"}
     trial = action == "trial"
     target = revision + int(not trial)
+    verify = getattr(group, "verify_publication", None)
+    if verify and not verify(result):
+        return {**base, "code": "RECOVERY_REQUIRED"}
     if body.get("benchmark"):
         from .evaluator import confirmed_group
         if not confirmed_group(result.get("benchmark"), body["benchmark"], group.state["topology"]["dp"]):

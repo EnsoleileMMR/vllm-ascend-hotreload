@@ -17,11 +17,37 @@ def family_site(targets):
     return "model_group." + sha256(body).hexdigest()
 
 
+def definition_site(targets, snapshot, pin=None):
+    """Bind one or more complete Worker definitions to the entire source snapshot."""
+    if (type(snapshot) is not str or not re.fullmatch("[0-9a-f]{64}", snapshot)
+            or type(targets) is not list or not 1 <= len(targets) <= 128
+            or not all(type(s) is str and len(s) <= 512 and re.fullmatch(
+                r"model\.(?:[A-Za-z0-9_]+\.)*forward|runner\.(?:sample|sample_tokens|prepare_inputs|"
+                r"_prepare_inputs_impl|execute_model)", s) for s in targets)
+            or targets != sorted(set(targets))):
+        raise ValueError("expected all distinct Worker sites for a frozen revision")
+    body = "\n".join(targets).encode("ascii")
+    if len(body) > 8 * 1024:
+        raise ValueError("target paths exceed 8 KiB")
+    if pin is not None and (type(pin) is not str or not re.fullmatch("[0-9a-f]{64}", pin)):
+        raise ValueError("invalid cold target pin")
+    site = "definitions." + snapshot + "." + sha256(body).hexdigest()
+    return site + "." + pin if pin else site
+
+
 def validate_family(spec):
     if (set(spec) != {"kind", "site", "variant", "targets"} or spec["kind"] != "python"
             or type(spec["variant"]) is not str or not re.fullmatch("[0-9a-f]{64}", spec["variant"])
-            or spec["site"] != family_site(spec["targets"])):
+            or type(spec["site"]) is not str):
         raise ValueError("expected a signed Python change scoped to the complete receiver set")
+    site = spec["site"]
+    if site.startswith("definitions."):
+        parts = site.split(".")
+        expected = definition_site(spec["targets"], parts[1], parts[3] if len(parts) == 4 else None)
+    else:
+        expected = family_site(spec["targets"])
+    if site != expected:
+        raise ValueError("inconsistent receiver set")
 
 
 class FamilyBinding:

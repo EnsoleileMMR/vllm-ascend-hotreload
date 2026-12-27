@@ -45,7 +45,8 @@ def claim(root):
 
 
 async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue_capacity=256, queue_timeout=90,
-                pd_peer=None, limits_profile=None, limits_pins=()):
+                pd_peer=None, limits_profile=None, limits_pins=(), boot_worktree=None,
+                restart_profile=None, restart_ref=None):
     if not 0 <= queue_capacity <= 65536 or not 1 <= queue_timeout <= 3600:
         raise ValueError("queue capacity must be 0–65536 and timeout must be 1–3600 seconds")
     root = directory(name, create=True)
@@ -57,6 +58,9 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue
         cmd, env = invocation(native, session, os.environ)
         from ..live.reference import configure
         configure(env, limits_profile, limits_pins)
+        from . import restart_reference
+        restart = restart_reference.configure(env, session, native, boot_worktree, restart_profile,
+                                              restart_ref, workspace)
         env.update(ASCEND_HOTRELOAD_QUEUE_CAPACITY=str(queue_capacity),
                    ASCEND_HOTRELOAD_QUEUE_TIMEOUT=str(queue_timeout))
         source = None
@@ -69,7 +73,7 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, queue
             if pd_peer == name:
                 raise ValueError("the P/D peer must be another deployment")
             env[PEER_ENV] = pd_peer
-        control = Controller(session, source, pd_peer=pd_peer)
+        control = Controller(session, source, pd_peer=pd_peer, restart=restart)
         admin = nullcontext()
         if enable_reconfigure:
             from .admin import listener

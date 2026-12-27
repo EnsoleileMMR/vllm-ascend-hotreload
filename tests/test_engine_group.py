@@ -59,7 +59,7 @@ class Engines:
 
     def adapter(self, dp):
         def call(action, body, ack):
-            if action not in ("status", "plan", "sites", "source_targets"):
+            if action not in ("status", "plan", "sites", "source_targets", "boot_status"):
                 assert self.paused and not any(g.open for g in self.gates)
             rows = []
             for w in self.workers[dp]:
@@ -165,6 +165,53 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
             for w in group:
                 self.assertEqual(w.participant.stage, "clean")
                 self.assertEqual(w.participant.active is not None, active)
+
+    def cold_engine(self):
+        from vllm_ascend_hotreload.managed import restart_reference as ref
+        from vllm_ascend_hotreload.managed.ipc import encode
+        snapshot = "c"*64
+        self.control.restart = {"mode": "cold_boot", "calibratable": True, "profile": "dp2",
+                                "launch": "b"*64, "snapshot": snapshot}
+        os.environ.update({ref._BOOT: encode({"snapshot": snapshot}).decode(), ref._PROFILE: "dp2",
+                           ref._LAUNCH: "b"*64})
+        return self.enterContext(patch.object(ref, "boot_targets", return_value={
+            "snapshot": snapshot, "targets": ["model.forward"]}))
+
+    async def test_cold_reference_fences_every_ingress_and_repeats_on_all_dp_ranks(self):
+        loader = self.cold_engine()
+        answer = await self.req("restart-reference", request_id="sample")
+        self.assertEqual(answer["code"], "REFERENCE", str(answer)[:430])
+        self.assertEqual(loader.call_count, 4)
+        proof = answer["evidence"]
+        self.assertEqual(proof["first"], proof["repeat"])
+        self.assertEqual(len(proof["first"]["logits"]), 4)
+        self.assertEqual(proof["evidence"]["dp"], 2)
+        self.assertEqual(proof["evidence"]["width"], 2)
+        self.assertEqual(len(proof["cores"]), 2)
+        self.assertEqual(self.engines.waves, [[0, 1], [0, 0, 1, 1]] * 2)
+        self.assertTrue((await self.req("restart-reference", request_id="sample"))["replayed"])
+        self.assertEqual(loader.call_count, 4)
+        self.stable(0, False)
+
+    async def test_missing_cold_rank_never_issues_an_approval(self):
+        self.cold_engine()
+        self.engines.reject = (1, 1, "boot_targets")
+        result = await self.req("restart-reference", request_id="refuse")
+        self.assertEqual(result["code"], "REJECTED", str(result)[:400])
+        self.assertNotIn("pin", result)
+        self.stable(0, False)
+
+    async def test_boot_check_is_read_only_on_every_core(self):
+        snap = "b" * 64
+        self.control.restart = {"mode": "cold_boot", "snapshot": snap, "_files": [{"module": "test"}]}
+        with patch("vllm_ascend_hotreload.managed.boot.inspect_worker",
+                   return_value={"snapshot": snap, "modules": {"test": "loaded"}}) as probe:
+            reply = await self.req("boot-check")
+        self.assertEqual(reply["code"], "OK", reply)
+        self.assertEqual(probe.call_count, 4)
+        self.assertEqual([w["rank"] for w in reply["workers"]], [0, 1, 2, 3])
+        self.assertEqual(self.engines.waves, [])
+        self.stable(0, False)
 
     async def test_trial_publish_and_rollback_across_every_core(self):
         self.assertEqual((await self.req("status"))["code"], "GROUP_READY")

@@ -73,9 +73,13 @@ def build_family(plan, sites):
     grant = approved.resolve(plan.kind, plan.site, plan.variant)
     mod = _module(grant)
     methods = getattr(mod, "__rsi_methods__", None)
+    definitions = plan.site.startswith("definitions.")
+    if definitions and (methods is None or getattr(mod, "__rsi_snapshot__", None) != plan.site.split(".")[1]):
+        raise ValueError("missing or incorrect signed snapshot")
     if methods is None:
         methods = ((plan.targets, getattr(mod, "__rsi_method__", None)),)
-    elif (type(methods) is not tuple or not 2 <= len(methods) <= 8 or hasattr(mod, "__rsi_method__")):
+    elif (type(methods) is not tuple or not (1 if definitions else 2) <= len(methods) <= 8
+          or hasattr(mod, "__rsi_method__")):
         raise ValueError("invalid forward group")
     factories = {}
     for paths, prepare in methods:
@@ -88,6 +92,9 @@ def build_family(plan, sites):
         factories.update(dict.fromkeys(paths, prepare))
     if tuple(sorted(factories)) != plan.targets:
         raise ValueError("signed receiver set does not match the plan")
+    if definitions:
+        from .definitions import Definitions
+        return Definitions(plan, sites, factories)
     members = [Binding(sites[key], key, plan.variant, digest=grant.digest,
                        replace=factories[key](sites[key].method))
                for key in plan.targets]

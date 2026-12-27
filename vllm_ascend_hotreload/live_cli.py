@@ -245,10 +245,14 @@ def main(argv=None):
   ascend-hotreload init-workspace --dest DIR [--package PACKAGE] --json
   ascend-hotreload serve --name NAME [--workspace DIR] -- vllm serve MODEL [options]
   ascend-hotreload list --json
+  ascend-hotreload verify-restart --cold FILE --trial FILE --apply FILE --rollback FILE --json
   ascend-hotreload --target NAME [--session SESSION] ACTION [options] --json
 
   Inspect    status, sites, kv, kv-format, receipt
   Plan       plan --worktree DIR | --spec FILE | --spec - | --kind KIND
+  Whole tree plan --worktree DIR --restart-equivalent
+  Cold check restart-reference --request-id ID (after serve --boot-worktree DIR --restart-profile ID)
+  Verify     boot-check --json (inspect changed module origins on every cold Worker)
   Test       trial --plan PLAN_ID --request-id ID
   Commit     apply --trial TRIAL_ID --expected-revision N --request-id ID
   Undo       rollback --to N --expected-revision N+1 --request-id ID
@@ -257,7 +261,7 @@ Run 'ascend-hotreload --target NAME ACTION --help' for action options.
 Use 'reference --help' for cold scores and 'pair --help' for P/D comparison.
 Legacy HTTP mode uses --url URL --token-file FILE ACTION. Use --url URL --help for details.""")
         return 0
-    if argv and (argv[0] in ("serve", "init-workspace", "list", "pair", "reference", "--target")
+    if argv and (argv[0] in ("serve", "init-workspace", "list", "pair", "reference", "verify-restart", "--target")
                  or argv[0].startswith("--target=")):
         from .managed.cli import main as managed
         return managed(argv)
