@@ -1,5 +1,44 @@
 [
   {
+    "id": "vllm-61640",
+    "repo": "vllm-project/vllm",
+    "pr": 61640,
+    "url": "https://github.com/vllm-project/vllm/pull/61640",
+    "base": "c1407a7e86a8666cb9223e8e2b818ef4b81e53c0",
+    "target": "857ddac4e535fd93b0dd56e72916c2870ea2d50c",
+    "diff_url": "https://github.com/vllm-project/vllm/commit/857ddac4e535fd93b0dd56e72916c2870ea2d50c.diff",
+    "files": ["vllm/v1/worker/gpu/states.py"],
+    "symbols": ["RequestState.add_request"],
+    "purpose": "未启用投机解码时，避免为每条新请求索引并清零空草稿缓冲区。",
+    "changes": ["只在 num_speculative_steps 大于 0 时执行原有的草稿行清零。"],
+    "levels": ["L0"],
+    "dependencies": ["GPUModelRunner.add_requests → req_states.add_request。AscendRequestState 继承了该方法。"],
+    "conditions": "使用 V2 runner，至少有一条新请求。关闭投机时命中优化分支。",
+    "resources": "兼容 V2 runner 的服务。实测为单机两张昇腾 NPU，Qwen4-35B-A3B，TP2。",
+    "support": "在 vLLM 0.35.0 镜像副本反向应用完整补丁后独立启动，正向试跑、发布和回滚通过。两卡各 15 次命中。性能结论 INCONCLUSIVE。",
+    "gap": "未用历史父提交启动完整仓库，未实测投机分支。",
+    "verification": "记录请求槽复用、逐 Worker 入口调用、输出和 logits，比较发布前后的 HTTP 样本，恢复后再验证。",
+    "minimal_case": "在 V2 runner 上连续发送两条不同的短请求，观察同一请求槽重复使用。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "compatible_patch",
+    "compatible": {
+      "label": "vllm-0.35.0-reverse-61640",
+      "patch_sha256": "67e6ec722a9cac824d7e503655bdfb8d4e8ed98ab289e10270913e2006e78c3e",
+      "files": [
+        {
+          "path": "vllm/v1/worker/gpu/states.py",
+          "base": "89219f80529dc4e8635a4f520d46e4df26cfc496f969c20f6f0c9263eabe9982",
+          "target": "3a80134c79365e8ce711f79b1e1c8fbb926663eb1090c8690204c6dfb1c3515e"
+        }
+      ],
+      "trial_s": 9.682,
+      "update_s": 0.374,
+      "apply_s": 4.13,
+      "rollback_s": 1.865
+    }
+  },
+  {
     "id": "vllm-67725",
     "repo": "vllm-project/vllm",
     "pr": 67725,

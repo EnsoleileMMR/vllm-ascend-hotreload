@@ -8,7 +8,13 @@ python -m benchmarks.rsi_coverage trials.jsonl
 python -m benchmarks.rsi_coverage --context '{"task_id":"fusion-v2","device":"cpu"}' trial.json
 ```
 
-无参数时只统计 [vLLM](../benchmarks/cases/vllm.json) 和 [vLLM-Ascend](../benchmarks/cases/ascend.json) 案例库。初始 10 个 PR 均为 `not_reproduced`，已验证占比 0/10，实测成功率未知。人工列出的层级、符号和支持说明不计入引擎识别率。
+无参数时只统计 [vLLM](../benchmarks/cases/vllm.json) 和 [vLLM-Ascend](../benchmarks/cases/ascend.json) 案例库。案例说明与本次输入的实测结果分开。没有提供回执时，各阶段成功率未知，人工列出的层级、符号和支持说明不计入引擎识别率。
+
+### 在兼容基线上重放完整补丁
+
+若镜像已包含优化，可在隔离的源码副本里对原始补丁运行 `git apply --reverse --check`，人工审阅后反向应用，再从该副本独立启动。对服务新建的编辑区正向应用同一份补丁，核对所有文件的变更前后 SHA-256，再执行 `hr try --full`。不要对业务服务或共享安装目录做反向修改。
+
+例如 [vLLM #61640](https://github.com/vllm-project/vllm/pull/61640) 的案例记录了兼容文件摘要。元数据设置 `case_id=vllm-61640`、`scope=compatible_patch`、`compatible_base=vllm-0.35.0-reverse-61640`，并传入实际补丁的 `patch_sha256`。工具核对清单、摘要和完整回执。实机通过时单列在 `historical_pr.compatible_patches`。仅原始父提交的完整复现才计入 `historical_pr.verified`。
 
 ## 如何提供证据
 

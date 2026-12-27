@@ -215,6 +215,31 @@ class Coverage(TestCase):
         with self.assertRaisesRegex(ValueError, "invalid plan"):
             coverage.report([full])
 
+    def test_compatible_patch_verifies_file_pairs_and_stays_separate_from_original_parent(self):
+        case = next(c for c in coverage.read(coverage.CASES / "vllm.json") if c["id"] == "vllm-61640")
+        compatible = case["compatible"]
+        item = trial()
+        row = record(item, case_id=case["id"], scope="compatible_patch", patch_sha256=compatible["patch_sha256"],
+                     compatible_base=compatible["label"])
+        with self.assertRaisesRegex(ValueError, "compatible patch provenance"):
+            coverage.report([row])
+        plan = item["plan"]
+        source = plan["source"]
+        source["files"] = compatible["files"]
+        snapshot = digest(dict(tree=source["base_tree"], files=source["files"]))
+        source["snapshot"] = snapshot
+        site = plan["runtime"]["site"] = plan["spec"]["site"] = "definitions." + snapshot
+        plan["plan_id"] = digest({k: v for k, v in plan.items() if k != "plan_id"})
+        engine = item["evidence"]
+        engine["workers"][0]["active"]["site"] = site
+        engine["validation"]["snapshot"] = engine["restoration"]["validation"]["snapshot"] = snapshot
+        report = coverage.report([row])["historical_pr"]
+        self.assertEqual(report["compatible_patches"], [case["id"]])
+        self.assertEqual(report["verified"], [])
+        self.assertEqual(coverage.report([dict(row, device="cpu")])["historical_pr"]["compatible_patches"], [])
+        with self.assertRaisesRegex(ValueError, "compatible patch provenance"):
+            coverage.report([dict(row, patch_sha256="wrong")])
+
     def test_repeated_resource_evidence_is_explicit_and_deduplicated(self):
         rows = [record(trial(str(i)), stability_limits=LIMITS) for i in range(10)]
         one = coverage.report([rows[0]]*10)["tasks"]["demo"]["stability"]

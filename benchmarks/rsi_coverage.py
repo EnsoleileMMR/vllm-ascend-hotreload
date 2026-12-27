@@ -263,8 +263,17 @@ def _task(meta, receipt, cases, prior):
                 or meta["target_snapshot"] != source["snapshot"]
                 or sorted(f["path"] for f in source["files"]) != sorted(case["files"]))):
             raise ValueError("full PR provenance mismatch")
+    elif row["scope"] == "compatible_patch":
+        case = cases[row["case_id"]]
+        compatible = case.get("compatible")
+        if (not compatible or meta.get("patch_sha256") != compatible["patch_sha256"]
+                or meta.get("compatible_base") != compatible["label"]
+                or sorted(case["files"]) != sorted(f["path"] for f in compatible["files"])
+                or (row["validated"] and (not row["recognized"] or source.get("scope") != "complete_worktree"
+                                          or source["excluded_files"] != 0 or source["files"] != compatible["files"]))):
+            raise ValueError("compatible patch provenance mismatch")
     elif row["scope"] != "minimal":
-        raise ValueError("expected scope minimal or full_pr")
+        raise ValueError("expected scope minimal, compatible_patch or full_pr")
     if "stability_limits" in meta:
         limits = meta["stability_limits"]
         if (set(limits) != {"rss_kb", "fds", "allocated", "reserved"}
@@ -355,6 +364,9 @@ def report(records=(), context=None):
                     key = json.dumps(key, sort_keys=True, separators=(",", ":"))
                 groups[field][key or "unknown"].append(row)
     inventory = dict(total=len(cases), status=Counter(c["status"] for c in cases.values()),
+                     compatible_patches=sorted({r["case_id"] for r in tasks.values()
+                                                if r["scope"] == "compatible_patch" and r["validated"]
+                                                and r["tier"] in PHYSICAL}),
                      by_level={level: sum(level in c["levels"] for c in cases.values()) for level in LEVELS},
                      verified_by_level={level: sum(level in cases[k]["levels"] for k in passed) for level in LEVELS},
                      verified=sorted(passed), unverified=sorted(set(cases)-passed),
