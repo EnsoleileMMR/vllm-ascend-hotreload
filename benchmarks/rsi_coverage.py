@@ -97,7 +97,8 @@ def _hits(engine, plan):
                                 for k in limits) for a, b in zip(before, metrics))):
             return True
         return None
-    workers = engine.get("workers") or []
+    owner = (plan.get("source") or {}).get("owner")
+    workers = engine.get("engines" if owner == "engine" else "workers") or []
     if len(workers) != len(plan["modify"]):
         return None
     targets = len(plan["spec"].get("targets") or [plan["spec"].get("site")])

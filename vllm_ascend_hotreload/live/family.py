@@ -20,9 +20,13 @@ def family_site(targets):
 def definition_path(path):
     """Only a label, never a sequence of attributes to evaluate on a Worker."""
     if (type(path) is not str or not 1 <= len(path) <= 512 or not path.isascii()
-            or not re.fullmatch(r"(?:model|runner|worker)\.(?:[A-Za-z0-9_]+\.)*[A-Za-z_]\w*", path)):
+            or not re.fullmatch(r"(?:model|runner|worker|engine\.scheduler)\.(?:[A-Za-z0-9_]+\.)*[A-Za-z_]\w*", path)):
         return False
     return all(not part.startswith("__") for part in path.split("."))
+
+
+def scheduler_source(spec):
+    return bool(spec.get("targets")) and all(key.startswith("engine.scheduler.") for key in spec["targets"])
 
 
 def definition_site(targets, snapshot, pin=None):
@@ -50,6 +54,8 @@ def validate_family(spec):
     if site.startswith("definitions."):
         parts = site.split(".")
         expected = definition_site(spec["targets"], parts[1], parts[3] if len(parts) == 4 else None)
+        if any(key.startswith("engine.") for key in spec["targets"]) and not scheduler_source(spec):
+            raise ValueError("a single owner set must cover the entire revision")
     else:
         expected = family_site(spec["targets"])
     if site != expected:

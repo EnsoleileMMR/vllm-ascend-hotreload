@@ -26,26 +26,32 @@ def _methods(cls):
             yield name, fn
 
 
-def _capture_calls(node, runner):
-    """Prune only inactive capture setup branches on the actual runner.
+def _inactive_profile(node, runner):
+    """The V2 runner can run dummy steps *after* capturing the decoder.
 
-    A capture entry may also profile a feature via dummy execute_model calls.
-    Never erase edges inside a forward, a capture stream or an initializer.
+    A temporary field may have been live during capture and cleared since.
+    Only discharge the profiling call for disabled speculative decoding.
+    Keep every other edge, including other calls in the same branch.
     """
     storage = _mapping(runner)
-    for stmt in ast.walk(node):
-        if not isinstance(stmt, ast.If):
+    for name in ("speculative_config", "speculator", "adaptive_verification"):
+        if name not in storage or storage[name] is not None or _descriptor(type(runner), name) is not None:
+            return None
+    guard = ast.parse("self.adaptive_verification is not None and not profile_only", mode="eval").body
+    for block in ast.walk(node):
+        if not isinstance(block, (ast.With, ast.FunctionDef)):
             continue
-        guard = stmt.test
-        tests = guard.values if isinstance(guard, ast.BoolOp) and isinstance(guard.op, ast.And) else (guard,)
-        for expr in tests:
-            if (isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.IsNot)
-                    and isinstance(expr.comparators[0], ast.Constant) and expr.comparators[0].value is None
-                    and isinstance(expr.left, ast.Attribute) and isinstance(expr.left.value, ast.Name)
-                    and expr.left.value.id == "self" and expr.left.attr in storage
-                    and storage[expr.left.attr] is None and _descriptor(type(runner), expr.left.attr) is None):
-                stmt.body = []
-                break
+        recorded = False
+        for stmt in block.body:
+            if (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                    and ast.unparse(stmt.value.func) == "self.cudagraph_manager.capture"):
+                recorded = True
+            if (recorded and isinstance(stmt, ast.If)
+                    and ast.dump(stmt.test) == ast.dump(guard)
+                    and isinstance(stmt.body[0], ast.Expr)
+                    and ast.unparse(stmt.body[0].value) == "self.profile_adaptive_verification()"):
+                return stmt.body[0].value
+    return None
 
 
 def _calls(fn, possible, *, direct, capture_runner=None):
@@ -55,11 +61,10 @@ def _calls(fn, possible, *, direct, capture_runner=None):
     except (OSError, TypeError, SyntaxError, IndexError, ValueError):
         # Unavailable source can only add dependencies, never discharge them.
         return possible
-    if capture_runner is not None:
-        _capture_calls(node, capture_runner)
+    inactive = _inactive_profile(node, capture_runner) if capture_runner is not None else None
     names = set()
     for item in ast.walk(node):
-        if not isinstance(item, ast.Call):
+        if not isinstance(item, ast.Call) or item is inactive:
             continue
         callee = item.func
         if isinstance(callee, ast.Name):

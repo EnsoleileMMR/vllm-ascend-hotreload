@@ -51,11 +51,19 @@ class Runner:
 class OptionalProfile:
     """Inherited vLLM capture setup lives in a different file from the backend."""
     def capture_model(self, profile_only=False):
-        if self.adaptive is not None and not profile_only:
-            self.profile_adaptive()
+        self.cudagraph_manager.capture()
+        if self.adaptive_verification is not None and not profile_only:
+            self.profile_adaptive_verification()
 
-    def profile_adaptive(self):
+    def profile_adaptive_verification(self):
         self.execute_model(1)
+
+
+class TemporaryCapture:
+    def capture_model(self):
+        if self.scratch is not None:
+            self.execute_model(1)
+        self.scratch = None
 
 
 class Report(unittest.TestCase):
@@ -125,14 +133,21 @@ class Report(unittest.TestCase):
     def test_capture_setup_only_reaches_step_when_the_optional_manager_is_live(self):
         self.load(BASE.replace("class Runner:", """from tests.test_runtime_discovery import OptionalProfile
 class Runner(OptionalProfile):"""))
-        self.runner.adaptive = None
+        self.runner.adaptive_verification = self.runner.speculator = self.runner.speculative_config = None
         sites, row = self.lookup(compiled=True, graphs=True)
         self.assertIn("runner.my_custom_function", sites, row)
-        for enabled in (False, object()):
-            self.runner.adaptive = enabled
+        for name in ("speculative_config", "speculator", "adaptive_verification"):
+            setattr(self.runner, name, object())
             self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
-        del self.runner.adaptive
+            setattr(self.runner, name, None)
+        del self.runner.adaptive_verification
         self.assertFalse(self.lookup(compiled=True)[0])
+
+    def test_cleared_field_does_not_prove_a_branch_was_inactive_during_capture(self):
+        self.load(BASE.replace("class Runner:", """from tests.test_runtime_discovery import TemporaryCapture
+class Runner(TemporaryCapture):"""))
+        self.runner.scratch = None
+        self.assertEqual(self.lookup(compiled=True)[1]["diagnostics"][0]["reason"], "COMPILED_DEPENDENCY")
 
     def test_actual_model_helper_requires_graph_coverage_and_compile_is_blocked(self):
         self.load(BASE, BASE.replace("x * 2", "x * 3"))
@@ -173,6 +188,35 @@ class Runner(OptionalProfile):"""))
         self.assertEqual(self.lookup()[1]["diagnostics"][0]["reason"], "UNVERIFIED_RECEIVER")
         self.runner = type("Override", (self.module.Runner,), {"my_custom_function": lambda self, x: x})()
         self.assertEqual(self.lookup()[1]["diagnostics"][0]["reason"], "OVERRIDDEN_METHOD")
+
+    def test_delegating_override_updates_only_the_called_base_definition(self):
+        self.load()
+
+        class Dispatcher(self.module.Runner):
+            def my_custom_function(self, x):
+                if x > 0:
+                    return super().my_custom_function(x)
+                return 0
+
+        self.runner = Dispatcher()
+        outer = Dispatcher.my_custom_function
+        original = self.module.Runner.my_custom_function.__code__
+        sites, row = self.lookup(graphs=True)
+        self.assertEqual(row["matches"], ["runner.my_custom_function"], row)
+        change = self.change(sites)
+        change.install()
+        self.assertEqual(self.runner.callback(0), 0)
+        self.assertEqual(change.stats()["member_calls"], [0])
+        self.assertEqual(self.runner.callback(10), 17)
+        self.assertEqual(change.stats()["member_calls"], [1])
+        change.seal()
+        self.assertIs(Dispatcher.my_custom_function, outer)
+        with patch.object(Dispatcher, "my_custom_function", lambda obj, x: 99):
+            with self.assertRaisesRegex(ValueError, "super dispatch changed"):
+                change._owned()
+        change.restore()
+        self.assertIs(self.module.Runner.my_custom_function.__code__, original)
+        self.assertEqual(self.runner.callback(10), 13)
 
     def test_detached_copy_cannot_be_updated_by_code_swap(self):
         self.load()

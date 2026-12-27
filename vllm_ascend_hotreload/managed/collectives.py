@@ -14,7 +14,8 @@ from ..live.transaction import Refused, Uncertain
 _READS = frozenset(("status", "sites", "source_targets", "plan", "kv_format", "boot_status"))
 _WORKER_ACTIONS = _READS | {"probe", "scores", "boot_targets", "prepare", "install", "rebuild", "seal", "commit",
                            "abort"}
-_SCHEDULER_ACTIONS = frozenset(("status", "end_verification", "plan", "reset_metrics", "source_inventory"))
+_SCHEDULER_ACTIONS = frozenset(("status", "end_verification", "plan", "reset_metrics", "source_inventory",
+                                "source_phase"))
 
 
 def eligible(client, info):
@@ -146,6 +147,12 @@ class AllCores:
         if action not in _SCHEDULER_ACTIONS:
             raise Refused("unsupported operation on the grouped scheduler")
         rows = await self._call("scheduler", action, options)
+        if action == "source_phase":
+            owners = [row["result"]["owners"][0] for row in rows]
+            if any(p["rank"] != row["dp"] or len(row["result"]["owners"]) != 1
+                   for row, p in zip(rows, owners)):
+                raise Uncertain("wrong scheduler participant")
+            return {"ok": True, "code": "OK", "owners": owners}
         if action == "source_inventory":
             processes = []
             for row in rows:

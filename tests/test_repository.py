@@ -28,7 +28,9 @@ class Repository(unittest.TestCase):
     def test_document_links(self):
         for directory in (ROOT, ROOT / "docs", ROOT / "benchmarks"):
             for doc in directory.glob("*.md"):
-                for link in re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
+                # Triton launch syntax kernel[grid](...) is code, not a link.
+                prose = re.sub(r"(?ms)^`{3}[^\n]*\n.*?^`{3}[ \t]*$", "", doc.read_text(encoding="utf-8"))
+                for link in re.findall(r"\]\(([^)]+)\)", prose):
                     if link.startswith(("https:", "http:", "#")):
                         continue
                     target = doc.parent / link.split("#")[0]

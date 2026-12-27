@@ -83,6 +83,27 @@ _GUARDED = (_RUNNER, "NPUModelRunner.sample_tokens")
 _STEP = (_RUNNER, "NPUModelRunner.execute_model")
 
 
+def _local_callbacks(node):
+    """Short-lived nested helpers are recreated on every invocation.
+
+    Match direct local calls and key functions for the built-in reductions
+    used by vLLM. A callback returned or saved in an object may outlive the
+    transaction and still requires a separate ownership check.
+    """
+    items = list(ast.walk(node))
+    calls = {part.func for part in items if isinstance(part, ast.Call)}
+    local = {kw.value for part in items if isinstance(part, ast.Call) and isinstance(part.func, ast.Name)
+             and part.func.id in ("max", "min", "sorted") for kw in part.keywords
+             if kw.arg == "key" and isinstance(kw.value, ast.Lambda)}
+    for part in items:
+        if part is node or not isinstance(part, ast.FunctionDef) or part.decorator_list:
+            continue
+        refs = [x for x in items if isinstance(x, ast.Name) and x.id == part.name]
+        if refs and all(x in calls for x in refs):
+            local.add(part)
+    return local
+
+
 def _validate_method(node, module, qualname):
     if not isinstance(node, ast.FunctionDef):
         raise Rejected("UNSUPPORTED_METHOD", "expected a synchronous method")
@@ -99,9 +120,15 @@ def _validate_method(node, module, qualname):
         raise Rejected("REQUIRES_RESTART", "initialization, special methods and non-instance targets need an adapter")
     forbidden = (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.FunctionDef,
                  ast.Yield, ast.YieldFrom, ast.Lambda, ast.Await, ast.Import, ast.ImportFrom)
+    callbacks = None
     for part in ast.walk(node):
         if part is node:
             continue
+        if isinstance(part, (ast.FunctionDef, ast.Lambda)):
+            if callbacks is None:
+                callbacks = _local_callbacks(node)
+            if part in callbacks:
+                continue
         if isinstance(part, ast.ImportFrom) and not part.level and part.module and (
                 part.module.split(".")[0] in {"vllm", "vllm_ascend", "torch", "triton"}
                 and all(alias.name != "*" for alias in part.names)):

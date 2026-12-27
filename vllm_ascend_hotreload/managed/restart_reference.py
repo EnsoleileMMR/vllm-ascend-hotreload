@@ -174,11 +174,14 @@ def verified(engine, plan, action, prior=None):
     """A success code alone cannot certify restored or uninstrumented execution."""
     source, spec = plan["source"], plan["spec"]
     count = len(plan["modify"])
+    core = source.get("owner") == "engine"
+    worker_count = sum(str(label).startswith("worker:") for label in plan.get("verify", [])) if core else count
     parents = source.get("parent_lineage", [])
 
     def sample(data):
         value, scores = data["output"], data["logits"]
-        if not (_hex(value) and type(scores) is list and len(scores) == count and all(_hex(s) for s in scores)):
+        if not (_hex(value) and worker_count and type(scores) is list and len(scores) == worker_count
+                and all(_hex(s) for s in scores)):
             raise ValueError("incomplete canary")
         return {"output": value, "logits": scores}
 
@@ -205,7 +208,14 @@ def verified(engine, plan, action, prior=None):
                          for row in recordings.values()))))
 
     def workers(result, removed=False):
-        rows = result["workers"]
+        if core:
+            if (plan["runtime"].get("owner") != "engine" or len(result["workers"]) != worker_count
+                    or any(w["rank"] != i or w["ok"] is not True or w["stage"] != "clean"
+                           or w["lineage"] or w["active"] is not None for i, w in enumerate(result["workers"]))):
+                return False
+            rows = result["engines"]
+        else:
+            rows = result["workers"]
         if (not count or not isinstance(rows, list) or len(rows) != count
                 or result["validation"]["snapshot"] != source["snapshot"]):
             return False

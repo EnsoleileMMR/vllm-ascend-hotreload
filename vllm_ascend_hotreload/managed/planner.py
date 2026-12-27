@@ -44,7 +44,7 @@ class Plan:
             site = item["site"]
             if site.startswith("api."):
                 affected.add("api")
-            elif site.startswith("engine.") or site.startswith("scheduler."):
+            elif site.startswith("engine.") or site.startswith("scheduler.") or item.get("owner") == "engine":
                 affected.add("engine")
             else:
                 affected.update(scope[2:])

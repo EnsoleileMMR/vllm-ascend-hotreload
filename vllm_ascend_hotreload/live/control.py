@@ -2,6 +2,7 @@
 import asyncio
 from collections import OrderedDict
 import os
+from types import SimpleNamespace
 import uuid
 
 from .reference import approval_store, profile, references
@@ -16,6 +17,7 @@ class Controller:
         self.epoch = self.code_epoch = 0
         self.active_digest = "base"
         self.code_stack = []
+        self.engine_code = SimpleNamespace(code_epoch=0, active_digest="base", code_stack=[])
         self.managed = bool(os.getenv("ASCEND_HOTRELOAD_SESSION"))
         self.golden = None
         self.baseline = self.startup_settings = self.limit_reference = None

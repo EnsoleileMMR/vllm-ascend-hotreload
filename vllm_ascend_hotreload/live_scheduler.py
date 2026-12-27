@@ -154,6 +154,7 @@ class _LiveLimits:
         self.quarantined = False
         self.schedule_generation = 0
         self.schedule_patch = None
+        self.source_owner = None
         self.original_schedule = self.dispatch = scheduler.schedule
         self.original_code = getattr(self.original_schedule, "__code__", None)
 
@@ -290,6 +291,10 @@ class _LiveLimits:
         if self.quarantined or invalid_binding:
             self.quarantined = True
             return reply("QUARANTINED")
+        if self.source_owner is not None and self.source_owner.stage == "clean" and self.source_owner.active:
+            if not self.source_owner.active._owned():
+                self.quarantined = True
+                return reply("QUARANTINED")
         settings = _settings(scheduler)
         shared_config = (
             getattr(core.vllm_config, "scheduler_config", None) is self.config
@@ -318,6 +323,9 @@ class _LiveLimits:
         if payload == {"action": "status"}:
             return reply("OK", True)
         action = payload.get("action") if type(payload) is dict else None
+        if action == "source_phase" and os.getenv("ASCEND_HOTRELOAD_SESSION"):
+            from .live.core_sources import run
+            return reply("OK", True, owners=[run(core, self, payload, drained)])
         if action == "end_verification" and os.getenv("ASCEND_HOTRELOAD_SESSION"):
             if not drained:
                 return reply("NOT_DRAINED")

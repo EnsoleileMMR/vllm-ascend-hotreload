@@ -58,6 +58,13 @@ class Participant:
         self.compiled = int(config.compilation_config.mode.value) != 0
         self.sites = discover(r)
         self.graphs = Graphs(r)
+        self._init_code()
+        self.graph_limit = int(os.getenv("RSI_LIVE_MAX_REBUILDS", "256"))
+        self.rss_limit_kb = int(os.getenv("RSI_LIVE_MAX_RSS_MIB", "0")) * 1024
+        if min(self.graph_limit, self.rss_limit_kb) < 0:
+            raise ValueError("invalid resource limit")
+
+    def _init_code(self):
         self.epoch = 0
         self.active = self.active_plan = None
         self.layers = []
@@ -69,12 +76,8 @@ class Participant:
         self.observer = None
         self.service_probe = None
         self.testing = os.getenv("RSI_LIVE_TESTING") == "1"
-        self.graph_limit = int(os.getenv("RSI_LIVE_MAX_REBUILDS", "256"))
-        self.rss_limit_kb = int(os.getenv("RSI_LIVE_MAX_RSS_MIB", "0")) * 1024
-        if min(self.graph_limit, self.rss_limit_kb) < 0:
-            raise ValueError("invalid resource limit")
 
-    def status(self):
+    def _code_status(self):
         a = self.active
         self._check_binding(a)
         lineage = []
@@ -93,11 +96,13 @@ class Participant:
                 lineage.append(patch.digest)
             if a is not None:
                 lineage.append(a.digest)
-        return dict(epoch=self.epoch, stage=self.stage, compiled=self.compiled,
-                    lineage=lineage,
-                    graph_limit=self.graph_limit, rss_limit_kb=self.rss_limit_kb,
+        return dict(epoch=self.epoch, stage=self.stage, lineage=lineage,
                     active=None if a is None else {"site": a.site, "variant": a.variant,
-                                                   "digest": a.digest, "stats": a.stats()},
+                                                   "digest": a.digest, "stats": a.stats()})
+
+    def status(self):
+        return dict(**self._code_status(), compiled=self.compiled, graph_limit=self.graph_limit,
+                    rss_limit_kb=self.rss_limit_kb,
                     capture_hits=self.capture_hits, recordings=self.recordings, graph=self.graphs.snapshot(),
                     resources=_resources(self.runner), memory=_memory())
 
@@ -319,6 +324,10 @@ class Participant:
             self.probes.close()
             self.observer = None
             return {"scores": self.scores, "graph": self.graphs.snapshot()}
+        return self.transition(action, data)
+
+    def transition(self, action, data):
+        """Shared staged switch, entered only after the owning process is drained."""
         if action == "prepare":
             if self.tx or self.epoch != data["epoch"]:
                 raise RuntimeError("stale or busy participant")

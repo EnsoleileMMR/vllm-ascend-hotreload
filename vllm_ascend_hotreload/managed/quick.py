@@ -163,12 +163,13 @@ def compact(reply):
             out["canary_match"] = validation[key]
     _schedule_result(out, engine)
     if runtime.get("kind") in ("python", "native", "triton") and plan.get("modify"):
-        stats = [(w.get("active") or {}).get("stats") or {} for w in engine.get("workers", [])]
+        roles = "engines" if source.get("owner") == "engine" else "workers"
+        stats = [(w.get("active") or {}).get("stats") or {} for w in engine.get(roles, [])]
         targets = len(plan["spec"].get("targets") or [runtime.get("site")])
         hits = [row.get("member_calls", [row.get("calls", 0)]) for row in stats]
         if hits and all(all(type(v) is int and v >= 0 for v in values) for values in hits):
-            out["coverage"] = {"workers": len(plan["modify"]),
-                               "hit_workers": sum(len(v) == targets and min(v, default=0) > 0 for v in hits),
+            out["coverage"] = {roles: len(plan["modify"]),
+                               "hit_" + roles: sum(len(v) == targets and min(v, default=0) > 0 for v in hits),
                                "calls": sum(map(sum, hits))}
             if runtime.get("recapture"):
                 out["coverage"]["capture_calls"] = sum(s.get("capture_calls", 0) for s in stats)

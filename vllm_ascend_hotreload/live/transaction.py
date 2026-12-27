@@ -72,6 +72,10 @@ async def ranks(c, action, data=None):
                 raise Uncertain("missing or late Worker acknowledgment")
             reply = [{k: v for k, v in r.items() if k != "rsi_ack"} for r in reply]
         expected = c.tp
+    return _results(reply, expected, action)
+
+
+def _results(reply, expected, action):
     if any(type(r.get("rank")) is not int or type(r.get("ok")) is not bool for r in reply):
         raise Uncertain("invalid participant identity")
     results = sorted(reply, key=lambda r: r["rank"])
@@ -83,6 +87,11 @@ async def ranks(c, action, data=None):
             raise Refused("; ".join(failed))
         raise Uncertain("; ".join(failed))
     return results
+
+
+async def _cores(c, action, data=None):
+    row = await sched(c, "source_phase", phase=action, body=data or {})
+    return _results(row["owners"], c.group.dp if getattr(c, "group", None) else 1, action)
 
 
 async def sched(c, action="status", **options):
@@ -156,7 +165,11 @@ def _stable(workers):
 def _check(workers, original, *, epoch, stage, digest):
     if _stable(workers) != original:
         raise Uncertain("process, weight storage, process group, KV storage or graph plan drift")
-    for w in workers:
+    _check_version(workers, epoch, stage, digest)
+
+
+def _check_version(owners, epoch, stage, digest):
+    for w in owners:
         version = w["active"]
         key = version["digest"] if version else "base"
         if w["epoch"] != epoch or w["stage"] != stage or key != digest:
@@ -331,6 +344,7 @@ def _same(a, b):
 
 
 async def describe(c, spec):
+    from .family import scheduler_source
     if spec.get("kind") == "batch":
         from . import batch
         return await batch.describe(c, spec)
@@ -348,10 +362,11 @@ async def describe(c, spec):
         s = await sched(c)
         await sched(c, "plan", expected_epoch=s["epoch"], **limits)
         return classify("scheduler", "scheduler.limits", "limits", in_model=False, graphs=False).to_dict()
-    plans = await ranks(c, "plan", spec)
+    engine = scheduler_source(spec)
+    plans = await (_cores if engine else ranks)(c, "plan", spec)
     plans = [{k: v for k, v in p.items() if k not in ("rank", "ms", "ok")} for p in plans]
     _require(all(p == plans[0] for p in plans), "different rank capabilities")
-    return plans[0]
+    return {**plans[0], "owner": "engine"} if engine else plans[0]
 
 
 def _spec(body):
@@ -379,17 +394,36 @@ def _spec(body):
 
 
 async def _change_code(c, spec, undo, reject_rank, out):
+    from .family import scheduler_source
+    engine = scheduler_source(spec)
+    program = c.engine_code if engine else c
+    owners = _cores if engine else ranks
     tick = time.perf_counter
-    data = dict(tx=uuid.uuid4().hex, spec=spec, undo=undo, epoch=c.code_epoch)
+    data = dict(tx=uuid.uuid4().hex, spec=spec, undo=undo, epoch=program.code_epoch)
     if reject_rank is not None:
         data["reject_rank"] = reject_rank
     before = await ranks(c, "status")
     _healthy(c, before)
     _graph_scope(c, before)
-    old, baseline = c.active_digest, c.baseline
+    old, baseline = program.active_digest, c.baseline
+    initial = await owners(c, "status") if engine else before
+
+    def check(rows, stage, digest, *, committed=False):
+        epoch = program.code_epoch + int(committed)
+        if engine:
+            if [p["pid"] for p in rows] != [p["pid"] for p in initial]:
+                raise Uncertain("scheduler process changed")
+            _check_version(rows, epoch, stage, digest)
+        else:
+            _check(rows, baseline, epoch=epoch, stage=stage, digest=digest)
+
+    if engine:
+        check(initial, "clean", old)
+        if any(p["lineage"] != program.code_stack for p in initial):
+            raise Uncertain("scheduler publication lineage mismatch")
     definitions = spec["site"].startswith("definitions.")
     approval = None
-    if definitions and not undo:
+    if definitions and not undo and not engine:
         from ..managed.restart_reference import expected as cold_target
         approval = cold_target(c, before, spec)
     shapes = before[0]["graph"]["shapes"]
@@ -409,7 +443,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
         expected = _golden(c, base, undo, out)
     wanted = approval["evidence"]["canary"] if approval else expected
     if definitions:
-        restore_to = "previous" if len(c.code_stack) > 1 else "startup"
+        restore_to = "previous" if len(program.code_stack) > 1 else "startup"
         out["validation"] = {"basis": restore_to if undo else "cold_target" if approval else "unchanged_baseline",
                              "snapshot": spec["site"].split(".")[1],
                              "pin": approval["pin"] if approval else None}
@@ -421,7 +455,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
         progress.mark(c, action)
         t = tick()
         try:
-            return await ranks(c, action, data)
+            return await owners(c, action, data)
         finally:
             out["timings"][action] = tick()-t
 
@@ -434,14 +468,14 @@ async def _change_code(c, spec, undo, reject_rank, out):
         _require({k: proposal[k] for k in ("kind", "site", "variant", "targets") if k in proposal} == spec,
                  "Worker prepared a different change scope")
         if undo:
-            prior = c.code_stack[-2] if len(c.code_stack) > 1 else "base"
-            _require(c.code_stack and digest == prior, "wrong parent publication")
+            prior = program.code_stack[-2] if len(program.code_stack) > 1 else "base"
+            _require(program.code_stack and digest == prior, "wrong parent publication")
         out["plan"] = plan = prepared[0]["plan"]
         c.journal.record("prepared", out["request_id"], digest=digest, ranks=len(prepared), tx=data["tx"])
         await phase("install")
         data["building"] = True
         built = await phase("rebuild")
-        _check(built, baseline, epoch=c.code_epoch, stage="built", digest=digest)
+        check(built, "built", digest)
         start = tick()
         progress.mark(c, "verify_candidate")
         got = await verify(c, shapes)
@@ -452,11 +486,12 @@ async def _change_code(c, spec, undo, reject_rank, out):
         out["validation"].update(matches_baseline=_same(expected, got),
                                  matches_target=_same(wanted, got) if approval else None)
         _require(_same(wanted, got), "canary tokens, probabilities or full logits differ", outcome="ACCURACY_FAILED")
-        snapshot = await ranks(c, "status")
-        _check(snapshot, baseline, epoch=c.code_epoch, stage="built", digest=digest)
-        for a, b, w in zip(before, built, snapshot):
-            _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
-                     "unexpected graph rebuild count")
+        snapshot = await owners(c, "status")
+        check(snapshot, "built", digest)
+        for a, b, w in zip(initial, built, snapshot):
+            if not engine:
+                _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
+                         "unexpected graph rebuild count")
             if not undo:
                 if w.get("rss_limit_kb"):
                     _require(w["memory"]["rss_kb"] < w["rss_limit_kb"], "Worker RSS limit reached")
@@ -514,7 +549,7 @@ async def _change_code(c, spec, undo, reject_rank, out):
                     _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
         if not undo and definitions:
             sealed = await phase("seal")
-            _check(sealed, baseline, epoch=c.code_epoch, stage="built", digest=digest)
+            check(sealed, "built", digest)
             _require(all(w["active"]["stats"].get("sealed") is True for w in sealed),
                      "temporary receiver probes are still installed")
             if "link_revision" in plan["actions"]:
@@ -528,7 +563,9 @@ async def _change_code(c, spec, undo, reject_rank, out):
         try:
             c.journal.record("abort", out["request_id"], tx=data["tx"], digest=old)
             restored = await phase("abort")
-            _check(restored, baseline, epoch=c.code_epoch, stage="clean", digest=old)
+            check(restored, "clean", old)
+            if c.managed and any(p["lineage"] != program.code_stack for p in restored):
+                raise Uncertain("parent lineage not restored")
             out["restored"] = await verify(c, shapes)
             _healthy(c, await ranks(c, "status"))
         except Refused as failure:
@@ -540,15 +577,22 @@ async def _change_code(c, spec, undo, reject_rank, out):
     c.journal.record("commit", out["request_id"], tx=data["tx"], digest=digest,
                      output=got["output"], logits=got["logits"])
     result = await phase("commit")
-    _check(result, baseline, epoch=c.code_epoch+1, stage="clean", digest=digest)
-    c.code_epoch += 1
-    c.active_digest = digest
+    check(result, "clean", digest, committed=True)
+    program.code_epoch += 1
+    program.active_digest = digest
     if definitions:
         c.restart_target = approval["evidence"]["canary"] if approval else None
     if undo:
-        c.code_stack.pop()
+        program.code_stack.pop()
     else:
-        c.code_stack.append(digest)
+        program.code_stack.append(digest)
+    if engine:
+        if any(p["lineage"] != program.code_stack for p in result):
+            raise Uncertain("scheduler commit lineage mismatch")
+        out["engines"] = result
+        result = await ranks(c, "status")
+        if any(w["graph"]["rebuilds"] != a["graph"]["rebuilds"] for w, a in zip(result, before)):
+            raise Uncertain("scheduler change invalidated a Worker graph")
     if c.managed:
         _healthy(c, result)
     out["workers"] = result
@@ -967,7 +1011,14 @@ async def handle(c, action, body):
             if action == "status":
                 workers = await ranks(c, "status")
                 _healthy(c, workers)
-                return 200, {**info, "code": "READY", "scheduler": await sched(c),
+                extra = {}
+                if c.engine_code.code_stack:
+                    engines = await _cores(c, "status")
+                    _check_version(engines, c.engine_code.code_epoch, "clean", c.engine_code.active_digest)
+                    if any(p["lineage"] != c.engine_code.code_stack for p in engines):
+                        raise Uncertain("scheduler publication lineage mismatch")
+                    extra["engines"] = engines
+                return 200, {**info, **extra, "code": "READY", "scheduler": await sched(c),
                              "workers": workers, "code_epoch": c.code_epoch, "host": host.status(c),
                              "quota": None if c.quota is None else await quota_control.status(c),
                              "rollback_target": c.history[-1][0] if c.history else None,

@@ -1,4 +1,4 @@
-"""Plan a complete Python revision across all matching Worker receivers."""
+"""Resolve a frozen source revision to all live receivers that must move together."""
 import asyncio
 
 from .planner import Rejected
@@ -61,6 +61,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         from .changes import resolve_group
         edits, bundle = await resolve_group(snapshot, workspace, lookup)
     blocked, methods, members, targets, bindings = [], [], [], set(), []
+    owners = set()
     if bundle:
         # Auxiliary Python bindings can be used in another process even if
         # the changed launch site itself only exists on the Worker.
@@ -89,12 +90,20 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         if row["code"] != "OK":
             return {**row, "source": edit.summary()}
         paths = tuple(sorted(row["matches"]))
+        processes = row.get("processes", [])
+        role = "worker"
+        cores = [p for p in processes if p["role"] == "engine"]
+        if (automatic and not paths and not bundle and not approval and cores
+                and all(p.get("guard") and p["receivers"] == cores[0]["receivers"] for p in cores)):
+            role = "engine"
+            paths = tuple(cores[0]["receivers"])
         if parent and list(paths) != parent["receivers"]:
             raise error
-        processes = row.get("processes", [])
-        foreign = any(p["role"] != "worker" and (p["receivers"] or p["references"]
+        owners.add(role)
+        prefixes = ("engine.scheduler.",) if role == "engine" else ("model.", "runner.", "worker.")
+        foreign = any(p["role"] != role and (p.get("receivers") or p["references"]
                       or p.get("module_function") or p.get("incomplete")) for p in processes)
-        if foreign or not paths or not all(p.startswith(("model.", "runner.", "worker.")) for p in paths):
+        if foreign or not paths or not all(p.startswith(prefixes) for p in paths):
             blocked.append({"path": edit.path, "symbol": edit.qualname, "code": "NO_COMPLETE_WORKER_SCOPE",
                             "diagnostics": ([{"reason": "NON_WORKER_DEPENDENCY"}] if foreign else [])
                                            + row.get("diagnostics", []), "processes": processes})
@@ -103,12 +112,14 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             raise Rejected("OVERLAPPING_TARGETS", "a receiver belongs to more than one definition")
         targets.update(paths)
         methods.append(f"    ({paths!r}, method_factory({identity!r}, {edit.source!r})),")
-        guards = tuple(p["guard"] for p in processes if p["role"] == "worker")
+        guards = tuple(p["guard"] for p in processes if p["role"] == role)
         bindings.append((identity, paths, guards))
         members.append({**edit.summary(), "matched_sites": len(paths), "receivers": list(paths),
                         "dependencies": file["dependencies"], "processes": processes})
     if blocked:
         raise NeedsRebuild(snapshot, blocked)
+    if len(owners) != 1:
+        raise NeedsRebuild(snapshot, [{"code": "MIXED_PROCESS_OWNERS"}])
     paths = sorted(targets)
     pin = None
     if approval:
@@ -125,7 +136,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         *([f"__rsi_bundle__ = {bundle!r}"] if bundle else []),
         "__rsi_methods__ = (", *methods, ")",
         "def replace(original, *args, **kwargs):",
-        "    raise RuntimeError('definition scope requires full Worker preparation')", "",
+        "    raise RuntimeError('definition scope requires all owners to prepare')", "",
     ]).encode()
     if len(payload) > 256 * 1024:
         raise NeedsRebuild(snapshot, [{"code": "PACKAGE_TOO_LARGE"}])
@@ -134,6 +145,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
               "strategy": "swap_definition", "definitions": members, "excluded_files": 0,
               "validation": "unchanged_baseline"}
+    if owners == {"engine"}:
+        source["owner"] = "engine"
     if bundle:
         source.update(strategy="joint_update", changes=bundle["changes"], launches=bundle["launches"],
                       dependencies=bundle["dependencies"])

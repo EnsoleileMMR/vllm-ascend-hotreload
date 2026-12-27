@@ -292,6 +292,70 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(f.__func__.__code__, prev)
         self.assert_clean()
 
+    async def test_update_engine_schedule_and_helper_as_one_revision(self):
+        from vllm_ascend_hotreload.managed.quick import compact
+        module = "vllm_ascend.test_schedule"
+        path = self.file.with_name("test_schedule.py")
+        code = b"""from tests.test_live_scheduler import Scheduler
+class LiveScheduler(Scheduler):
+    def schedule(self, requests, tokens=0):
+        def capped(n):
+            return min(n, self.max_num_active_reqs, key=lambda value: value)
+        requests = capped(requests)
+        return self.make_data(requests, tokens)
+    def make_data(self, requests, tokens):
+        return super().schedule(requests, tokens)
+    def dormant(self):
+        return 1
+"""
+        path.write_bytes(code)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "schedule source")
+        installed = self.installed.with_name(path.name)
+        installed.write_bytes(code)
+        spec = importlib.util.spec_from_file_location(module, installed)
+        scheduler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scheduler)
+        sys.modules[module] = scheduler
+        self.addCleanup(sys.modules.pop, module, None)
+        service = self.deploy("sched")
+        target = self.client.engine_core.scheduler
+        target.__class__ = scheduler.LiveScheduler
+        prior = target.schedule
+        original = prior.__func__.__code__
+        generate = self.client.generate
+
+        async def scheduled(*args, **kwargs):
+            prior(0, 1)
+            async for answer in generate(*args, **kwargs):
+                yield answer
+
+        self.client.generate = scheduled
+        path.write_bytes(code.replace(b"self.make_data(requests,", b"self.make_data(requests + 0,")
+                         .replace(b"super().schedule(requests, tokens)", b"super().schedule(requests, tokens + 0)"))
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        trial = await service.handle({**msg, "action": "trial", "request_id": "sched-1"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:900])
+        self.assertEqual(trial["plan"]["modify"], ["engine"])
+        self.assertEqual(compact(trial)["coverage"]["hit_engines"], 1)
+        self.assertTrue(all(v > 0 for v in trial["evidence"]["engines"][0]["active"]["stats"]["member_calls"]))
+        self.assertIs(prior.__func__.__code__, original)
+        keep = await service.handle({"action": "apply", "trial_id": "sched-1", "request_id": "keep-sched"})
+        self.assertEqual(keep["code"], "COMMITTED", str(keep)[:500])
+        self.assertIsNot(prior.__func__.__code__, original)
+        self.assertNotIn("schedule", vars(target))
+        self.assertEqual(self.control.code_epoch, 0)
+        self.assertFalse(any(k.startswith("_ascend_hr_hit_") for k in vars(scheduler)))
+        self.assertEqual((await service.handle({"action": "rollback", "request_id": "back-sched"}))["code"],
+                         "ROLLED_BACK")
+        self.assertIs(prior.__func__.__code__, original)
+        path.write_bytes(path.read_bytes().replace(b"return 1", b"return 2"))
+        missed = await service.handle({**msg, "action": "trial", "request_id": "sched-missed"})
+        self.assertEqual(missed["code"], "REJECTED", str(missed)[:500])
+        self.assertTrue(missed["evidence"]["baseline_restored"])
+        self.assertIs(prior.__func__.__code__, original)
+        self.assert_clean()
+
     async def test_graphs_capture_once_each_way_and_leave_no_probe(self):
         self.file.write_bytes(EQUAL)
         service = self.deploy("graphs", shapes=(1, 2))

@@ -54,6 +54,20 @@ def git(folder, *args):
 
 
 class DependencyChecks(unittest.TestCase):
+    def test_local_step_callable_cannot_escape_the_fence(self):
+        from vllm_ascend_hotreload.managed.source import _validate_method
+        import ast
+        fn = """def step(self, x):
+    def cap(n):
+        return n + x
+    return min(cap(x), x, key=lambda v: v)
+"""
+        _validate_method(ast.parse(fn).body[0], "vllm.runner", "R.step")
+        for changed in (fn.replace("cap(x)", "cap"),
+                        fn.replace("min(cap(x), x, key=lambda v: v)", "self.store(cap(x), key=lambda v: v)")):
+            with self.assertRaises(Rejected):
+                _validate_method(ast.parse(changed).body[0], "vllm.runner", "R.step")
+
     def test_constructor_state_and_body_never_split(self):
         with self.assertRaises(restart.NeedsRebuild) as exc:
             restart.analyze(snapshot(BASE, NEXT.replace("factor = 2", "factor = 3")))

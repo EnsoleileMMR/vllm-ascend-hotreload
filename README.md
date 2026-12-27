@@ -35,6 +35,7 @@ hr rollback
 | 修改内容 | Agent 操作 | 如何判断结果 |
 |---|---|---|
 | Python 方法或模块函数 | 改编辑区后运行 `hr try` | 检查 `coverage.hit_workers`、`coverage.workers` 和 `canary_match` |
+| EngineCore 调度器方法 | 在同一编辑区修改调度逻辑，运行 `hr try` | 检查 `coverage.hit_engines`、`coverage.engines` 和 `canary_match`。Worker 参与验证 |
 | Python 调用方与 Triton 算子联合修改 | 同一编辑区中新增、替换或拆分算子，运行 `hr try` | 联合路径看 `changes`、`coverage.launches` 和 `retired_calls`。已有适配的单 JIT 路径看 `rebuilt_chain` |
 | 受信任的 HC 算子 | 按下方步骤编译，运行 `hr try --spec "$BUILDS/hc512.json"` | 对照 `artifact.sha256`、`coverage` 和 `canary_match` |
 | 调度上限 | `echo '{"settings":{"max_num_seqs":7}}' \| hr try --benchmark 0 --spec -` | 看 `observed` 中各 EngineCore 的峰值。输出变化时检查 `limit_difference` 和 `baseline_restored` |

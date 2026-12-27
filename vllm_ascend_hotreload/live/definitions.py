@@ -28,13 +28,15 @@ class _Probe:
     Its unique name and the instrumented bytecode are both retired before serving.
     """
 
-    def __init__(self, fn, factory, bound):
-        import torch
+    def __init__(self, fn, factory, bound, *, device=True):
         self.name = "_ascend_hr_hit_" + uuid4().hex
         self.globals = fn.__globals__
         self.members = {}
         self.bound = bound
-        self.capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        self.capture = None
+        if device:
+            import torch
+            self.capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
         node = ast.parse(factory.source).body[0]
         call = ast.parse(self.name + ("(self)" if bound else "()")).body[0]
         node.body.insert(int(ast.get_docstring(node) is not None), call)
@@ -91,7 +93,7 @@ def _receiver(target):
         return _definition(vars(target.owner)[target.name])
     if target.name in vars(target.owner):
         raise ValueError("an instance already overrides the selected definition")
-    raw = inspect.getattr_static(type(target.owner), target.name)
+    raw = target.base_method() if target.delegates else inspect.getattr_static(type(target.owner), target.name)
     func = raw.__func__ if isinstance(raw, staticmethod) else raw
     method = target.method
     if not inspect.isfunction(func) or getattr(method, "__func__", method) is not func:
@@ -132,7 +134,8 @@ class Definitions:
                     raise ValueError("incompatible method closure")
                 self.pins.append(_pin(code.co_filename, factory.source + "\n"))
                 self.changes[original] = (original.__code__, code)
-                self.probes[original] = _Probe(original, factory, inspect.ismethod(target.method))
+                self.probes[original] = _Probe(original, factory, inspect.ismethod(target.method),
+                                               device=not key.startswith("engine."))
             elif self.changes[original][1] is not factory.code:
                 raise ValueError("conflicting edits to one definition")
             self.bodies.append(original)

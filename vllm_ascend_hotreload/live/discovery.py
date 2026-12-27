@@ -3,7 +3,9 @@
 Only management RPCs construct an inventory. Paths in receipts are labels, never
 instructions for getattr. Do not traverse devices, arbitrary iterators or properties.
 """
+import ast
 from collections import Counter, deque
+from dataclasses import replace
 from functools import partial
 import os
 import sys
@@ -12,7 +14,7 @@ import types
 from .family import definition_path
 from .sites import Target
 from ..managed.planner import digest
-from ..managed.source import _definition, matches
+from ..managed.source import _definition, _installed_node, matches
 
 _PACKAGES = ("vllm.", "vllm_ascend.")
 # Bound traversal by the size of the host object graph, independent of tensor size.
@@ -83,6 +85,38 @@ def _owner(obj, symbol):
     if not owner:
         return False
     return any(c.__module__ == module and c.__qualname__ == owner for c in type(obj).__mro__)
+
+
+def _delegation(cls, name, symbol):
+    """Resolve overrides that delegate to the requested definition via super().
+
+    For example Ascend's scheduler chooses between its own policy and vLLM's.
+    A syntactic call only permits preparation. Actual entry is still required.
+    """
+    chain = []
+    for base in cls.__mro__:
+        if name not in vars(base):
+            continue
+        fn = vars(base)[name]
+        if type(fn) is not types.FunctionType:
+            break
+        if _symbol(fn) == symbol:
+            return tuple(chain)
+        if ("super" in fn.__globals__ or "__class__" not in fn.__code__.co_freevars
+                or name not in fn.__code__.co_names):
+            break
+        try:
+            cell = fn.__closure__[fn.__code__.co_freevars.index("__class__")]
+            if cell.cell_contents is not base or not any(
+                isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)
+                and item.func.attr == name and ast.unparse(item.func.value) == "super()"
+                for item in ast.walk(_installed_node(fn))
+            ):
+                break
+        except (AttributeError, IndexError, OSError, SyntaxError, TypeError, ValueError):
+            break
+        chain.append((base, fn, fn.__code__))
+    return ()
 
 
 class Inventory:
@@ -160,15 +194,19 @@ class Inventory:
             key = path + "." + name
             descriptor = _descriptor(cls, name)
             func = _function(descriptor)
+            delegates = _delegation(cls, name, symbol) if _symbol(func) != symbol else ()
             if name in _mapping(obj):
                 issues.append({"site": key, "reason": "INSTANCE_OVERRIDE"})
-            elif type(descriptor) not in (types.FunctionType, staticmethod) or _symbol(func) != symbol:
+            elif type(descriptor) not in (types.FunctionType, staticmethod) or (_symbol(func) != symbol and not delegates):
                 issues.append({"site": key, "reason": "OVERRIDDEN_METHOD",
                                "qualname": func.__qualname__ if func else None})
             elif _descriptor(cls, "__getattribute__") is not object.__getattribute__:
                 issues.append({"site": key, "reason": "DYNAMIC_DISPATCH"})
             else:
-                sites[key] = Target(obj, name, path == "model" or path.startswith("model."))
+                target = Target(obj, name, path == "model" or path.startswith("model."), delegates)
+                sites[key] = target
+                if delegates:
+                    func = target.base_method()
                 for base in cls.__mro__:
                     for attr, value in vars(base).items():
                         if attr != name and _function(value) is func:
@@ -183,7 +221,7 @@ class Inventory:
         return sites, issues, sorted(set(refs))
 
 
-def process(role, identity, roots):
+def process(role, identity, roots, *, resolved=None):
     """A loaded module is evidence of import, not evidence of an active receiver."""
     module, name = identity["module"], identity["qualname"]
     mod = sys.modules.get(module)
@@ -197,12 +235,24 @@ def process(role, identity, roots):
         info["module_function"] = True
     if index.truncated or issues or len(sites) > 128 or len(refs) > 64:
         info["incomplete"] = True
+        info["diagnostics"] = (issues + ([{"reason": "DISCOVERY_LIMIT"}] if index.truncated else []))[:4]
+    if role == "engine" and sites and not info.get("incomplete"):
+        from .reachability import dependencies
+        impact = dependencies(index, identity, sites, refs)
+        info["dependencies"] = impact
+        if (not impact.keys() & {"startup", "graph"} and
+                all(t.owner is index.owners.get("engine.scheduler") and matches(t.method, identity)
+                    for t in sites.values())):
+            info.update(level="L0", guard=_evidence(sites, refs))
+            if resolved is not None:
+                resolved.update(sites)
     return info
 
 
 def _evidence(sites, references):
     # Private per-process guard. No object addresses leave the Worker.
-    rows = [(key, t.in_model, id(t.owner), id(_definition(t.method)), id(_definition(t.method).__code__))
+    rows = [(key, t.in_model, id(t.owner), id(_definition(t.method)), id(_definition(t.method).__code__),
+             [[id(cls), id(fn), id(code)] for cls, fn, code in t.delegates])
             for key, t in sorted(sites.items())]
     return digest([os.getpid(), rows, references])
 
@@ -253,7 +303,7 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
             issues.append({"reason": "NO_RUNTIME_REFERENCE"})
         graph = "graph" in impact or any(t.in_model for t in sites.values())
         if graph:
-            sites = {key: Target(t.owner, t.name, True) for key, t in sites.items()}
+            sites = {key: replace(t, in_model=True) for key, t in sites.items()}
         if compiled and graph:
             issues.append({"reason": "COMPILED_DEPENDENCY"})
         elif (compiled or graphs) and not graph and "step" not in impact:
@@ -267,14 +317,15 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
     return sites, {"matches": sorted(sites), "process": info}
 
 
-def resolve_signed(grant, participant, targets, *, bundle=None):
+def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=None):
     """Read inert metadata from an authenticated grant, without executing the candidate."""
-    import ast
     statements = ast.parse(grant.payload).body
     changes = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
                and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
                and stmt.targets[0].id == "__rsi_bundle__"]
     if changes:
+        if owner_lookup is not None:
+            raise ValueError("joint module declarations require Worker ownership")
         from .joint import inspect_modules
         declaration, = changes
         recipe = ast.literal_eval(declaration.value)
@@ -300,8 +351,11 @@ def resolve_signed(grant, participant, targets, *, bundle=None):
             if not required.issuperset(keys) or not active or identity.get("parent") != active.digest:
                 raise ValueError("wrong parent definition")
             required.difference_update(keys)
-        found, row = discover_definition(participant.runner, identity, worker=participant.worker,
-                                         compiled=participant.compiled, graphs=participant.graphs.plan)
+        if owner_lookup is not None:
+            found, row = owner_lookup(identity)
+        else:
+            found, row = discover_definition(participant.runner, identity, worker=participant.worker,
+                                             compiled=participant.compiled, graphs=participant.graphs.plan)
         if (not found or tuple(sorted(found)) != keys or sites.keys() & found.keys()
                 or row["process"]["guard"] not in guards):
             raise ValueError("live definition or dependencies changed since discovery")

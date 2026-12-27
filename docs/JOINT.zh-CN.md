@@ -43,6 +43,12 @@ hr rollback --target exp
 4. 需要重捕图时检查每个图桶的实际录制和回放。只在图外准备输入时无需重捕。取下探针后重新验证，再决定是否开放接入。
 5. `TRIAL_RESTORED` 表示试跑后已恢复。性能仍看 `performance.verdict`。`INCONCLUSIVE` 不能作为提速证据。`RECOVERY_REQUIRED` 表示无法确认恢复，请先隔离检查。
 
+## 调度器源码
+
+直接修改编辑区里的调度器方法，如一次读取调度配置、把循环不变量移出构造请求数据的循环。运行 `hr try --benchmark 0`。工具按实际对象找到各 EngineCore 中的调度器。派生类通过 `super()` 调用基类时，修改指向基类函数，保留派生类的策略选择。若输入没有走到那条分支，试跑会撤销修改。
+
+检查 `coverage.hit_engines` 与 `coverage.engines` 是否相同。完整结果的 `evidence.engines` 包含各进程的版本和逐方法调用数，`evidence.workers` 记录参与校验的设备进程。调度行为可能影响组批和输出。当前源码路径要求采样与原版本一致。调度器上限变更另有[独立启动校准](MANAGED.md#independent-scheduler-calibration)。
+
 ## 支持边界
 
 可组合处理普通 Python 函数体、辅助函数的增删与部分签名变化、顶层导入、新的叶子模块、`@triton.jit` 和带 `do_not_specialize` 的声明。部分多核融合、拆分、共享内联函数和跨文件调用已用 CPU 模拟覆盖。该模式要求有可验证的运行时入口。新的模块不能包含未知初始化副作用。不能证明旧引用已退出、存在未知编译依赖、改变持久化状态或删除整个模块时，保留原版本并报告阻塞。

@@ -14,9 +14,29 @@ class Target:
     owner: object
     name: str
     in_model: bool
+    # Only used for definition edits behind an overriding super() dispatcher.
+    delegates: tuple = ()
+
+    def base_method(self):
+        chain = iter(self.delegates)
+        expected = next(chain, None)
+        for cls in type(self.owner).__mro__:
+            if self.name not in vars(cls):
+                continue
+            raw = vars(cls)[self.name]
+            if expected is None:
+                if not inspect.isfunction(raw):
+                    break
+                return raw
+            if cls is not expected[0] or raw is not expected[1] or raw.__code__ is not expected[2]:
+                break
+            expected = next(chain, None)
+        raise ValueError("super dispatch changed")
 
     @property
     def method(self):
+        if self.delegates:
+            return self.base_method().__get__(self.owner)
         return getattr(self.owner, self.name)
 
     def describe(self):
