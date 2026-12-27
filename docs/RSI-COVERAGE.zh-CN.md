@@ -2,6 +2,8 @@
 
 在仓库根目录运行。程序只读本地案例与回执，不连接推理服务，也不执行 PR 中的代码。
 
+当前清单含 30 项历史修改，其中 vLLM 11 项、vLLM-Ascend 19 项。每项都固定第一父提交、目标提交和由父目录树及完整文件差异计算出的 `target_snapshot`。原提交验收必须匹配清单中的快照，单靠提交 ID 和同名文件不能通过。清单状态描述离线材料，实测结果由输入回执另行计算。
+
 ```bash
 python -m benchmarks.rsi_coverage
 python -m benchmarks.rsi_coverage trials.jsonl

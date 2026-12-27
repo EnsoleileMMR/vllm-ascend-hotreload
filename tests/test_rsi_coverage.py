@@ -56,7 +56,9 @@ class Coverage(TestCase):
         result = coverage.report()
         cases = coverage.read(coverage.CASES / "vllm.json") + coverage.read(coverage.CASES / "ascend.json")
         inventory = result["historical_pr"]
-        self.assertGreaterEqual(inventory["total"], 10)
+        self.assertGreaterEqual(inventory["total"], 30)
+        for case in cases:
+            self.assertRegex(case["target_snapshot"], r"^[0-9a-f]{64}$")
         self.assertEqual(inventory["total"], len(cases))
         self.assertEqual(inventory["unverified"], sorted(c["id"] for c in cases))
         self.assertEqual(inventory["verified"], [])
@@ -205,6 +207,15 @@ class Coverage(TestCase):
         item = trial()
         full = record(item, scope="full_pr", case_id=CASE["id"], base=CASE["base"], target=CASE["target"],
                       target_snapshot=item["plan"]["source"]["snapshot"])
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            coverage.report([full])
+        # The synthetic fixture may only match a separately pinned test inventory.
+        synthetic = dict(CASE, target_snapshot=full["target_snapshot"])
+        reader = mock.patch.object(coverage, "read", side_effect=lambda p: [synthetic] if p.stem == "vllm" else [])
+        reader.start()
+        self.addCleanup(reader.stop)
+        with mock.patch.dict(synthetic, target_snapshot=None), self.assertRaisesRegex(ValueError, "provenance"):
+            coverage.report([full])
         self.assertEqual(coverage.report([full])["historical_pr"]["verified"], [CASE["id"]])
         for change in (dict(scope="minimal"), dict(device="cpu"), dict(full_restart=True)):
             self.assertEqual(coverage.report([dict(full, **change)])["historical_pr"]["verified"], [])

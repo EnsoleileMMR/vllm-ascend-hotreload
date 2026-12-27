@@ -285,7 +285,8 @@
     "minimal_case": "缩例串联两层 HC 和 hc_head，分别用 1、257、4096 个 token 对比输入副本、输出及峰值分配量。再用原图模式做一次捕获、重放和回滚。",
     "update_s": null,
     "saved_s": null,
-    "status": "not_reproduced"
+    "status": "not_reproduced",
+    "target_snapshot": "38ef4fc7887f5d2c43b6e5067a6c74a12e35dbfa4cc5599b79c2aeba594a002e"
   },
   {
     "id": "ascend-21188",
@@ -759,6 +760,291 @@
     "gap": "结构、注册和派生状态存在依赖，单独重捕 HC 无法覆盖整份差异。",
     "verification": "检查 HC 在 1、16、17、33、80 行的实际分支，验证融合前后归约顺序、各层输出误差和回滚。",
     "minimal_case": "Qwen4Exp BF16 小批解码及预填充。共享专家融合还依赖并行和归约配置。检查 HC 在 1、16、17、33、80 行的实际分支，验证融合前后归约顺序、各层输出误差和回滚。",
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-18613",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 18613,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/18613",
+    "base": "28065346d433f9d23157c77c2b5b79c959a61871",
+    "target": "2b938127ad3a469d2c5dfa9100f2171f7c26584e",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/2b938127ad3a469d2c5dfa9100f2171f7c26584e.diff",
+    "target_snapshot": "c50cc3597728cada89db1400247ec3dfae1cb15e513a322d317cfc4957f16ed7",
+    "files": [
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_penality.py",
+      "tests/ut/worker/v2/test_penalties.py",
+      "vllm_ascend/worker/v2/sample/penalties.py"
+    ],
+    "symbols": [
+      "apply_penalties",
+      "_penalties_kernel",
+      "VOCAB_BLOCK_SIZE"
+    ],
+    "purpose": "降低 V2 重复、频率和存在惩罚计算的标量调度开销。",
+    "changes": [
+      "把按 token 和词表分块的二维启动网格改为一维，每个向量核处理一段连续的词表块。",
+      "新增 4096 列分块常量，按运行时 token 数传入任务总量和每核任务数，空批次跳过启动。",
+      "补充跨请求映射、词表尾块、网格覆盖及编译期参数检查。"
+    ],
+    "levels": [
+      "L0",
+      "L1"
+    ],
+    "dependencies": [
+      "V2 采样分发器与 apply_penalties 启动函数",
+      "请求索引、提示词位图和已输出 token 计数",
+      "Triton 向量核数量及运行时参数"
+    ],
+    "conditions": "批内至少一个请求的 repetition_penalty 不为 1，或 presence_penalty、frequency_penalty 任一不为 0。默认贪心请求会跳过内核。",
+    "resources": "优先在 950DT、Qwen4 BF16、TP2 上重放。原始父提交早于发行权重适配，需另配当时兼容的 vLLM 和模型。",
+    "support": "已静态核对 3 个文件。运行文件与镜像对应源码相同。兼容副本对后续改写的单卡测试使用原 PR 的父版和目标版，保留完整原补丁。",
+    "gap": "新增的模块整数同时用于分块计算和内核启动，需要联合检查新常量、启动函数和 JIT 形参。当前工作负载接口没有惩罚参数。",
+    "verification": "逐 Rank 记录惩罚内核启动与网格，检查不同请求的计数和 logits。覆盖无惩罚跳过、尾块、空批次、候选及恢复后的生成结果。",
+    "minimal_case": "用重复 token 的短提示设置 repetition_penalty=1.1，生成 8 个 token，再混入一个无惩罚请求。分别记录两卡的内核命中和恢复结果。",
+    "compatible": {
+      "label": "vllm-ascend-b5af8db03-support-parent-18613",
+      "patch_sha256": "66cd8d69fd8ad691f0c91546087ce105879107fd958e583b3a566399b3f9382b",
+      "files": [
+        {
+          "path": "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_penality.py",
+          "base": "2b3c2893572582d975e716254c0e8befc40d511d14bd5656655f0d33188a420d",
+          "target": "6661870d4143340cbd1826718dc83f2f3902575c28db23ae27ea7a81c5ccf9fd",
+          "role": "support"
+        },
+        {
+          "path": "tests/ut/worker/v2/test_penalties.py",
+          "base": null,
+          "target": "949f65e54ed7885cb721bc146e28d266c6380a1bd1aff037806a2bd0dc1d846c",
+          "operation": "add",
+          "role": "support"
+        },
+        {
+          "path": "vllm_ascend/worker/v2/sample/penalties.py",
+          "base": "f07e939bd612e813a2055736bd5c1c90eafbaafcb77d6447c27294391be7aca4",
+          "target": "e199b5989c392d41b23267c6abf4f66fa8cd869d74767139c39a60d1a639374c"
+        }
+      ]
+    },
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-20135",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 20135,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/20135",
+    "base": "236e6b292aba1db3e4c8289a5d7c28f49d2fdc01",
+    "target": "481b1dbdf3a1f0b8337108a3ee3185b749f78b0d",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/481b1dbdf3a1f0b8337108a3ee3185b749f78b0d.diff",
+    "target_snapshot": "d12efa8a86cbe747a4d272192a8c6a061b02291d047d34945ac8d7dd72670eca",
+    "files": [
+      "vllm_ascend/patch/__init__.py",
+      "vllm_ascend/patch/worker/__init__.py",
+      "vllm_ascend/patch/worker/patch_staged_writes.py"
+    ],
+    "symbols": [
+      "_block_tables_init",
+      "_append_block_ids",
+      "BlockTables.__init__",
+      "BlockTables.append_block_ids",
+      "num_blocks.copy_to_uva"
+    ],
+    "purpose": "避免解码步未新增缓存块时重复刷新块数镜像。",
+    "changes": [
+      "在 Worker 导入时包装 BlockTables 的构造器和追加块方法，给每个块表实例设置脏标记。",
+      "没有待写入的块数时直接返回设备缓冲区，成功复制后清除标记，复制失败时保留待重试状态。",
+      "合入差异只改块表，采样器的刷新保护已由上游处理。"
+    ],
+    "levels": [
+      "L0",
+      "L4"
+    ],
+    "dependencies": [
+      "Worker 补丁的导入顺序和现存块表实例",
+      "UvaBackedTensor 的主机数组与设备镜像",
+      "按步刷新、追加或覆盖块号的顺序"
+    ],
+    "conditions": "普通 V2 解码存在无新增页的步骤。UVA 通过显式传输实现时可省去主机到设备复制，映射内存模式需单独计量。",
+    "resources": "950DT、Qwen4 BF16、TP2 可用兼容副本验证。原始父提交早于发行权重适配，需要匹配的 vLLM 和模型。",
+    "support": "3 个文件的原始差异已核对。兼容补丁为追加过注释的模块补齐末尾上下文，增删行与原补丁一致。",
+    "gap": "导入时改写类方法，并在构造时绑定实例闭包。存量实例需要同步迁移和可逆恢复，单独替换方法无法证明已生效。",
+    "verification": "对照每步 append_block_ids 与实际复制次数，检查新增、覆盖、跨页、无变化和失败重试时的块计数、槽位、输出及撤销后的绑定。",
+    "minimal_case": "先发一条短提示连续解码 8 步，确认至少一步没有追加块，再让请求跨越页边界。核对旧版和新版的传输次数及两卡输出。",
+    "compatible": {
+      "label": "vllm-ascend-b5af8db03-recontext-20135",
+      "patch_sha256": "41d274b4443a7c1bde5cdc0e25b5d8303cf54694aef058adbdb27c7ce146cab5",
+      "files": [
+        {
+          "path": "vllm_ascend/patch/__init__.py",
+          "base": "d77e6386b54c926409e0239e926c60b9ad3e70983b660b34f74cb2d110af13e2",
+          "target": "d5ab0205fed4679f946ddfc503b6ba4172b9668615c731921b813aa2e2860198"
+        },
+        {
+          "path": "vllm_ascend/patch/worker/__init__.py",
+          "base": "900f2e560a1ee7bde272ef48afd1e1a8660e3b2132c596d767de91b3eaa001f0",
+          "target": "c57e9dab81ce14663dc50bef57f5543f6b8fe939abfaa7b84d292ca188855cfd"
+        },
+        {
+          "path": "vllm_ascend/patch/worker/patch_staged_writes.py",
+          "base": null,
+          "target": "961ea45ce8ccb14513bcd9bfc1643d8fde3f7540271ecaa3c239063a913f4521",
+          "operation": "add"
+        }
+      ]
+    },
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-25406",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 25406,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/25406",
+    "base": "8f0773b40a215675ccf7a967d3ec0405ba24d846",
+    "target": "9ed643e5fb5d8ca21600f6c57b36ea00bc33e6dd",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/9ed643e5fb5d8ca21600f6c57b36ea00bc33e6dd.diff",
+    "target_snapshot": "e1a8346afa259e3847df4145a6ff3772fd96faef8847a3899df64350309e2e07",
+    "files": [
+      "tests/ut/worker/test_model_runner_v2_kv_cache.py",
+      "vllm_ascend/worker/utils.py",
+      "vllm_ascend/worker/v2/model_runner.py"
+    ],
+    "symbols": [
+      "NPUModelRunner.update_requests",
+      "defer_grouped_kv_cache_copies",
+      "_prepare_grouped_kv_cache_copies",
+      "prepare_kv_cache_copy_pages",
+      "_copy_disjoint_kv_pages"
+    ],
+    "purpose": "部分前缀命中触发写时复制时，只复制目标缓存组的页面。",
+    "changes": [
+      "从新请求和缓存请求的分组块表解析目标页归属，为各组按张量指针缓存页视图。",
+      "上游完成新页清零后才执行分组复制。目标归属不明、存在依赖、物理页重叠或另有回放状态时回退。",
+      "在初始化、重新分配和关闭期间管理缓存的视图，补充分组隔离和回退测试。"
+    ],
+    "levels": [
+      "L0",
+      "L4"
+    ],
+    "dependencies": [
+      "SchedulerOutput.kv_cache_block_copies 和分组块表",
+      "混合缓存页跨度、共享存储与组件地址",
+      "新页清零、写时复制及请求更新顺序"
+    ],
+    "conditions": "开启前缀缓存并允许部分命中。必须观察到实际的写时复制记录和唯一归属的目标页。当前关闭前缀缓存的常驻配置不会命中。",
+    "resources": "原始父提交已包含已发布 Qwen4 权重适配。使用单独的 950DT TP2 实例核查兼容版本、混合缓存配置和实际命中粒度。",
+    "support": "3 个文件的原始差异已核对。兼容补丁避开镜像中已经删除的相邻初始化行，保留所有原始增删行。",
+    "gap": "需维护按组保存的页视图，跨缓存重新初始化和回滚时必须防止引用失效。前缀命中率本身不能证明发生了分组复制。",
+    "verification": "检验只有目标组被写入，检查清零顺序、源页和非目标页内容、复制调用数、组件换址后的视图重建及异常回退。对照输出并回滚。",
+    "minimal_case": "按实际 KV 页长选择共享前缀，使末页只命中一部分，再提交后缀不同的请求。确认生成 kv_cache_block_copies 和有效分组计划，并用无共享前缀请求作对照。",
+    "compatible": {
+      "label": "vllm-ascend-b5af8db03-recontext-25406",
+      "patch_sha256": "4d0fcc95b774e06e281d5a674e6c3da3450fe1a25698952bf279d8defbc9cefa",
+      "files": [
+        {
+          "path": "tests/ut/worker/test_model_runner_v2_kv_cache.py",
+          "base": "29762a00164d9d5bffc170edf8468bc9a72e1bfea8d9b76e92455e58f7f684d7",
+          "target": "3d26865e36636933c2cc33203addb4e06297ec6a74b6d3b2a1ab57db42ad4db4",
+          "role": "support"
+        },
+        {
+          "path": "vllm_ascend/worker/utils.py",
+          "base": "875cf3eeba04a5e6065c73d91c0e7c7190308c55bd4b446566981fc1adf5c9e7",
+          "target": "82e8671e8c3f78fb679336eceb1800f779208071c97436a12fb99294cf3077ee"
+        },
+        {
+          "path": "vllm_ascend/worker/v2/model_runner.py",
+          "base": "fc86c1294b79ff00000623e4ed5cb85529fe74dbba4fabca77934194268b30b8",
+          "target": "9116e9251d6cab195ed787bac9052cc88678e5c54790923411881ccd8fc65e31"
+        }
+      ]
+    },
+    "update_s": null,
+    "saved_s": null,
+    "status": "not_reproduced"
+  },
+  {
+    "id": "ascend-25103",
+    "repo": "vllm-project/vllm-ascend",
+    "pr": 25103,
+    "url": "https://github.com/vllm-project/vllm-ascend/pull/25103",
+    "base": "8d84cc947215c1457d28b9213def6a51e5b93450",
+    "target": "559bf0a49aa41461ec41bca71accf1e69baa3c3c",
+    "diff_url": "https://github.com/vllm-project/vllm-ascend/commit/559bf0a49aa41461ec41bca71accf1e69baa3c3c.diff",
+    "target_snapshot": "2e78f0a9311843e7cdfa03c1c8b3c27a25aed0e0eb09e414a98a78699ce75098",
+    "files": [
+      "release_notes/fragments/25103.yaml",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_gating.py",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_layernorm_gated.py",
+      "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_fused_gdn_prepare.py",
+      "tests/ut/model_executor/warmup/test_gdn_prepare.py",
+      "tests/ut/models/qwen4_exp/test_input_adapter.py",
+      "tests/ut/models/qwen4_exp/test_pcp_ple_construction.py",
+      "tests/ut/models/test_kimi_recoverssm_metadata.py",
+      "tests/ut/models/test_qwen4_exp_source_regression.py",
+      "tests/ut/ops/test_fused_gdn_prepare.py",
+      "tests/ut/ops/test_gdn_attn_builder.py",
+      "tests/ut/ops/test_gdn_fla_compat.py",
+      "tests/ut/ops/test_gdn_layerwise_kv.py",
+      "tests/ut/ops/test_gdn_layout.py",
+      "tests/ut/ops/test_gdn_mixed_batch.py",
+      "tests/ut/ops/test_kimi_kda_pcp.py",
+      "tests/ut/ops/test_kimi_kda_pcp_context.py",
+      "tests/ut/ops/test_layernorm.py",
+      "tests/ut/platform/test_platform.py",
+      "vllm_ascend/attention/gdn.py",
+      "vllm_ascend/attention/gdn_attn_builder.py",
+      "vllm_ascend/device/device_op.py",
+      "vllm_ascend/models/qwen4_exp/model.py",
+      "vllm_ascend/ops/head_parallel.py",
+      "vllm_ascend/ops/layernorm.py",
+      "vllm_ascend/ops/recurrent_pcp.py",
+      "vllm_ascend/ops/triton/docs/fused_gdn_gating.md",
+      "vllm_ascend/ops/triton/docs/fused_gdn_prepare.md",
+      "vllm_ascend/ops/triton/fused_gdn_gating.py",
+      "vllm_ascend/ops/triton/layernorm_gated.py",
+      "vllm_ascend/ops/triton/qwen4_exp/fused_gdn_prepare.py",
+      "vllm_ascend/ops/triton/qwen4_exp/gdn_layer_norm_scatter.py",
+      "vllm_ascend/ops/triton/recurrent_pcp.py",
+      "vllm_ascend/platform.py"
+    ],
+    "symbols": [
+      "AscendGatedDeltaNetAttention.forward",
+      "qwen_gdn_packed_attention_core_norm_with_output",
+      "fused_gdn_projection_prepare_kernel",
+      "AscendRMSNormGated.forward_oot",
+      "gdn_layer_norm_scatter_npu",
+      "create_head_parallel_group"
+    ],
+    "purpose": "减少 Qwen4 混合注意力中 GDN 投影准备、门控归一化和并行重排的中间复制。",
+    "changes": [
+      "将 QKV、B、A 拆分和输出清零合为一次 Triton 启动，保留 Z 的带步长视图，归一化直接写入调用方缓冲区。",
+      "新增图切分入口、预热描述和原始 beta 支持。即时执行时允许投影多流重叠，编译追踪时保持顺序。",
+      "满足条件时合并 PCP 归一化、置换和填充处理，由模型管理 TP 与 PCP 联合通信组。"
+    ],
+    "levels": [
+      "L0",
+      "L1",
+      "L2",
+      "L4",
+      "L6"
+    ],
+    "dependencies": [
+      "GDN Triton 启动与预热缓存",
+      "自定义算子注册、编译切分点及 ACLGraph 地址",
+      "投影事件、缓存状态及 TP 与 PCP 通信组"
+    ],
+    "conditions": "Qwen4 非交错投影、use_packed_gdn 开启。普通 TP2 可验证打包和输出复用。联合归约另需符合该版本要求的 PCP、序列并行和对齐条件。",
+    "resources": "优先使用原始父提交、匹配的 vLLM 和 A5 依赖，在 950DT 双卡运行 BF16。同步核实 FLA 版本及设备分发。PCP 需另备匹配拓扑。",
+    "support": "已核对 34 个文件及完整原始补丁。镜像对应源码有 7 个文件无法直接反向应用，本项只提供原始版本差异。",
+    "gap": "涉及模型构造、算子注册、静态预热和编译图切分。仅验证单个 Triton 内核或 TP2 普通解码不能覆盖多流和 PCP 路径。",
+    "verification": "比对两卡各层 GDN 状态、带步长 Z、输出缓冲区边界和解码桶重放。单独检查即时执行的事件顺序，另测 PCP 时核对每个 Rank 的 token 顺序和归约次数。",
+    "minimal_case": "在原始父版和目标版分别做不同长度的预填充，覆盖 1、2、4、8 路解码与非整块输入。核对打包内核、归一化写入和图重放命中。",
     "update_s": null,
     "saved_s": null,
     "status": "not_reproduced"

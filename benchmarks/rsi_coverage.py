@@ -281,7 +281,7 @@ def _task(meta, receipt, cases, prior):
                 not row["recognized"] or source.get("scope") != "complete_worktree"
                 or source["base_commit"] != case["base"] or source["excluded_files"] != 0
                 or meta["target_snapshot"] != source["snapshot"]
-                or case.get("target_snapshot", source["snapshot"]) != source["snapshot"]
+                or case.get("target_snapshot") != source["snapshot"]
                 or sorted(f["path"] for f in source["files"]) != sorted(case["files"]))):
             raise ValueError("full PR provenance mismatch")
     elif row["scope"] == "compatible_patch":
