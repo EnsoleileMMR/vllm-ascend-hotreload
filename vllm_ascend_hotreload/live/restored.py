@@ -83,7 +83,7 @@ class Restored:
         if graph:
             self.graphs.append(key)
 
-    def start(self):
+    def start(self, active=None):
         patch = self.patch
         joint = getattr(patch, "joint", None)
         if self.plan.kind == "triton":
@@ -104,9 +104,14 @@ class Restored:
             by_code = {}
             self.stack.callback(self.window.close)
             monitor = self.window.claim()
+            fallback = not monitor and hasattr(patch, "observe_restored")
+            if fallback:
+                self.fallback = patch.observe_restored(self.stack, active, reverting=self.reverting)
             for member in members:
                 target = member.target
                 self._expect(member.site, self.plan.recapture and target.in_model)
+                if fallback:
+                    continue
                 method = target.method
                 fn = getattr(method, "__func__", method)
                 if monitor and inspect.isfunction(fn):
@@ -176,7 +181,7 @@ class Restored:
 
     def snapshot(self):
         return {"calls": self._counts(False), "captures": self._counts(True), "required": self.expected,
-                "in_graph": self.graphs, "errors": self.errors + self.window.errors,
+                "in_graph": self.graphs, "errors": self.errors + self.window.errors + sum(i.errors for i in self.fallback),
                 "kernel_calls": self.kernels.counts.copy(), **self.kernels.export()}
 
     def close(self):

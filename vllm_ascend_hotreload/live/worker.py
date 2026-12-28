@@ -82,6 +82,7 @@ class Participant:
         self.epoch = 0
         self.active = self.active_plan = None
         self.layers = []
+        self.commit_tx = None
         self._jit_standby = {}
         self.managed = bool(os.getenv("ASCEND_HOTRELOAD_SESSION"))
         self.tx = self.pending = self.before = self.plan = None
@@ -248,9 +249,13 @@ class Participant:
 
     def _candidate(self, plan, resolved=None):
         if plan.targets:
+            from .definition_history import configured
+            # A detached JIT can hold its trial's source and executable
+            # namespace even when no rollback record points at it.
+            standby = self._jit_standby if self.managed and configured() == "multi" else None
             patch = packages.build_family(plan, resolved or discover(self.runner),
                                           prior=self.active.joint if isinstance(self.active, Definitions) else None,
-                                          standby=self._jit_standby if self.managed else None,
+                                          standby=standby,
                                           roots=(self.worker, self.runner) if self.role == "worker" else ())
             if isinstance(self.active, Definitions) and not patch.covers(self.active):
                 raise ValueError("wrong predecessor code")
@@ -355,7 +360,7 @@ class Participant:
     def _observe_parent(self, patch, *, reverting=True):
         from .restored import Restored
         self.parent_probe = Restored(patch, self.plan, reverting=reverting)
-        self.parent_probe.start()
+        self.parent_probe.start(self.active)
 
     def _watch_replay(self):
         if self.plan.recapture:
@@ -377,6 +382,8 @@ class Participant:
     def _collect(self, recovery=False):
         start = time.perf_counter_ns()
         recheck = bool(self.parent_probe and self.parent_probe.fallback)
+        window = (getattr(self.parent_probe, "window", None) if self.parent_probe
+                  else getattr(self.pending, "entry_window", None))
         parent = self._finish_observation()
         if not recovery and self.pending is not None:
             patch = self.pending
@@ -395,6 +402,9 @@ class Participant:
         tx = self.recovery_tx if recovery else self.tx
         result = {**self.status(), "observation_tx": tx, "synced": True, "recheck": recheck,
                   "parent_proof": parent, "local_spans": {"probe_clean": elapsed}}
+        if getattr(window, "argument_shapes", None) is not None:
+            result["local_spans"]["argument_shapes"] = window.argument_shapes
+            result["local_spans"]["return_keys"] = window.return_keys
         if recovery:
             self.recovery_tx = None
         return result
@@ -435,7 +445,21 @@ class Participant:
             return self._classify(data).to_dict()
         if action == "verification-state" and self.managed:
             from ..verifier.full.idle import inspect_worker
-            return inspect_worker(self)
+            inventory = os.getenv("ASCEND_HOTRELOAD_LIGHT_AUDIT") == "1"
+            snapshot = inspect_worker(self, inventory=inventory)
+            if inventory:
+                from .definition_history import inspect_chain
+                snapshot["history"] = inspect_chain(self)
+                free, total = torch.npu.mem_get_info()
+                snapshot["resource_sample"] = {
+                    **_memory(), "graph": self.graphs.snapshot(), "device_bytes": total - free,
+                    "total_bytes": total, "peak_reserved": torch.npu.max_memory_reserved(),
+                    "programs": sum(len(getattr(m, "graphs", None) or {}) for m in self.graphs.inventory.owners.values()),
+                }
+            return snapshot
+        if action == "retire":
+            # A host-only ownership transfer after the synchronized commit.
+            return self.transition(action, data)
         if action == "status":
             if self.stage == "built":
                 torch.npu.synchronize()
@@ -475,6 +499,9 @@ class Participant:
 
     def transition(self, action, data):
         """Shared staged switch, entered only after the owning process is drained."""
+        if action == "retire":
+            from .definition_history import retire
+            return retire(self, data)
         if action == "recover_close" and self.recovery_tx and self.recovery_tx == data["tx"]:
             return self._collect(recovery=True)
         if action == "prepare":
@@ -487,6 +514,8 @@ class Participant:
             if undo:
                 # An expired or revoked grant must never prevent restoration.
                 plan = self.active_plan
+                if getattr(self.active, "anchored", False):
+                    raise ValueError("the single rollback point has been consumed")
                 if plan is None or data["spec"] != plan.spec():
                     raise ValueError("wrong rollback target")
             else:
@@ -575,6 +604,9 @@ class Participant:
                 if (data.get("verified_trial") and isinstance(self.before, Definitions)
                         and self.before.sealed and self.before.joint):
                     self.before.joint.retire_trial()
+                if isinstance(self.before, Definitions):
+                    from .definition_history import _track
+                    _track(self, [self.before], [row[0] for row in self.layers])
                 if self.layers:
                     previous, self.active_plan, old_hits, old_records = self.layers.pop()
                     if not self.plan.recapture:
@@ -588,6 +620,7 @@ class Participant:
                     self.layers.append((self.before, self.active_plan, self.old_capture_hits, self.old_recordings))
                 self.active_plan = self.plan
             self.epoch += 1
+            self.commit_tx = self.tx if data.get("retire_after_commit") and self.pending is not None else None
         elif action == "abort":
             self._finish_observation()
             if self.stage != "prepared":
@@ -596,6 +629,10 @@ class Participant:
                 elif self.before is not None and not self.before.installed:
                     self.before.install()
                 self.active = self.before
+            if isinstance(self.pending, Definitions):
+                from .definition_history import _track
+                kept = [row[0] for row in self.layers]
+                _track(self, [self.pending], kept + ([self.active] if self.active else []))
             self.capture_hits = self.old_capture_hits
             self.recordings = self.old_recordings
             if self.light and data.get("installing"):

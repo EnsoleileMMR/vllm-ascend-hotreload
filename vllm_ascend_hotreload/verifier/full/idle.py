@@ -17,7 +17,7 @@ def _our_hook(fn):
         "vllm_ascend_hotreload.live.kernel_window"}
 
 
-def inspect_worker(worker):
+def inspect_worker(worker, *, inventory=False):
     snapshot = worker.status()
     active = snapshot["active"]
     stats = (active or {}).get("stats", {})
@@ -34,12 +34,31 @@ def inspect_worker(worker):
     gdn = sys.modules.get("vllm_ascend.attention.gdn")
     if gdn and _our_hook(getattr(gdn, "recurrent_gated_delta_rule", None)):
         problems.append("fused decode observer still attached")
+    graph_hooks = 0
     for role, manager in worker.graphs.inventory.owners.items():
-        if (_our_hook(getattr(manager, "run_fullgraph", None)) or _our_hook(getattr(manager, "_capture_stream", None))
-                or any(_our_hook(getattr(g, "replay", None)) for g in getattr(manager, "graphs", {}).values())):
+        attached = (int(_our_hook(getattr(manager, "run_fullgraph", None))) +
+                    int(_our_hook(getattr(manager, "_capture_stream", None))) +
+                    sum(_our_hook(getattr(g, "replay", None)) for g in getattr(manager, "graphs", {}).values()))
+        if attached:
+            graph_hooks += attached
             problems.append("graph callback on " + role)
+    detail = {}
+    if inventory:
+        owners = [r[0] for r in worker.layers] + ([worker.active] if worker.active else [])
+        namespaces = {id(fn.__globals__): fn.__globals__ for owner in owners
+                      for fn in getattr(owner, "changes", {})}
+        detail["attachments"] = {
+            "pending": int(pending), "active": int(snapshot["probe_active"]),
+            "tools": len(_local_tool()), "graph": graph_hooks,
+            "kernel": int(bool(gdn and _our_hook(getattr(gdn, "recurrent_gated_delta_rule", None)))),
+            "members": sum(int(m.installed) for owner in owners for m in getattr(owner, "members", ())),
+            "temporary_globals": sum(name.startswith("_ascend_hr_hit_") for ns in namespaces.values()
+                                     for name in ns if isinstance(name, str)),
+            "python": stats.get("probes", 0), "joint": stats.get("joint", {}).get("probes", 0)}
+        if any(detail["attachments"].values()):
+            problems.append("residual validation callback")
     graph = snapshot["graph"]
-    return {"pid": snapshot["pid"], "epoch": snapshot["epoch"], "lineage": snapshot["lineage"],
+    return {**detail, "pid": snapshot["pid"], "epoch": snapshot["epoch"], "lineage": snapshot["lineage"],
             "active": (active or {}).get("digest", "base"), "problems": problems,
             "generation": graph["rebuilds"], "kind": graph["kind"], "shapes": graph["shapes"],
             "entries": digest(graph["entries"]), "layout": digest(graph["descriptors"]),
@@ -49,6 +68,7 @@ def inspect_worker(worker):
 
 async def snapshot(c):
     from ...live.transaction import ranks
+    from ...live.definition_history import target
     if c.quarantined or c.lock.locked() or not c.gate.open or c.gate.requests:
         return {"code": "BUSY"}
     async with c.lock:
@@ -58,7 +78,10 @@ async def snapshot(c):
         if c.gate.requests or c.client.get_num_unfinished_requests():
             return {"code": "BUSY"}
         return {"code": "OK", "instance": c.instance, "revision": c.epoch,
-                "target": c.history[-1][0] if c.history else None,
+                "target": target(c), **({"recovery_points": len(c.light_points),
+                    "reply_window": c.receipts.inventory(),
+                    "protected": len(c.light_references.pins) if hasattr(c, "light_references") else 0,
+                    "policy": c.history_policy} if getattr(c, "history_policy", None) == "single" else {}),
                 "workers": [{k: v for k, v in row.items() if k not in ("ok", "ms", "local_spans")} for row in rows]}
 
 

@@ -708,10 +708,10 @@ class Workspace:
             raise Rejected("UNSUPPORTED_METHOD", "source file too large")
         return path, before, after
 
-    def publish(self, edit, site):
+    def publish(self, edit, site, *, on_create=None):
         from ..live import approved
         return approved._publish_payload(self.store, self._signer, self.profile, edit.kind, site,
-                                         edit.payload(site), edit.kind + "-v1")
+                                         edit.payload(site), edit.kind + "-v1", on_create=on_create)
 
     def enroll_native(self, directory):
         """Only the launch command can enroll an operator-controlled local build directory."""

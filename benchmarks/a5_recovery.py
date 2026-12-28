@@ -300,6 +300,10 @@ def main():
         for stage in args.stages:
             label = f"{args.label}-{mode[0]}-{stage}"
             env = environment(args.pkg, "B1")
+            if stage == "clean":
+                # This legacy safety matrix undoes both V3 and V2. The default
+                # single-parent contract is exercised by benchmarks.stability.
+                env["ASCEND_HOTRELOAD_HISTORY"] = "multi"
             env["RSI_LIVE_AUDIT_WEIGHTS"] = "1"
             if args.index:
                 env["ASCEND_HOTRELOAD_LIGHT_INDEX"] = str((args.index/mode/"functions/index.json").resolve(strict=True))

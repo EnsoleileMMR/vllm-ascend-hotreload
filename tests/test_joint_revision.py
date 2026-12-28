@@ -306,6 +306,7 @@ class Revision(unittest.TestCase):
         source, layer = FUSED.split("class Layer:")
         target = "from vllm_ascend.fused_ops import launch\nclass Layer:" + layer
         revisions = []
+        saved = None
         for offset in (2, 3, 5):
             file.write_bytes(source.replace(" + bias", f" + bias + {offset} - {offset}").encode())
             prior = revisions[-1][0] if revisions else None
@@ -333,6 +334,45 @@ class Revision(unittest.TestCase):
                 self.assertTrue(revisions[-1][0]._owned())
         self.assertNotIn(new.__name__, sys.modules)
         self.assertFalse(hasattr(self.module, "launch"))
+
+    def test_single_rollback_rebases_triton_aliases_and_new_module(self):
+        import gc
+        from unittest.mock import patch as mock
+        import weakref
+        from vllm_ascend_hotreload.live.definition_history import _freeze_base
+        self.install(BASE)
+        file = self.repo / "vllm_ascend" / "fused_ops.py"
+        source, layer = FUSED.split("class Layer:")
+        target = "from vllm_ascend.fused_ops import launch\nclass Layer:" + layer
+        old = hidden = retired = None
+        for version in range(1, 7):
+            file.write_bytes(source.replace(" + bias", f" + bias + {version} - {version}").encode())
+            patch = self.build(target, capture=True, prior=old)
+            patch.install()
+            mod = sys.modules["vllm_ascend.fused_ops"]
+            self.assertEqual(self.alias([4]), 10)
+            patch.seal()
+            if old:
+                _freeze_base(old, patch)
+                self.assertIsNone(old.joint.prior)
+                self.assertIs(patch.joint.prior, old.joint)
+                self.assertEqual(len(patch.joint.guards.maps), 1)
+                self.assertTrue(patch._owned())
+                with self.assertRaisesRegex(RuntimeError, "stable parent"):
+                    old.restore()
+            if retired:
+                gc.collect()
+                self.assertIsNone(retired())
+            retired, hidden = hidden, weakref.ref(mod.fused)
+            old = patch
+        patch.restore()
+        self.assertIs(mod.fused, retired())
+        self.assertTrue(patch.joint.prior.owned())
+        self.assertIs(self.module.launch, mod.launch)
+        self.assertEqual(self.alias([6]), 14)
+        # Live module guards must survive flattening.
+        with mock.object(mod, "launch", object()):
+            self.assertFalse(patch.joint.prior.owned())
 
     def test_successor_grows_helper_set_and_undo_restores_only_its_delta(self):
         self.install(BASE)

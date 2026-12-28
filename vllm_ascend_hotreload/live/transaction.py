@@ -878,6 +878,8 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                      **({"verification": "LIGHT", "recovery_point": run.point.record(),
                          "proof_id": out["verification"]["proof_id"]} if use_light else
                         {"output": got["output"], "logits": got["logits"]}))
+    if definitions and not undo and c.history and getattr(c, "history_policy", None) == "single":
+        data["retire_after_commit"] = True
     result = await phase("commit")
     check(result, "clean", digest, committed=True)
     for state in programs.values():
@@ -909,6 +911,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             raise Uncertain("scheduler change invalidated a Worker graph")
     if c.managed:
         _healthy(c, result)
+    c.committed_tx = data["tx"] if data.get("retire_after_commit") else None
     out["workers"] = result
     if "verification" in out:
         out["verification"]["active_version"] = digest
@@ -1159,6 +1162,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
     # In this event loop the check and closing admission have no intervening await.
     if on_busy == "refuse" and (c.gate.requests or getattr(c.client, "get_num_unfinished_requests", lambda: 0)()):
         raise Refused("BUSY: service has outstanding requests")
+    from .definition_history import protect
+    protect(c)
     if not undo and spec["kind"] in ("python", "triton"):
         from ..verifier import workloads
         from ..verifier.planning import mode
@@ -1316,15 +1321,46 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         from ..verifier.session import confirm
         if not confirm(out):
             raise Uncertain("incomplete verifier evidence before release")
+    if not undo and c.group and c.history and c.history_policy == "single":
+        # The inner engine is still paused. Retain the old checkpoint until
+        # every external ingress confirms this decision under its own fence.
+        c.pending_publication = (spec, out, fenced_at)
+        return
+    await _publish(c, spec, out, undo)
+    reopen()
+
+
+async def _publish(c, spec, out, undo):
+    from . import definition_history
+    if not undo:
+        await definition_history.finalize(c, spec, out)
     c.journal.record("verified", out["request_id"], epoch=c.epoch+1)
+    definition_history.publish(c, spec, out, undo)
     await _release(c)
-    if undo:
-        c.history.pop()
-    else:
-        c.history.append((out["request_id"], spec))
     c.epoch += 1
     c.journal.record("resumed", out["request_id"], epoch=c.epoch)
-    reopen()
+
+
+async def finish_group(c, rid):
+    """Complete an already verified change when the outer group is committed."""
+    async with c.lock:
+        pending = c.pending_publication
+        if (not c.group or c.quarantined or not pending or c.gate.open or pending[1]["request_id"] != rid):
+            raise Uncertain("no verified group change under the original fence")
+        spec, out, start = pending
+        try:
+            await _confirm_drain(c)
+            await _publish(c, spec, out, False)
+            out.update(code="COMMITTED", epoch=c.epoch, admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns,
+                       executor_fence_s=time.perf_counter()-start)
+            c.pending_publication = None
+            c.gate.open = True
+            c.receipts.archive(rid, {name for name, _ in c.history})
+            return out
+        except BaseException:
+            c.gate.quarantine()
+            c.quarantined = "unconfirmed group publication"
+            raise
 
 
 def _publication_slot(spec):
@@ -1359,7 +1395,8 @@ def _can_publish(c, spec):
 
 
 async def handle(c, action, body):
-    if c.lock.locked():
+    from . import definition_history
+    if c.lock.locked() or getattr(c, "pending_publication", None):
         return 409, {"code": "BUSY", "epoch": c.epoch}
     async with c.lock:
         info = {"instance": c.instance, "epoch": c.epoch}
@@ -1392,7 +1429,7 @@ async def handle(c, action, body):
                 return 200, {**info, **extra, "code": "READY", "scheduler": await sched(c),
                              "workers": workers, "code_epoch": c.code_epoch, "host": host.status(c),
                              "quota": None if c.quota is None else await quota_control.status(c),
-                             "rollback_target": c.history[-1][0] if c.history else None,
+                             **definition_history.snapshot(c),
                              "rejected_requests": c.gate.rejected}
             if action == "sites":
                 _require(set(body) <= {"prefix", "after"} and all(
@@ -1500,7 +1537,7 @@ async def handle(c, action, body):
                 } and cap in ("L4", "L5", "L6"), "unexpected cold reference parameters")
                 out.update(await _calibrate(c, operation, on_busy=on_busy))
             elif undo:
-                _require(c.history and operation == {"target_request_id": c.history[-1][0]},
+                _require(definition_history.target(c) and operation == {"target_request_id": c.history[-1][0]},
                          "not the latest update")
                 spec = c.history[-1][1]
             else:
@@ -1516,7 +1553,7 @@ async def handle(c, action, body):
                 await _change(c, spec, undo, reject_rank, out, trial=trial, on_busy=on_busy,
                               benchmark=benchmark, ref=ref, work=work)
                 code = "TRIAL_RESTORED" if trial else ("ROLLED_BACK" if undo else "COMMITTED")
-                out.update(code=code, epoch=c.epoch)
+                out.update(code="VERIFIED_PENDING" if c.pending_publication else code, epoch=c.epoch)
             status = 200
         except Refused as exc:
             status = 409
@@ -1553,9 +1590,11 @@ async def handle(c, action, body):
         out["elapsed_s"] = time.perf_counter()-start
         if "request_id" in out:
             c.receipts[rid] = (fingerprint, status, out)
+            protected = {published for published, _ in c.history}
             if len(c.receipts) > 256:
                 # The active trial's ID may not be replayed as a different
                 # operation even after a flood of rejected requests.
-                protected = {published for published, _ in c.history}
                 del c.receipts[next(key for key in c.receipts if key not in protected)]
+            if c.history_policy == "single" and c.gate.open and not c.pending_publication:
+                c.receipts.archive(rid, protected)
         return status, out

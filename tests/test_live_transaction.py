@@ -310,6 +310,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(not hasattr(w.participant, "service_probe") for w in self.client.workers))
                 self.assert_clean()
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_managed_independent_publications_are_lifo(self):
         with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
             self.create()
@@ -338,6 +339,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.client.paused)
             self.assertEqual((await self.control.handle("plan", CODE))[0], 200)
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_worker_publications_preserve_parent_on_child_failure(self):
         with patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION="/tmp/test-session"):
             self.create(shapes=())
@@ -812,7 +814,9 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         await self.assert_closed(await self.control.handle("status", {}))
 
     async def test_api_unreached_method_cannot_commit(self):
-        fn = lambda: None
+        def fn():
+            return None
+
         owner = self.client.output_processor = NS(add_request=fn)
         status, result = await self.apply(site="api.output_processor.add_request")
         self.assertEqual(status, 409)

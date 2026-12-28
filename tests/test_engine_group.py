@@ -362,7 +362,47 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["evidence"]["engine"]["baseline_restored"])
         self.stable(0, False)
 
+    async def test_lost_second_ingress_confirmation_does_not_finalize(self):
+        from vllm_ascend_hotreload.managed.frontends import FrontendGroup
+        self.assertEqual((await self.req("apply", request_id="model", spec=CODE))["code"], "COMMITTED")
+        phase = FrontendGroup.phase
+        owner = self.members[1].peer.control
+        self.assertEqual(owner.history[0][0], "model")
+
+        async def tamper(group, step, **fields):
+            result = await phase(group, step, **fields)
+            if step == "engine_confirm":
+                self.assertIsNotNone(owner.pending_publication)
+                self.assertTrue(self.engines.paused)
+                self.assertTrue(all(not gate.open for gate in self.gates))
+                result[1]["instance"] = result[0]["instance"]
+            return result
+
+        with patch.object(FrontendGroup, "phase", tamper):
+            result = await self.req("apply", request_id="limits", spec=LIMITS)
+        self.assertEqual(result["code"], "RECOVERY_REQUIRED", str(result)[:500])
+        self.assertEqual([rid for rid, _ in owner.history], ["model"])
+        self.assertIsNotNone(owner.pending_publication)
+        self.assertTrue(self.engines.paused)
+        self.assertTrue(all(not gate.open for gate in self.gates))
+        self.assertFalse(owner.gate.open)
+        self.assertEqual((await self.req("status"))["code"], "RECOVERY_REQUIRED")
+
+    async def test_only_one_rollback_across_all_ingresses(self):
+        self.assertEqual((await self.req("apply", request_id="model", spec=CODE))["code"], "COMMITTED")
+        self.assertEqual((await self.req("apply", request_id="limits", spec=LIMITS))["code"], "COMMITTED")
+        self.assertEqual((await self.req("rollback", request_id="once", to=1))["code"], "ROLLED_BACK")
+        state = await self.req("status")
+        for item in state["frontends"]:
+            self.assertIsNone(item["rollback_target"])
+            self.assertEqual(item["rollback_depth"], 0)
+            self.assertEqual(item["publications"][-1]["request_id"], "model")
+        self.assertEqual((await self.req("rollback", request_id="twice", to=0))["code"], "NO_HISTORY")
+        self.stable(3, True)
+
     async def test_extend_and_revert_in_reverse_order_on_every_member(self):
+        for member in self.members:
+            member.history_policy = member.peer.control.history_policy = "multi"
         self.assertEqual((await self.req("apply", request_id="model", spec=CODE))["code"], "COMMITTED")
         first = await self.req("status")
         self.assertEqual(first["revision"], 1)

@@ -256,6 +256,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             damaged.pop(field)
             self.assertFalse(ref.verified(damaged, kept["plan"], "apply"))
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_trial_and_retained_successors_revert_to_their_real_parent(self):
         service = self.deploy("chain")
         msg = {"worktree": str(self.repo), "auto_resolve": True}
@@ -425,6 +426,7 @@ class LiveScheduler(Scheduler):
             self.assertTrue(all(fn.__func__.__code__ is old for fn, old in zip(self.aliases, saved)))
             self.assert_clean()
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_engine_and_workers_keep_and_revert_same_lineage(self):
         service, msg, prior, original, path, _ = self.scheduler_case()
         first = path.read_bytes()
@@ -499,6 +501,7 @@ class LiveScheduler(Scheduler):
         changed["restoration"]["workers"][1]["graph"]["replays"]["2"] = 0
         self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_retained_graph_successor_rebuilds_and_verifies_its_actual_parent(self):
         service = self.deploy("graphs-chain", shapes=(1, 2))
         msg = {"worktree": str(self.repo), "auto_resolve": True}

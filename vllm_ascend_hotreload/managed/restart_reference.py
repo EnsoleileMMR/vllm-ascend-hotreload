@@ -197,7 +197,7 @@ def capture_ok(worker, targets, shapes, capture):
                 and sum(by_site) == stats["capture_calls"])
 
 
-def verified(engine, plan, action, prior=None):
+def verified(engine, plan, action, prior=None, *, pending=False):
     """A success code alone cannot certify restored or uninstrumented execution."""
     from ..live.family import evidence_groups, local_targets, matches_owner, source_owner
     source, spec = plan["source"], plan["spec"]
@@ -338,6 +338,18 @@ def verified(engine, plan, action, prior=None):
     try:
         if owner != source_owner(spec) or plan["runtime"].get("owner", "worker") != owner:
             return False
+        if pending and (action != "apply" or engine.get("code") != "VERIFIED_PENDING"):
+            return False
+        if not pending and source.get("history_policy") == "single" and action != "trial":
+            from ..live.definition_history import check_retirement
+            roles = [k[:-1] for k in evidence_groups(plan)]
+            publication = prior.get("engine", prior) if action == "rollback" else engine
+            try:
+                check_retirement(publication, [*parents, spec["variant"]], roles)
+            except RuntimeError:
+                return False
+            if action == "rollback":
+                parents = parents[-1:]
         contract = plan.get("verification")
         if contract and contract.get("mode") == "LIGHT":
             from ..verifier.application import confirm, reverses

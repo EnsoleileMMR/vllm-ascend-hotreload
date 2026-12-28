@@ -162,7 +162,19 @@ class Controller:
             return {"code": "BUSY"}
         async with self.lock:
             try:
-                result = await self._dispatch(msg)
+                from .definition_plan import Delivery
+                transfer = Delivery(self.workspace)
+                try:
+                    result = await self._dispatch(msg, transfer)
+                finally:
+                    if not self.uncertain and transfer.path is not None:
+                        try:
+                            transfer.close()
+                        except (OSError, ValueError):
+                            # A durable commit must remain queryable. Never
+                            # replace its outcome or touch a different file.
+                            import logging
+                            logging.getLogger(__name__).exception("Local signed transfer retained")
                 if action in WRITES and result.get("code") == "NOOP":
                     # Never let retrying a no-op after another publication turn
                     # that old request into a write against a different state.
@@ -180,7 +192,7 @@ class Controller:
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 return {"code": "RECOVERY_REQUIRED" if self.uncertain else "UNAVAILABLE", "request_id": rid}
 
-    async def _dispatch(self, msg):
+    async def _dispatch(self, msg, transfer):
         action = msg["action"]
         members = await self.discover()
         if not members:
@@ -203,6 +215,8 @@ class Controller:
             path, state = members[0]
         if state["code"] != "READY":
             return state
+        if state.get("history_policy") != "single":
+            transfer = None
         if self.fixtures_only and action == "apply":
             raise Rejected("FIXTURE_ONLY", "this deployment only accepts reversible trials")
         if action == "verification-explore" and not self.fixtures_only:
@@ -299,6 +313,23 @@ class Controller:
             async def lookup(identity):
                 return await self.request(path, state, "source_targets", identity)
 
+            def running_source():
+                # A consumed rollback leaves a running, resolvable parent. Its old
+                # receipt describes a longer historical path than the live one.
+                active = state.get("active_definition") or state.get("rollback_target")
+                if not active:
+                    return None
+                record = self.records.get(active)
+                if not record or record["result"].get("code") != "COMMITTED":
+                    raise Rejected("UNKNOWN_REVISION", "missing active publication")
+                current = record["result"]["plan"]
+                if state.get("active_definition"):
+                    lineage = state["active_lineage"]
+                    if not 1 <= len(lineage) <= 2 or lineage[-1] != current["spec"]["variant"]:
+                        raise Rejected("UNKNOWN_REVISION", "inconsistent active lineage")
+                    current = {**current, "_live_lineage": lineage}
+                return current
+
             if "desired" in msg:
                 desired, source = native_manifest(msg["desired"])
                 spec = diff(desired, state)
@@ -314,13 +345,11 @@ class Controller:
                     raise Rejected("INVALID_SCOPE", "a cold target requires a complete worktree")
                 if approved or msg.get("restart_equivalent") or msg.get("auto_resolve"):
                     from .definition_plan import resolve
+                    options["delivery"] = transfer
                     if approved:
                         options["approval"] = policy
-                    if state.get("rollback_target"):
-                        record = self.records.get(state["rollback_target"])
-                        if not record or record["result"].get("code") != "COMMITTED":
-                            raise Rejected("UNKNOWN_REVISION", "missing active publication")
-                        options["current"] = record["result"]["plan"]
+                    if state.get("active_definition") or state.get("rollback_target"):
+                        options["current"] = running_source()
                 else:
                     from .source_plan import resolve
 
@@ -362,9 +391,10 @@ class Controller:
                 if not whole_jit and (not source or source.get("scope") != "complete_worktree"):
                     raise Rejected("INVALID_SCOPE", "use a complete --restart-equivalent worktree")
                 if state.get("publications") or state.get("rollback_target"):
-                    prior = self.records.get(state["rollback_target"]) if state.get("rollback_target") else None
-                    parent = prior["result"].get("plan", {}) if prior else {}
-                    if (not source.get("parent_lineage") or source["parent_lineage"][-1] !=
+                    parent = running_source() or {}
+                    if (not source.get("parent_lineage")
+                            or "_live_lineage" in parent and source["parent_lineage"] != parent["_live_lineage"]
+                            or source["parent_lineage"][-1] !=
                             parent.get("spec", {}).get("variant")):
                         raise Rejected("ACTIVE_REVISION", "restore the launch baseline before replacing the whole tree")
                 elif source.get("parent_lineage"):
@@ -381,7 +411,8 @@ class Controller:
                         refresh = {"auto_resolve": True, "worktree": str(self.workspace.root)}
                         active = parent if source.get("parent_lineage") else None
                         check = await resolve(self.workspace, refresh, state["revision"], lookup,
-                                              approval=policy if approved else None, current=active, frozen=frozen)
+                                              approval=policy if approved else None, current=active, frozen=frozen,
+                                              delivery=transfer)
                         if check.get("spec") != spec or digest(check.get("source")) != digest(source):
                             raise Rejected("STALE_PLAN", "runtime bindings changed after discovery")
                 if approved:
@@ -466,6 +497,7 @@ class Controller:
 
                 if isinstance(path, FrontendGroup):
                     path.verify_publication = verify
+                    path.verify_pending = lambda result: verified(result, publication, action, previous, pending=True)
         intent = {"code": "IN_PROGRESS", "request_id": rid, "base_revision": expected}
         self.records.save(rid, fingerprint, intent)
         self.transactions_started += 1

@@ -264,7 +264,8 @@ def _actions(result, status):
         result["receipt"] = ["ascend-hotreload", *options, "receipt", "--request-id", result["request_id"], "--json"]
     if code in ("IN_PROGRESS", "RECOVERY_REQUIRED", "BUSY", "STARTING", "STALE_SESSION", "STALE_REVISION"):
         result["next_action"] = ["hr"]
-    elif code == "ACTIVE_REVISION" and type(status.get("revision")) is int:
+    elif (code == "ACTIVE_REVISION" and type(status.get("revision")) is int
+          and not any(m.get("rollback_depth") == 0 for m in status.get("frontends", ()))):
         result["undo"] = ["hr", "rollback", *options, "--expected-revision", str(status["revision"])]
     elif code in ("TRIAL_RESTORED", "COMMITTED") and type(result.get("revision")) is int:
         options.extend(["--expected-revision", str(result["revision"])])

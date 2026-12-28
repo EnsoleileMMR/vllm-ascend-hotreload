@@ -66,7 +66,8 @@ def run(core, state, payload, drained):
             value = owner.status()
         else:
             fn = getattr(state.original_schedule, "__func__", None)
-            touched = any(p and fn in p.changes for p in (owner.active, owner.pending, owner.before))
+            touched = any(p and fn in p.changes for p in
+                          (owner.active, owner.pending, owner.before, getattr(owner.parent_probe, "patch", None)))
             value = owner.transition(phase, data)
         return {**result, "ok": True, **value}
     except Exception as exc:
@@ -74,5 +75,5 @@ def run(core, state, payload, drained):
     finally:
         # Keep the scheduler's existing ownership check in sync with our own
         # reversible __code__ write. It still detects any unrelated mutation.
-        if touched and phase in ("install", "seal", "collect", "abort"):
+        if touched and phase in ("install", "seal", "collect", "abort", "recover_close"):
             state.original_code = fn.__code__

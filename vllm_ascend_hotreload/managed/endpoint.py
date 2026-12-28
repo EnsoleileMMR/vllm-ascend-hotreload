@@ -125,6 +125,7 @@ class ManagedEndpoint:
             return await self.api_member.handle(action, msg["body"])
         c = self.control
         if action == "snapshot":
+            from ..live.definition_history import snapshot
             return {**self.info, "instance": self.instance, "pid": os.getpid(),
                     "operation": progress_snapshot(c),
                     "code": ("READ_ONLY" if not c else "RECOVERY_REQUIRED" if c.quarantined
@@ -133,7 +134,7 @@ class ManagedEndpoint:
                     "requests": c.gate.requests if c else None,
                     "admission": c.gate.snapshot() if c else None,
                     "publications": [{"request_id": rid, "spec": spec} for rid, spec in c.history] if c else [],
-                    "rollback_target": c.history[-1][0] if c and c.history else None}
+                    **snapshot(c)}
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
