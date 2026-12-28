@@ -44,7 +44,8 @@ def parse(argv):
             sub.add_argument("--logprob-ref", type=Path, help="frozen teacher-forced reference (JSON file or -)")
         if name == "try":
             from ..live.coverage import MODES
-            sub.add_argument("--coverage", choices=MODES, help="report L0 canary and workload entry counts")
+            sub.add_argument("--coverage", choices=MODES,
+                             help="L0 entry counts by phase, plus changed statements and branches for diff")
             sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
                              help="samples per phase (default 3, 0 for validation only or paired/cold trials)")
         if name == "reload":
@@ -247,7 +248,11 @@ def compact(reply):
                     coverage["reused_jit"] = reused
     if "phase_coverage" in engine:
         from ..live.coverage import checked, summary
-        out.setdefault("coverage", {})["by_phase"] = summary(checked(engine, plan))
+        phases = checked(engine, plan)
+        out.setdefault("coverage", {})["by_phase"] = summary(phases)
+        if "diff_coverage" in engine:
+            from ..live.diff_coverage import summary as diff_summary
+            out["coverage"]["diff"] = diff_summary(engine, plan, phases)
     if isinstance(engine.get("benchmark"), dict) and "performance" in out:
         runs = engine["benchmark"]
         medians = {k: runs[k]["summary"]["tokens_s"]["median"]

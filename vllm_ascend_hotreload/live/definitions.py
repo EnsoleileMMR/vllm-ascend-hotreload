@@ -30,7 +30,7 @@ class _Probe:
     Its unique name and the instrumented bytecode are both retired before serving.
     """
 
-    def __init__(self, fn, factory, bound, *, device=True):
+    def __init__(self, fn, factory, bound, *, device=True, budget=None):
         self.name = "_ascend_hr_hit_" + uuid4().hex
         self.globals = fn.__globals__
         self.members = {}
@@ -40,6 +40,8 @@ class _Probe:
             import torch
             self.capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
         node = ast.parse(factory.source).body[0]
+        if budget is not None:
+            node = self.instrument(fn, factory, node, budget)
         receiver = (node.args.posonlyargs + node.args.args)[0].arg if bound else ""
         call = ast.parse(f"{self.name}({receiver})").body[0]
         node.body.insert(int(ast.get_docstring(node) is not None), call)
@@ -79,6 +81,35 @@ class _Probe:
         del self.globals[self.name]
 
 
+class _DiffProbe(_Probe):
+    """One counter vector per definition, shared by all of its receivers."""
+
+    def instrument(self, fn, factory, node, budget):
+        from ..managed.source import _installed_node, _tree_hash
+        from .diff_coverage import Instrument, Limit
+        old = _installed_node(fn)
+        if _tree_hash(old) != factory.identity["before"]:
+            raise ValueError("coverage parent changed")
+        self.symbol = factory.identity["module"] + "." + factory.identity["qualname"]
+        try:
+            plan = Instrument(self.name, old, node, budget)
+            self.schema, self.counts = plan.schema, plan.counts
+        except Limit:
+            # Discard the entire partially rewritten tree.
+            node = ast.parse(factory.source).body[0]
+            self.schema = dict(before=factory.identity["before"], after=_tree_hash(node), points=[],
+                               omitted=[dict(path="body", reason="LIMIT")])
+            self.counts = []
+        return node
+
+    def __call__(self, owner=None, slot=None, flag=True):
+        if slot is None:
+            return super().__call__(owner)
+        if not _inspecting.get():
+            self.counts[slot] += 1
+        return flag
+
+
 def _compiled_body(function, identity):
     """Reject prior monkeypatches, including ones preserving metadata and source locations."""
     filename = inspect.getsourcefile(function)
@@ -113,7 +144,8 @@ class Definitions:
     Merely restoring an instance attribute would leave stale bound references.
     """
 
-    def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None, roots=()):
+    def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None, roots=(),
+                 diff_coverage=False):
         from .packages import _pin
         self.site = plan.site
         self.variant = self.digest = plan.variant
@@ -122,6 +154,10 @@ class Definitions:
         self.bodies = []
         self.changes = {}
         self.probes = {}
+        self.diff = {}
+        if diff_coverage:
+            from .diff_coverage import MAX_SLOTS
+            budget = MAX_SLOTS
         self.pins = []
         self.sealed = self.installed = False
         owners = {}
@@ -140,8 +176,14 @@ class Definitions:
                     raise ValueError("incompatible method closure")
                 self.pins.append(_pin(code.co_filename, factory.source + "\n"))
                 self.changes[original] = (original.__code__, code)
-                self.probes[original] = _Probe(original, factory, inspect.ismethod(target.method),
-                                               device=not key.startswith("engine."))
+                bound, device = inspect.ismethod(target.method), not key.startswith("engine.")
+                if diff_coverage:
+                    probe = _DiffProbe(original, factory, bound, device=device, budget=budget)
+                    self.diff[probe.symbol] = probe
+                    budget -= len(probe.counts)
+                    self.probes[original] = probe
+                else:
+                    self.probes[original] = _Probe(original, factory, bound, device=device)
             elif self.changes[original][1] is not factory.code:
                 raise ValueError("conflicting edits to one definition")
             self.bodies.append(original)
@@ -228,6 +270,7 @@ class Definitions:
             self.observed.remove(fn)
         if self.joint:
             self.joint.seal()
+        self.diff.clear()
         self.sealed = True
         if not self._owned():
             raise RuntimeError("definition owner changed while removing probes")

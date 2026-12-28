@@ -2,7 +2,7 @@
 
 from .family import evidence_groups, local_targets
 
-MODES = ("phases",)
+MODES = ("phases", "diff")
 UNKNOWN = {"status": "UNKNOWN"}
 
 
