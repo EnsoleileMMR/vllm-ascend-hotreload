@@ -59,14 +59,13 @@ async def change(c, spec, undo, settings, out):
     workers = await ranks(c, "status")
     _healthy(c, workers)
     _graph_scope(c, workers)
-    shapes = workers[0]["graph"]["shapes"]
-    from .transaction import _check_shapes
-    _check_shapes(c, shapes, settings)
+    from .transaction import verification_plan
+    workload = verification_plan(c, workers[0]["graph"], settings)
     variant, rid = spec["variant"], out["request_id"]
     out["plan"] = plan(variant)
     started = time.perf_counter()
     try:
-        out["before"] = base = await verify(c, shapes)
+        out["before"] = base = await verify(c, workload)
     except Refused as exc:
         raise Uncertain("scheduler baseline failed") from exc
     expected = _golden(c, base, undo, out)
@@ -80,7 +79,7 @@ async def change(c, spec, undo, settings, out):
     installed = await switch(undo)
     try:
         started = time.perf_counter()
-        out["after"] = trial = await verify(c, shapes)
+        out["after"] = trial = await verify(c, workload)
         out["timings"]["verify"] = time.perf_counter() - started
         _require(_same(expected, trial), "scheduler probe changed outputs")
         out["scheduler"] = state = await sched(c)
@@ -94,7 +93,7 @@ async def change(c, spec, undo, settings, out):
         c.journal.record("abort", rid, owner="engine")
         try:
             await switch(True)
-            out["restored"] = await verify(c, shapes)
+            out["restored"] = await verify(c, workload)
             if not _same(expected, out["restored"]):
                 raise Uncertain("scheduler code restoration drift")
         except Refused as failure:

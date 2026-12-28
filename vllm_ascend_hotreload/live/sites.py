@@ -53,7 +53,7 @@ class Target:
                 # Never return an installation path. Only suggest a repository
                 # path when it also matches the running function's source file.
                 path = module.replace(".", "/") + ".py"
-                if hasattr(func, "__wrapped__") and module == "vllm_ascend.worker.v2.model_runner":
+                if hasattr(func, "__wrapped__"):
                     from ..managed.source import _definition
                     try:
                         func = _definition(method)

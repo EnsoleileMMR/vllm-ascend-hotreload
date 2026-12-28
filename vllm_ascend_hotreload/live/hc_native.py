@@ -41,11 +41,13 @@ def _materialize(abi, digest, payload):
     """Verify even resident images. Never unload code referenced by a graph."""
     if abi not in KINDS or not isinstance(payload, bytes) or len(payload) > _MAX_BYTES:
         raise ValueError("invalid HC native package")
-    module = load_image("rsi_hc", digest, payload, cache=_resident, limit=_MAX_IMAGES)
-    if (getattr(module, "abi", None) != 1 or getattr(module, "kind", None) != "hc_combine_final"
-            or getattr(module, "tile", None) != KINDS[abi] or not callable(getattr(module, "apply_into", None))):
-        raise ValueError("unexpected HC native ABI")
-    return module
+
+    def validate(module):
+        if (getattr(module, "abi", None) != 1 or getattr(module, "kind", None) != "hc_combine_final"
+                or getattr(module, "tile", None) != KINDS[abi] or not callable(getattr(module, "apply_into", None))):
+            raise ValueError("unexpected HC native ABI")
+
+    return load_image("rsi_hc", digest, payload, cache=_resident, limit=_MAX_IMAGES, validate=validate)
 
 
 def _resolve(site, variant, payload, abi):

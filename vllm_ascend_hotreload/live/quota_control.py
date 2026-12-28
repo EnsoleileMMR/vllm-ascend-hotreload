@@ -67,7 +67,7 @@ async def describe(c, spec):
     return classify("scheduler", "scheduler.kv_quota", "limits", in_model=False, graphs=False).to_dict()
 
 
-async def _check(c, shapes, limit):
+async def _check(c, workload, limit):
     from .transaction import verify, Uncertain
     capacity = await _call(c, "probe")
     if (capacity[FIELD] != limit or not capacity["disjoint"] or not capacity["overflow_rejected"]
@@ -76,7 +76,7 @@ async def _check(c, shapes, limit):
         raise Uncertain("inconsistent allocator capacity")
     await _call(c, "start")
     try:
-        summary = await verify(c, shapes, long_prefill=True)
+        summary = await verify(c, workload, long_prefill=True)
     finally:
         quota = await _call(c, "finish")
     metrics = quota["metrics"]
@@ -94,20 +94,19 @@ async def change(c, spec, undo, settings, out):
     before = await ranks(c, "status")
     _healthy(c, before)
     _graph_scope(c, before)
-    shapes = before[0]["graph"]["shapes"]
-    from .transaction import _check_shapes
-    _check_shapes(c, shapes, settings)
+    from .transaction import verification_plan
+    workload = verification_plan(c, before[0]["graph"], settings)
     original = await status(c)
     old = original[FIELD]
     target = original["physical_blocks"] - original["null_blocks"] if undo else spec["limits"][FIELD]
     if undo and old != spec["limits"][FIELD]:
         raise Uncertain("quota rollback target drift")
     out["plan"] = classify("scheduler", "scheduler.kv_quota", "limits", in_model=False, graphs=False).to_dict()
-    out["before"] = a = await _check(c, shapes, old)
+    out["before"] = a = await _check(c, workload, old)
     c.journal.record("quota_trial", out["request_id"], old=old, target=target)
     await _call(c, "set", previous=old, limit=target)
     try:
-        out["after"] = b = await _check(c, shapes, target)
+        out["after"] = b = await _check(c, workload, target)
         _require(_same(a, b) and (not undo or _same(c.quota_reference, b)), "KV quota affects accuracy")
     except Refused as exc:
         if undo:
@@ -115,7 +114,7 @@ async def change(c, spec, undo, settings, out):
         c.journal.record("quota_abort", out["request_id"], old=old)
         await _call(c, "set", previous=target, limit=old)
         try:
-            out["restored"] = await _check(c, shapes, old)
+            out["restored"] = await _check(c, workload, old)
         except Refused as reason:
             raise Uncertain("cannot verify KV restoration") from reason
         if not _same(a, out["restored"]):

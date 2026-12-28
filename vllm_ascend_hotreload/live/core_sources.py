@@ -1,5 +1,4 @@
 """Use the shared function transaction on live EngineCore scheduler objects."""
-from dataclasses import replace
 from types import SimpleNamespace
 
 from . import packages
@@ -44,8 +43,7 @@ class SchedulerOwner(Participant):
         if resolved is not None:
             resolved.update(live)
         plan = classify("python", spec["site"], spec["variant"], in_model=False, graphs=False)
-        return replace(plan, targets=targets, actions=("drain", "swap_definition", "verify_outputs",
-                                                       "remove_probes_and_reverify", "commit"))
+        return plan.definitions(targets, live, engine=True)
 
 
 def run(core, state, payload, drained):

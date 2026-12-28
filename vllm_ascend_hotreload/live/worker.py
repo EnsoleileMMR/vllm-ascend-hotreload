@@ -44,13 +44,13 @@ def _resources(runner):
 
 def _memory():
     import torch
-    from .extensions import _RESIDENT
+    from .extensions import residency
     status = Path("/proc/self/status").read_text()
     rss = int(status.split("VmRSS:")[1].split()[0])
     return {"rss_kb": rss, "fds": len(os.listdir("/proc/self/fd")),
             "rss_anon_kb": int(status.split("RssAnon:")[1].split()[0]) if "RssAnon:" in status else None,
             "resident_sources": len(packages._sources),
-            "resident_extensions": len(_RESIDENT),
+            **residency(),
             "allocated": torch.npu.memory_allocated(), "reserved": torch.npu.memory_reserved(),
             "peak": torch.npu.max_memory_allocated()}
 
@@ -151,7 +151,7 @@ class Participant:
         dispatched = False
         if "targets" in spec:
             validate_family(spec)
-            if not self.managed or self.graphs.breakable:
+            if not self.managed or (self.graphs.breakable and not site.startswith("definitions.")):
                 raise ValueError("model group requires managed eager execution or full graphs")
             targets = tuple(spec["targets"])
             if site.startswith("definitions."):
@@ -190,39 +190,24 @@ class Participant:
             if kind == "native" and (grant.abi == "extension-v1" or
                                      (grant.abi in hc_native.KINDS) != (site == hc_native.SITE)):
                 raise ValueError("wrong approved native ABI for site")
+        if in_model:
+            self.graphs.inventory.require_known_scope()
         result = classify(kind, site, variant, in_model=in_model, graphs=self.graphs.plan,
                           compiled=self.compiled, dispatched=dispatched)
         if targets:
-            result = replace(result, targets=targets)
-            if site.startswith("definitions."):
-                actions = ["swap_definition" if a == "bind_method" else a for a in result.actions]
-                if bundle:
-                    actions.insert(actions.index("swap_definition"), "link_revision")
-                    levels = ["L0"]
-                    if any(m["views"] for m in bundle.get("private_methods", {}).values()):
-                        actions.insert(actions.index("link_revision"), "checkpoint_cpu_mirrors")
-                    if bundle["jit"]:
-                        actions.insert(actions.index("swap_definition"), "rebuild_changed_jit")
-                        levels.append("L1")
-                    if bundle.get("artifacts"):
-                        actions.insert(actions.index("link_revision"), "load_extensions")
-                        levels.append("L3")
-                    if result.recapture:
-                        levels.append("L2")
-                    result = replace(result, levels=tuple(levels))
-                actions.insert(actions.index("commit"), "remove_probes_and_reverify")
-                graph_targets = tuple(key for key in targets if result.recapture and key in live and live[key].in_model)
-                result = replace(result, actions=tuple(actions), capture_targets=graph_targets)
+            result = (result.definitions(targets, live, bundle) if site.startswith("definitions.")
+                      else replace(result, targets=targets))
         if self.managed and self.active is not None:
             existing = [self.active_plan, *(plan for _, plan, _, _ in self.layers)]
             occupied = {key for plan in existing for key in (plan.targets or (plan.site,))}
             if isinstance(self.active, Definitions):
                 if (not site.startswith("definitions.") or not occupied.issubset(targets)
-                        or self.active_plan.recapture or len(site.split(".")) != 3):
+                        or len(site.split(".")) != 3
+                        or not set(self.active_plan.capture_targets).issubset(result.capture_targets)):
                     raise ValueError("incomplete or incompatible definition successor")
             elif occupied.intersection(targets or (site,)):
                 raise ValueError("site already published, undo it before replacing it")
-            if result.recapture:
+            elif result.recapture:
                 raise ValueError("overlapping graph ownership requires a joint recapture plan")
             if len(self.layers) >= 15:
                 raise ValueError("per-worker publication budget reached")
@@ -232,10 +217,13 @@ class Participant:
                 self.graphs.rendezvous()
             if not callable(getattr(torch.npu, "is_current_stream_capturing", None)):
                 raise ValueError("missing on-stream recording detection")
-            if not self.graphs.breakable and not callable(getattr(self.graphs.manager, "_capture_stream", None)):
-                raise ValueError("missing per-bucket recording hook")
-        if result.recapture and self.graphs.rebuilds + 2 > self.graph_limit:
-            raise ValueError("no remaining graph budget for a trial and its restoration")
+            self.graphs.prepare_recapture()
+            # Reserve one undo for every retained graph generation, as well as
+            # installation and undo of this candidate.
+            reserved = sum(p.recapture for _, p, _, _ in self.layers)
+            reserved += int(bool(self.active_plan and self.active_plan.recapture))
+            if self.graphs.rebuilds + reserved + 2 > self.graph_limit:
+                raise ValueError("no remaining graph budget for a trial and its restoration")
         if result.recapture and self.graphs.plan and os.getenv("TASK_QUEUE_ENABLE") != "0":
             raise ValueError("live graph rebuild requires TASK_QUEUE_ENABLE=0")
         if self.rss_limit_kb and _memory()["rss_kb"] >= self.rss_limit_kb:
@@ -246,7 +234,8 @@ class Participant:
         if plan.targets:
             patch = packages.build_family(plan, resolved or discover(self.runner),
                                           prior=self.active.joint if isinstance(self.active, Definitions) else None,
-                                          standby=self._jit_standby if self.managed else None)
+                                          standby=self._jit_standby if self.managed else None,
+                                          roots=(self.worker, self.runner) if self.role == "worker" else ())
             if isinstance(self.active, Definitions) and not patch.covers(self.active):
                 raise ValueError("wrong predecessor code")
             return patch
@@ -300,11 +289,23 @@ class Participant:
             self.graphs.recapture()
         self.recordings = counts
         self.capture_hits = candidate.calls - hits if candidate else 0
-        if candidate is not None and not self.graphs.breakable:
-            shapes = {str(desc.num_tokens) for desc in self.graphs.plan}
+        if candidate is not None:
+            shapes = self.graphs.labels
             if (not counts or set(counts) != shapes or any(v <= 0 for v in counts.values())
                     or sum(counts.values()) > self.capture_hits):
                 raise ValueError("missing on-stream recording evidence after rebuild")
+
+    def _restore_graph(self):
+        """Rebuild from the actual sealed parent. Never reuse its old capture receipt."""
+        if isinstance(self.active, Definitions):
+            if not self.active.capture_members:
+                self.capture_hits, self.recordings = 0, None
+                self.graphs.recapture()
+                return
+            with self.active.observe_recovery():
+                self._recapture()
+        else:
+            self._recapture()
 
     def run(self, action, data):
         if action in ("rebuild", "abort"):
@@ -399,7 +400,10 @@ class Participant:
             self.stage = "building"
             self.capture_hits, self.recordings = 0, None
             if self.plan.recapture:
-                self._recapture()
+                if self.pending is None:
+                    self._restore_graph()
+                else:
+                    self._recapture()
             self.stage = "built"
             return self.status()
         if action == "seal" and self.stage == "built" and isinstance(self.pending, Definitions):
@@ -413,7 +417,9 @@ class Participant:
                         and self.before.sealed and self.before.joint):
                     self.before.joint.retire_trial()
                 if self.layers:
-                    previous, self.active_plan, self.capture_hits, self.recordings = self.layers.pop()
+                    previous, self.active_plan, old_hits, old_records = self.layers.pop()
+                    if not self.plan.recapture:
+                        self.capture_hits, self.recordings = old_hits, old_records
                     if previous is not self.active:
                         raise RuntimeError("publication lineage mismatch")
                 else:
@@ -444,11 +450,7 @@ class Participant:
             self.recordings = self.old_recordings
             if data.get("building") and self.plan.recapture:
                 # A restored candidate needs fresh evidence from the new graph.
-                if isinstance(self.active, Definitions):
-                    with self.active.observe_recovery():
-                        self._recapture()
-                else:
-                    self._recapture()
+                self._restore_graph()
         else:
             raise RuntimeError("action out of order")
         self.tx = self.before = self.pending = self.plan = None

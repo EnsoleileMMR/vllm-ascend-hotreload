@@ -180,6 +180,7 @@ def reference(c, workers, prior, desired, answers):
         "model": _hash(json.loads(hf.to_json_string(use_diff=False)) if hf else None),
         "dtype": str(getattr(model, "dtype", None)), "max_model_len": model.max_model_len,
         "tp": c.tp, "shapes": workers[0]["graph"]["shapes"],
+        **({"descriptors": workers[0]["graph"]["descriptors"]} if workers[0]["graph"].get("descriptors") else {}),
         "async_scheduling": getattr(getattr(cfg, "scheduler_config", None), "async_scheduling", None),
         "versions": {k: _version(k) for k in ("vllm", "vllm-ascend", "torch", "torch-npu")},
         "prior": prior, "desired": desired, "output": answers["output"],

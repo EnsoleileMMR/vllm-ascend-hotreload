@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .checkout import PACKAGES, _locate
 from .planner import Rejected, digest
-from .source import analyze_all
+from .source import analyze_all, conditional_jit
 
 
 @dataclass(frozen=True)
@@ -180,6 +180,7 @@ _STEP = {"execute_model", "sample_tokens", "sample", "step", "process_inputs", "
 def _methods(tree):
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
     result = {n.name: n for n in tree.body if isinstance(n, functions)}
+    result.update({fn.name: fn for node in tree.body if conditional_jit(node) for fn in node.body})
     result.update({cls.name + "." + method.name: method for cls in tree.body if isinstance(cls, ast.ClassDef)
                    for method in cls.body if isinstance(method, functions)})
     return result
@@ -191,6 +192,9 @@ def _eager_expressions(nodes):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             yield from node.decorator_list
             yield node.args
+        elif conditional_jit(node):
+            yield node.test
+            yield from _eager_expressions(node.body)
         elif isinstance(node, ast.ClassDef):
             yield from node.decorator_list
             yield from node.bases
@@ -278,9 +282,21 @@ def _state_writes(node):
             expr = expr.value
         return isinstance(expr, ast.Name) and expr.id in ("self", "cls")
 
+    # SchedulerOutput is produced afresh for this step. Compare the field and
+    # operator, while allowing changes to the value computed for this batch.
+    outputs = {a.arg for a in (*node.args.args, *node.args.kwonlyargs)
+               if isinstance(a.annotation, ast.Name) and a.annotation.id == "SchedulerOutput"}
+    outputs.difference_update(n.id for n in ast.walk(node) if isinstance(n, ast.Name)
+                              and isinstance(n.ctx, (ast.Store, ast.Del)))
     result = []
-    for part in ast.walk(node):
+    # ast.walk is breadth first. Wrapping an unchanged write in an if block
+    # must not reorder it relative to the next write in the source.
+    for part in sorted(ast.walk(node), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0))):
         if isinstance(part, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            if (isinstance(part, ast.AugAssign) and isinstance(part.target, ast.Attribute)
+                    and isinstance(part.target.value, ast.Name) and part.target.value.id in outputs):
+                result.append((ast.dump(part.target), ast.dump(part.op)))
+                continue
             if any(isinstance(x, (ast.Attribute, ast.Subscript)) and isinstance(x.ctx, (ast.Store, ast.Del))
                    and (isinstance(x, ast.Attribute) or rooted(x))
                    for x in ast.walk(part)):
@@ -304,6 +320,21 @@ def _blocker(f, exc):
                              and ast.dump(before[k]) != ast.dump(after[k])]
         report["symbols"].sort()
     return report
+
+
+def _optional_profile(key, path, before, after, graphs):
+    """Prove that removing one unchanged optional edge cuts *all* capture paths."""
+    if len(path) < 2 or not path[0].endswith(".capture_model"):
+        return False
+    start, profile = path[:2]
+    if (profile != start.rpartition(".")[0] + ".profile_adaptive_verification"
+            or start not in before or start not in after or ast.dump(before[start]) != ast.dump(after[start])):
+        return False
+    for edges in graphs:
+        reduced = {**edges, start: [n for n in edges.get(start, ()) if n != profile]}
+        if key in call_paths(reduced, _GRAPH):
+            return False
+    return True
 
 
 def analyze(snapshot, *, allow_triton=False):
@@ -349,6 +380,8 @@ def analyze(snapshot, *, allow_triton=False):
                 blockers.append({**item, "code": "PERSISTENT_WRITE"})
             else:
                 dependencies = {kind: paths[key] for kind, paths in impact.items() if key in paths}
+                if _optional_profile(key, dependencies.get("graph", []), before, after, (original, edited)):
+                    dependencies["optional_profile"] = dependencies["graph"][0]
                 edits.append((edit, {**f.manifest(), "dependencies": dependencies}))
     if len(edits) > 8:
         blockers.append({"code": "TOO_MANY_DEFINITIONS"})

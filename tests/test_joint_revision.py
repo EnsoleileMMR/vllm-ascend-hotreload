@@ -140,8 +140,8 @@ class Revision(unittest.TestCase):
         self.current = {**proposal, "runtime": plan.to_dict(), "base_revision": 0}
         return packages.build_family(plan, self.sites, standby=standby, prior=prior.joint if prior else None)
 
-    def extension(self, *, inputs=None):
-        self.install("class Layer:\n    def forward(self, x):\n        return x[0]\n")
+    def extension(self, *, inputs=None, before=None):
+        self.install(before or "class Layer:\n    def forward(self, x):\n        return x[0]\n")
         folder = self.repo / "hr-ops"
         folder.mkdir()
         root = self.repo.parent / "private"
@@ -334,6 +334,29 @@ class Revision(unittest.TestCase):
         self.assertNotIn(new.__name__, sys.modules)
         self.assertFalse(hasattr(self.module, "launch"))
 
+    def test_successor_grows_helper_set_and_undo_restores_only_its_delta(self):
+        self.install(BASE)
+        first = self.build(FUSED)
+        first.install()
+        self.assertEqual(self.alias([3]), 8)
+        first.seal()
+        saved = self.module.fused
+        successor = FUSED.replace("def launch(x):", "def bias():\n    return 3\n\ndef launch(x):")
+        successor = successor.replace("](x, 1)", "](x, bias())")
+        second = self.build(successor, prior=first)
+        self.assertEqual(self.source["parent_joint"]["helpers"], [NAME + ".launch"])
+        second.install()
+        self.assertEqual(self.alias([3]), 12)
+        second.seal()
+        self.assertTrue(second.covers(first))
+        second.restore()
+        self.assertTrue(first._owned())
+        self.assertNotIn("bias", vars(self.module))
+        self.assertIs(self.module.fused, saved)
+        self.assertEqual(self.alias([3]), 8)
+        first.restore()
+        self.assertNotIn("fused", vars(self.module))
+
     def test_changed_tile_follows_retained_version_and_lost_binding_is_refused(self):
         before = BASE.replace("import triton", "import triton\n_BLOCK = 64")
         before = before.replace("first(x):", "first(x, BLOCK):").replace("first[(1,)](x)", "first[(1,)](x, BLOCK=_BLOCK)")
@@ -396,6 +419,74 @@ class Revision(unittest.TestCase):
             self.assertFalse(trial(changed)[1])
         self.assertEqual(len(standby), 4)
         self.assertFalse(trial(FUSED)[1])
+
+    def test_triton_to_reviewed_extension_keeps_the_same_call_name(self):
+        before = """import triton
+@triton.jit
+def launch(x):
+    x[0] += 1
+class Layer:
+    def forward(self, x):
+        launch[(1,)](x)
+        return x[0]
+"""
+        target = "import triton\n" + self.extension(before=before)
+        original = self.module.launch
+        with patch("vllm_ascend_hotreload.live.extensions.prepare", return_value=abs):
+            rev = self.build(target)
+        self.assertTrue(rev.joint.recipe["jit"])
+        self.assertEqual(self.source["changes"][-1]["previous_kind"], "triton")
+        rev.install()
+        self.assertEqual(self.alias([-3]), 3)
+        self.assertEqual(rev.joint.stats()["native"], {NAME + ".launch": self.digest})
+        rev.seal()
+        self.assertIs(self.module.launch, abs)
+        rev.restore()
+        self.assertIs(self.module.launch, original)
+        self.assertEqual(self.alias([-3]), -2)
+
+    def test_same_name_python_to_triton_and_back(self):
+        before = """import triton
+def compute(x):
+    return x[0] + 1
+class Layer:
+    def forward(self, x):
+        return compute(x)
+"""
+        after = """import triton
+@triton.jit
+def compute(x):
+    x[0] += 2
+class Layer:
+    def forward(self, x):
+        compute[(1,)](x)
+        return x[0]
+"""
+        self.install(before)
+        original = self.module.compute
+        rev = self.build(after)
+        rev.install()
+        self.assertEqual(self.alias([3]), 5)
+        self.assertEqual(rev.joint.stats()["launches"], {NAME + ".compute": 1})
+        rev.seal()
+        rev.restore()
+        self.assertIs(self.module.compute, original)
+        self.assertEqual(self.alias([3]), 4)
+
+    def test_existing_import_can_be_replaced_locally_by_a_kernel(self):
+        before = ("import triton\nfrom vllm_ascend.provider import compute\n"
+                  "class Layer:\n    def forward(self, x):\n        return compute(x)\n")
+        self.install(before, {"vllm_ascend/provider.py": "def compute(x): return x[0] + 3\n"})
+        provider = sys.modules["vllm_ascend.provider"]
+        original = self.module.compute
+        rev = self.build("import triton\n@triton.jit\ndef compute(x):\n    x[0] += 4\n"
+                         "class Layer:\n    def forward(self, x):\n        compute[(1,)](x)\n        return x[0]\n")
+        rev.install()
+        self.assertIs(provider.compute, original)
+        self.assertEqual(self.alias([1]), 5)
+        rev.seal()
+        rev.restore()
+        self.assertIs(self.module.compute, original)
 
     def test_fuse_then_split_unregistered_kernels(self):
         self.install(BASE)
@@ -485,6 +576,21 @@ class Revision(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale launch constant"):
             self.build(update)
 
+    def test_runtime_constants_update_only_their_module_slots(self):
+        before = ("SCALE = 0.5\nENABLED = False\nclass Layer:\n"
+                  "    def forward(self, x):\n        return x * SCALE if ENABLED else x\n")
+        self.install(before)
+        target = before.replace("0.5", "1.5").replace("False", "True")
+        rev = self.build(target)
+        self.assertFalse(rev.joint.recipe["jit"])
+        rev.install()
+        self.assertEqual(self.alias(4), 6)
+        rev.seal()
+        rev.restore()
+        self.assertEqual(self.alias(4), 4)
+        self.assertIs(self.module.ENABLED, False)
+        self.assertEqual(self.module.SCALE, 0.5)
+
     def test_changing_non_launch_global_needs_a_different_update(self):
         before = BASE.replace("import triton", "import triton\n_SIZE = 128").replace("x[0] += 1", "x[0] += _SIZE")
         self.install(before)
@@ -507,6 +613,185 @@ class Revision(unittest.TestCase):
         self.assertNotIn("fused_ops", vars(sys.modules["vllm_ascend"]))
         self.assertNotIn("launch", vars(self.module))
         self.assertEqual(self.alias([3]), 8)
+
+    def test_private_kernel_globals_keep_inline_dependencies_without_pinning_module_state(self):
+        import weakref
+
+        before = BASE.replace("    x[0] *= 2", "    first(x)\n    x[0] *= 2")
+        self.install(before)
+        self.module.unrelated = Kernel(None)
+        old = weakref.ref(self.module.unrelated)
+        rev = self.build(before.replace("+= 1", "+= 3"))
+        rev.install()
+        del self.module.unrelated
+        self.assertIsNone(old())
+        self.assertIs(self.module.second.fn.__globals__["first"], self.module.first)
+        self.assertEqual(self.alias([1]), 14)
+        rev.seal()
+        self.assertIn(NAME + ".second", joint.consumers([NAME + ".first"]))
+        rev.restore()
+        self.assertEqual(self.alias([1]), 6)
+
+    def test_registry_warmup_and_late_aliases_follow_the_kernel(self):
+        self.install(BASE)
+        old = self.module.first
+        cache = {"specialization": (object(), (2, 4))}
+        warm = SimpleNamespace(kernel=old, _kernel_arg_names=("before",), _compiled_cache=cache)
+        registry = self.module.REGISTRY = {"list": [old], "warmup": (warm,), "tuple": (old,)}
+        self.layer.cache = registry["tuple"]
+        rev = self.build(BASE.replace("+= 1", "+= 7"))
+        self.layer.between_prepare_and_install = [old]
+        self.assertIs(warm.kernel, old)
+        rev.install()
+        current = self.module.first
+        self.assertIsNot(current, old)
+        self.assertIs(warm.kernel, current)
+        self.assertIsNot(warm._compiled_cache, cache)
+        self.assertEqual(warm._compiled_cache, {})
+        self.assertEqual(rev.joint.stats()["invalidated_caches"], 1)
+        warm._compiled_cache["trial"] = (object(), (4, 8))
+        self.assertIs(self.layer.between_prepare_and_install[0], current)
+        self.assertEqual(warm._kernel_arg_names, ("x",))
+        self.assertIs(registry["list"][0], current)
+        self.assertIs(registry["tuple"], self.layer.cache)
+        self.assertIs(self.layer.cache[0], current)
+        self.assertEqual(self.alias([3]), 20)
+        rev.seal()
+        self.layer.late = [current]
+        rev.restore()
+        self.assertIs(warm.kernel, old)
+        self.assertIs(warm._compiled_cache, cache)
+        self.assertEqual(set(cache), {"specialization"})
+        self.assertIs(self.layer.between_prepare_and_install[0], old)
+        self.assertEqual(warm._kernel_arg_names, ("before",))
+        self.assertIs(self.layer.cache[0], old)
+        self.assertIs(registry["list"][0], old)
+        self.assertIs(self.layer.late[0], old)
+        self.assertEqual(self.alias([3]), 8)
+
+    def test_registered_class_kernel_and_cached_arguments_are_restored(self):
+        before = """import triton
+def kernel_launcher(fn):
+    return fn
+@triton.jit
+def first(x):
+    x[0] += 1
+class Warmup:
+    kernel = first
+    @kernel_launcher
+    def __call__(self, x):
+        self.kernel[(1,)](x)
+REGISTERED = Warmup()
+class Layer:
+    def forward(self, x):
+        REGISTERED(x)
+        return x[0]
+"""
+        self.install(before)
+        owner = self.module.REGISTERED
+        owner._kernel_arg_names = ("previous",)
+        base = owner.kernel
+        rev = self.build(before.replace("+= 1", "+= 4"))
+        rev.install()
+        self.assertEqual(self.alias([2]), 6)
+        self.assertIs(owner.kernel, self.module.first)
+        self.assertEqual(owner._kernel_arg_names, ("x",))
+        self.assertEqual(rev.joint.launches[NAME + ".first"], 1)
+        rev.seal()
+        rev.restore()
+        self.assertIs(owner.kernel, base)
+        self.assertEqual(owner._kernel_arg_names, ("previous",))
+
+    def test_cross_file_constructor_warmup_reuses_live_owner_without_reinitialization(self):
+        kernel = """import triton
+@triton.jit
+def increment(x):
+    x[0] += 1
+"""
+        launcher = """from vllm_ascend.shared import increment
+class Warm:
+    def __init__(self, kernel):
+        self.kernel = kernel
+    def __call__(self, x):
+        return self.kernel[(1,)](x)
+RUN = Warm(increment)
+class Layer:
+    def forward(self, x):
+        RUN(x)
+        return x[0]
+"""
+        path = "vllm_ascend/shared.py"
+        self.install(launcher, {path: kernel})
+        consumer = self.module.RUN
+        previous = consumer.kernel
+        self.assertIn(NAME + ".increment", joint.consumers(["vllm_ascend.shared.increment"]))
+        (self.repo / path).write_text(kernel.replace("+= 1", "+= 5"), encoding="utf8")
+        rev = self.build(launcher)
+        rev.install()
+        self.assertIs(self.module.RUN, consumer)
+        self.assertIs(consumer.kernel, sys.modules["vllm_ascend.shared"].increment)
+        self.assertIsNot(consumer.kernel, previous)
+        self.assertEqual(self.alias([2]), 7)
+        rev.seal()
+        rev.restore()
+        self.assertIs(consumer.kernel, previous)
+        self.assertEqual(self.alias([2]), 3)
+
+    def test_warmup_constructor_that_consumes_kernel_still_requires_initialization(self):
+        before = """import triton
+@triton.jit
+def inc(x):
+    x[0] += 1
+class Warm:
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.compiled = kernel.fn.__name__
+    def __call__(self, x):
+        self.kernel[(1,)](x)
+RUN = Warm(inc)
+class Layer:
+    def forward(self, x):
+        RUN(x)
+        return x[0]
+"""
+        self.install(before)
+        with self.assertRaises(restart.NeedsRebuild):
+            self.plan(before.replace("+= 1", "+= 2"))
+
+    def test_enabled_conditional_kernel_does_not_reexecute_the_gate(self):
+        before = """import triton
+_HAS_TRITON = True
+if _HAS_TRITON:
+    @triton.jit
+    def first(x):
+        x[0] += 1
+class Layer:
+    def forward(self, x):
+        first[(1,)](x)
+        return x[0]
+"""
+        self.install(before)
+        rev = self.build(before.replace("+= 1", "+= 2"))
+        rev.install()
+        self.assertEqual(self.alias([3]), 5)
+        rev.seal()
+        rev.restore()
+        self.assertEqual(self.alias([3]), 4)
+
+    def test_new_module_escape_is_detected_before_restoring_the_entry(self):
+        self.install(BASE)
+        source, layer = FUSED.split("class Layer:")
+        (self.repo / "vllm_ascend" / "fused_ops.py").write_bytes(source.encode())
+        rev = self.build("from vllm_ascend.fused_ops import launch\nclass Layer:" + layer)
+        rev.install()
+        rev.seal()
+        self.module.other_cache = [sys.modules["vllm_ascend.fused_ops"].fused]
+        with self.assertRaisesRegex(RuntimeError, "no previous implementation"):
+            rev.restore()
+        self.assertTrue(rev.stats()["current"])
+        self.module.other_cache.clear()
+        rev.restore()
+        self.assertNotIn("vllm_ascend.fused_ops", sys.modules)
 
     def test_graph_needs_real_launch_in_each_bucket(self):
         self.install(BASE)
@@ -678,6 +963,28 @@ class Revision(unittest.TestCase):
             for extra in ("tmp = self.other\n        tmp[0] = 0", "counts.fill(0)", "counts[:] += 1"):
                 with self.subTest(extra=extra), self.assertRaises(restart.NeedsRebuild):
                     self.plan(target.replace("counts[:len(batch)]", extra + "\n        counts[:len(batch)]"))
+
+    def test_new_method_keeps_class_scope_after_removing_observers(self):
+        before = """class Parent:
+    def offset(self):
+        return 2
+class Layer(Parent):
+    __increment = 3
+    def forward(self, x):
+        return x
+"""
+        self.install(before)
+        after = before.replace("return x", """return self.compute(x)
+    def compute(self, x):
+        return x + self.__increment + super().offset()""")
+        rev = self.build(after)
+        rev.install()
+        self.assertEqual(self.alias(1), 6)
+        rev.seal()
+        self.assertEqual(self.alias(1), 6)
+        rev.restore()
+        self.assertEqual(self.alias(1), 1)
+        self.assertFalse(hasattr(self.layer, "compute"))
 
     def test_modified_signature_and_cached_helper_update_together(self):
         before = """def add(x, offset=1):

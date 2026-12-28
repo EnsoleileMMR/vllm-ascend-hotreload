@@ -5,9 +5,8 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import tempfile
-import threading
 
+from .extensions import _TENSORS as _resident, _load_checked
 from .sites import Binding
 
 KINDS = {"copy": (1, 1024), "copy_small": (1, 256), "add": (2, 512)}
@@ -49,8 +48,6 @@ def resolve(name):
 # dlclose is unsafe while device programs may hold addresses. Bound process
 # lifetime residency by rejecting new images instead of evicting live modules.
 _MAX_IMAGES = 16
-_resident = {}
-_loading = threading.RLock()
 
 
 def _check_abi(mod, name):
@@ -64,28 +61,8 @@ def materialize(name, key, data):
         raise ValueError("unknown native ABI")
     if not isinstance(data, bytes) or len(data) > 64 * 1024**2 or hashlib.sha256(data).hexdigest() != key:
         raise ValueError("native package digest mismatch")
-    with _loading:
-        if key in _resident:
-            mod = _resident[key]
-            if mod is None:
-                raise ValueError("native image failed or is still loading, recycle Worker")
-            _check_abi(mod, name)
-            return mod
-        if len(_resident) >= _MAX_IMAGES:
-            raise ValueError("native residency budget reached, recycle Worker")
-        from vllm_ascend_hotreload.artifacts import load
-
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "rsi_tensor.so"
-            path.write_bytes(data)
-            # Import, ABI and probe failures can all leave process-resident code.
-            # Reserve once per image before dlopen and never retry a failed one.
-            _resident[key] = None
-            mod = load("live_" + key + ".rsi_tensor", path)
-        _check_abi(mod, name)
-        _probe(mod)
-        _resident[key] = mod
-        return mod
+    return _load_checked("rsi_tensor", key, data, _resident, _MAX_IMAGES,
+                         validate=lambda mod: _check_abi(mod, name), probe=_probe)
 
 
 def _probe(mod):

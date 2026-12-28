@@ -159,8 +159,6 @@ def diff(desired, state):
     if "kv_allocatable_blocks" in updates:
         changes.append({"kind": "scheduler", "limits": {"kv_allocatable_blocks": updates.pop("kv_allocatable_blocks")}})
     if updates:
-        valid("long_prefill_token_threshold" not in updates or len(updates) == 1,
-              "the long-prefill threshold needs an independent scheduler transition")
         changes.append({"kind": "scheduler", "limits": updates})
     valid(len(changes) <= 8, "at most eight transitions per revision")
     if not changes:

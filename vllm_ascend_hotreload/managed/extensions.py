@@ -66,7 +66,7 @@ def manifests(snapshot):
 
 
 def bind(snapshot, modules, imports, reached):
-    """Associate each trusted image with new direct calls, including imported aliases."""
+    """Bind an added or redirected import to a verified direct native call."""
     images = manifests(snapshot)
     bound = {}
     if not images:
@@ -76,7 +76,7 @@ def bind(snapshot, modules, imports, reached):
             if name not in images:
                 continue
             symbol = module.name + "." + key
-            if imports.get(symbol) != "add" or symbol not in reached or images[name]["entry"] != entry:
+            if imports.get(symbol) not in ("add", "modify") or symbol not in reached or images[name]["entry"] != entry:
                 raise Rejected("UNRESOLVED_NATIVE_IMPORT", symbol)
             direct = {child.func for fn in module.defs.values() for child in ast.walk(fn)
                       if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == key}

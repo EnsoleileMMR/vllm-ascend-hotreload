@@ -5,13 +5,14 @@ entry points become live receivers. Everything they need is signed together.
 """
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.util import resolve_name
+import math
 
 from .planner import Rejected
 from .restart import (NeedsRebuild, _GRAPH, _STARTUP, _STEP, _methods,
                       _startup_edges, _state_writes, call_paths)
-from .source import _definition_edit, _tree_hash, _validate_method, dispatch_declarations, plain_jit
+from .source import _definition_edit, _tree_hash, _validate_method, conditional_jit, dispatch_declarations, joint_jit
 
 
 @dataclass
@@ -23,6 +24,84 @@ class Module:
     skeleton: list
     future: bool
     constants: dict
+    warmup: dict = field(default_factory=dict)
+    aliases: dict = field(default_factory=dict)
+
+
+def _warmup_classes(tree):
+    """Locate the kernel input of simple launch wrappers without running them."""
+    result = {}
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        methods = {s.name: s for s in cls.body if isinstance(s, ast.FunctionDef)}
+        launch = methods.get("__call__")
+        if launch is None:
+            continue
+        if not (any(isinstance(d, ast.Name) and d.id == "kernel_launcher" for d in launch.decorator_list)
+                or any(isinstance(s, ast.Subscript) and ast.unparse(s.value) == "self.kernel"
+                       or isinstance(s, ast.Call) and ast.unparse(s.func) == "self.launch"
+                       for s in ast.walk(launch))):
+            continue
+        slots = [s.value for s in cls.body if isinstance(s, ast.Assign) and len(s.targets) == 1
+                 and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "kernel"
+                 and isinstance(s.value, ast.Name)]
+        init = methods.get("__init__")
+        if len(slots) == 1 and init is None:
+            result[cls.name] = slots[0]
+        elif not slots and init is not None and len(init.args.args) >= 2:
+            # Some warmup owners receive a JITFunction as the first argument.
+            # Only accept a plain store. A constructor computing derived state
+            # from the kernel must still go through initialization analysis.
+            arg = init.args.args[1].arg
+            uses = [node for node in ast.walk(init) if isinstance(node, ast.Name) and node.id == arg]
+            if (len(uses) == 1 and any(isinstance(s, ast.Assign) and len(s.targets) == 1
+                                       and ast.unparse(s.targets[0]) == "self.kernel" and s.value is uses[0]
+                                       for s in init.body)
+                    and not any(isinstance(s, ast.Attribute) and s.attr == "kernel"
+                                and isinstance(s.ctx, ast.Load) for s in ast.walk(init))):
+                result[cls.name] = None
+    return result
+
+
+def _constructors(tree):
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
+            continue
+        values = stmt.value.elts if isinstance(stmt.value, (ast.List, ast.Tuple)) else [stmt.value]
+        for call in values:
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                yield stmt.targets[0].id if call is stmt.value else None, call
+
+
+def warmup_sources(mod, kernels):
+    """Read a constructor's source only if it stores an affected kernel."""
+    for _, call in _constructors(mod.tree):
+        if call.func.id not in mod.imports or not call.args or not isinstance(call.args[0], ast.Name):
+            continue
+        name = call.args[0].id
+        parent, field = mod.imports.get(name, (mod.name, name))
+        if field and parent + "." + field in kernels:
+            yield mod.imports[call.func.id][0]
+
+
+def _warmup_owners(tree, classes):
+    """Distinguish stored references from calls, including fixed warmup tuples."""
+    owners, saved = {}, set()
+    for name, call in _constructors(tree):
+        if call.func.id not in classes:
+            continue
+        slot = classes[call.func.id]
+        if slot is None:
+            if not call.args or not isinstance(call.args[0], ast.Name):
+                continue
+            slot = call.args[0]
+        elif call.args or call.keywords:
+            continue
+        saved.add(slot)
+        if name:
+            owners[name] = slot.id
+    return owners, saved
 
 
 def _tile(expr):
@@ -34,6 +113,52 @@ def _tile(expr):
         if a and b and a * b < 2**31:
             return a * b
     return None
+
+
+def _scalar(expr):
+    tile = _tile(expr)
+    if tile is not None:
+        return tile
+    if not isinstance(expr, (ast.Constant, ast.UnaryOp)):
+        return None
+    try:
+        value = ast.literal_eval(expr)
+    except (ValueError, TypeError):
+        return None
+    if (type(value) is bool or type(value) is int and abs(value) < 2**63
+            or type(value) is float and math.isfinite(value)):
+        return value
+
+
+def _constant_uses(module, key):
+    """Separate ordinary LOAD_GLOBAL reads from specialization/launch parameters."""
+    reads = set()
+    writes = 0
+    for node in ast.walk(module.tree):
+        if isinstance(node, ast.Name) and node.id == key:
+            if isinstance(node.ctx, ast.Load):
+                reads.add(node)
+            else:
+                writes += 1
+        if isinstance(node, ast.arg) and node.arg == key:
+            raise Rejected("CONSTANT_DEPENDENCY", "shadowed runtime constant " + key)
+    if writes != 1 or not reads:
+        raise Rejected("CONSTANT_DEPENDENCY", "ambiguous or unused runtime constant " + key)
+    for fn in module.defs.values():
+        body = {node for stmt in fn.body for node in ast.walk(stmt)}
+        if not reads.intersection(body):
+            continue
+        if joint_jit(fn) or any(isinstance(n, ast.Call) and (
+                isinstance(n.func, ast.Subscript) or isinstance(n.func, ast.Attribute) and
+                (n.func.attr == "run" or isinstance(n.func.value, ast.Name) and n.func.value.id == "triton"))
+                for n in body):
+            if type(module.constants[key]) is not int or not 0 < module.constants[key] < 2**31:
+                raise Rejected("CONSTANT_DEPENDENCY", "invalid specialization " + key)
+            return _tile_arguments(module, key)
+        reads.difference_update(body)
+    if reads:
+        raise Rejected("CONSTANT_DEPENDENCY", "runtime constant also used during initialization: " + key)
+    return set()
 
 
 def _tile_arguments(module, key):
@@ -56,7 +181,7 @@ def _tile_arguments(module, key):
                 and isinstance(item.func.value, ast.Name)):
             continue
         name = item.func.value.id
-        if name not in module.defs or not plain_jit(module.defs[name]):
+        if name not in module.defs or not joint_jit(module.defs[name]):
             continue
         for kw in item.keywords:
             if kw.arg and isinstance(kw.value, ast.Name) and kw.value.id == key:
@@ -66,7 +191,7 @@ def _tile_arguments(module, key):
     if divisors and module.imports.get("triton") in {("triton", None), ("vllm.triton_utils", "triton")}:
         for fn in module.defs.values():
             body = {n for stmt in fn.body for n in ast.walk(stmt)}
-            if (direct & body and not plain_jit(fn)
+            if (direct & body and not joint_jit(fn)
                     and not any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
                                 for n in body)):
                 verified.update(divisors & body)
@@ -86,15 +211,19 @@ def _parse(row, source):
     for node in tree.body:
         if (row.operation == "modify" and isinstance(node, ast.Assign) and len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name) and node.targets[0].id.isupper()
-                and (value := _tile(node.value)) is not None):
+                and (value := _scalar(node.value)) is not None):
             key = node.targets[0].id
             if key in constants:
                 raise Rejected("AMBIGUOUS_SOURCE", "duplicate module constant " + key)
             constants[key] = value
-            skeleton.append(("integer", key))
+            skeleton.append(("scalar", key))
             continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             count += 1
+            continue
+        if conditional_jit(node):
+            count += len(node.body)
+            skeleton.append(("conditional_jit", node.test.id, tuple(fn.name for fn in node.body)))
             continue
         if isinstance(node, ast.ClassDef):
             members = [child for child in node.body if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))]
@@ -129,7 +258,7 @@ def _parse(row, source):
 
 
 def _kind(fn):
-    if plain_jit(fn):
+    if joint_jit(fn):
         return "triton"
     return "python"
 
@@ -144,15 +273,29 @@ def _names(module, key, statements, universe, *, saved=()):
 
     def target(expr):
         if isinstance(expr, ast.Name):
-            return local.get(expr.id, module.name + "." + expr.id)
+            return local.get(expr.id, module.name + "." + module.aliases.get(expr.id, expr.id))
         if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
             obj = expr.value.id
-            if obj == "self" and "." in key:
+            if obj in ("self", "cls") and "." in key:
                 return module.name + "." + key.split(".")[0] + "." + expr.attr
             parent, field = module.imports.get(obj, (None, None))
             if parent:
                 return ".".join(x for x in (parent, field, expr.attr) if x)
-    for part in (child for stmt in statements for child in ast.walk(stmt)):
+    def branches(expr):
+        if isinstance(expr, ast.IfExp):
+            yield from branches(expr.body)
+            yield from branches(expr.orelse)
+        else:
+            ref = target(expr)
+            if ref in universe:
+                yield ref
+
+    parts = [child for stmt in statements for child in ast.walk(stmt)]
+    selected = {}
+    for part in parts:
+        if isinstance(part, ast.Assign) and len(part.targets) == 1 and isinstance(part.targets[0], ast.Name):
+            selected.setdefault(part.targets[0].id, set()).update(branches(part.value))
+    for part in parts:
         if part in saved:
             continue
         if isinstance(part, (ast.Name, ast.Attribute)) and isinstance(part.ctx, ast.Load):
@@ -162,15 +305,40 @@ def _names(module, key, statements, universe, *, saved=()):
         if isinstance(part, ast.Call):
             f = part.func
             if isinstance(f, ast.Subscript) or isinstance(f, ast.Attribute) and f.attr == "run":
-                ref = target(f.value)
+                launches.update(branches(f.value))
+                if isinstance(f.value, ast.Name):
+                    launches.update(selected.get(f.value.id, ()))
+            elif isinstance(f, ast.Name) and f.id in module.warmup:
+                ref = module.name + "." + module.warmup[f.id]
                 if ref in universe:
+                    refs.add(ref)
                     launches.add(ref)
+            elif (isinstance(f, ast.Name) and f.id in ("launch", "_launch_kernel")
+                  and len(part.args) >= 2 and key):
+                # A device launch passed through an injected (kernel, grid, ...)
+                # dispatcher still needs positive evidence from the inner run().
+                launches.update(branches(part.args[0]))
+                if isinstance(part.args[0], ast.Name):
+                    launches.update(selected.get(part.args[0].id, ()))
     return refs, launches
 
 
 def _edges(modules, universe):
     refs, launches, early, registered = {}, set(), set(), {}
+    owners = {name: _warmup_classes(mod.tree) for name, mod in modules.items()}
     for mod in modules.values():
+        classes = dict(owners[mod.name])
+        for alias, (parent, field) in mod.imports.items():
+            if field in owners.get(parent, {}) and owners[parent][field] is None:
+                classes[alias] = None
+        mod.warmup, saved_kernels = _warmup_owners(mod.tree, classes)
+        # A plain module-level alias retains the same Python function identity.
+        # A later alias(...) executed at startup still counts as a real call.
+        aliases = {s.targets[0].id: s.value for s in mod.tree.body
+                   if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                   and isinstance(s.value, ast.Name) and s.value.id in mod.defs and not joint_jit(mod.defs[s.value.id])
+                   and s.targets[0].id not in mod.defs and s.targets[0].id not in mod.imports}
+        mod.aliases = {key: node.id for key, node in aliases.items()}
         for key, (parent, field) in mod.imports.items():
             origin = parent + "." + field if field else parent
             name = mod.name + "." + key
@@ -184,7 +352,14 @@ def _edges(modules, universe):
         eager = [stmt for stmt in mod.tree.body if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))]
         saved = dispatch_declarations(mod.tree)
         registered.update((mod.name + "." + node.id, op) for node, op in saved.items())
-        startup, _ = _names(mod, "", _eager_expressions(eager), universe, saved=saved)
+        # An extra alias of a dispatcher implementation can bypass the schema
+        # boundary. Require exclusive dispatcher ownership in that case.
+        stored = {node for node in aliases.values() if mod.name + "." + node.id not in registered}
+        for slot in saved_kernels:
+            parent, field = mod.imports.get(slot.id, (mod.name, slot.id))
+            if parent in modules and field in modules[parent].defs and joint_jit(modules[parent].defs[field]):
+                stored.add(slot)
+        startup, _ = _names(mod, "", _eager_expressions(eager), universe, saved=saved.keys() | stored)
         early.update(startup)
         early.update(mod.name + "." + k for k in call_paths(_startup_edges(mod.tree), _STARTUP))
     return refs, launches, early, registered
@@ -213,12 +388,16 @@ def _header(fn):
 
 
 def _check_new(fn, module, symbol, *, checked_views=False):
-    if not plain_jit(fn):
+    from .jit_config import named_default
+    jit = joint_jit(fn)
+    if not jit:
         _validate_method(fn, module, symbol)
         if not checked_views and _state_writes(fn):
             raise Rejected("PERSISTENT_WRITE", symbol)
     defaults = [x for x in fn.args.defaults + fn.args.kw_defaults if x is not None]
     for node in defaults:
+        if jit and named_default(node):
+            continue
         try:
             value = ast.literal_eval(node)
         except (ValueError, TypeError) as exc:
@@ -253,7 +432,7 @@ async def resolve_group(snapshot, workspace, lookup):
             old, new = _methods(ast.parse(row.before)), _methods(ast.parse(row.after))
             module = row.path.removeprefix("src/")[:-3].replace("/", ".").removesuffix(".__init__")
             for key, fn in old.items():
-                if plain_jit(fn) and (key not in new or _tree_hash(new[key]) != _tree_hash(fn)):
+                if joint_jit(fn) and (key not in new or _tree_hash(new[key]) != _tree_hash(fn)):
                     symbols.append(module + "." + key)
         return sorted(symbols)
 
@@ -269,19 +448,37 @@ async def resolve_group(snapshot, workspace, lookup):
     def collect():
         rows = list(snapshot.files)
         seen = {row.path.removeprefix("src/") for row in rows}
-        for module in sorted({name.rpartition(".")[0] for name in callers}):
+
+        def include(module, *, optional=False):
             if not all(x.isidentifier() for x in module.split(".")):
                 raise NeedsRebuild(snapshot, [{"code": "INVALID_MODULE", "module": module}])
             leaf = module.replace(".", "/")
             names = (leaf + ".py", leaf + "/__init__.py")
             if seen.intersection(names):
-                continue
+                return
             paths = [p for n in names for p in (n, "src/" + n) if (workspace.root / p).is_file()]
-            if len(paths) != 1 or len(rows) > 128:
+            if optional and not paths:
+                return
+            if len(paths) != 1 or len(rows) >= 128:
                 raise NeedsRebuild(snapshot, [{"code": "EXTERNAL_JIT_CALLER", "module": module}])
             path, = paths
             data = workspace._git("show", workspace.base + ":" + path)
             rows.append(File(path, data, data))
+            seen.add(path.removeprefix("src/"))
+
+        for module in sorted({name.rpartition(".")[0] for name in callers}):
+            include(module)
+        if changed:
+            affected = set(changed).union(callers)
+            for row in tuple(rows):
+                if row.role != "python":
+                    continue
+                try:
+                    mod = _parse(row, row.after)
+                except (Rejected, ImportError, SyntaxError, ValueError):
+                    continue  # The full resolver below reports the exact blocker.
+                for parent in warmup_sources(mod, affected):
+                    include(parent, optional=True)
         expanded = Snapshot(snapshot.base_tree, tuple(rows))
         try:
             entries, bundle = analyze_group(expanded)
@@ -304,7 +501,7 @@ def _group(snapshot):
             raise Rejected("BUILD_REQUIRED" if row.role != "python" else "REMOVE_MODULE", row.path)
         a, b = _parse(row, row.before), _parse(row, row.after)
         added = b.constants.keys() - a.constants.keys()
-        new_tiles = {("integer", key) for key in added}
+        new_tiles = {("scalar", key) for key in added}
         if (a.name in files or a.skeleton != [item for item in b.skeleton if item not in new_tiles]
                 or a.future != b.future and row.operation != "add"):
             raise Rejected("STRUCTURAL_CHANGE", "module or class initialization changed in " + row.path)
@@ -319,14 +516,14 @@ def _group(snapshot):
         raise Rejected("DISPATCHER_DEPENDENCY", "custom operator registrations changed")
     startup = _closure(before, init_a) | _closure(after, init_b)
     changes, binds, roots, kinds, parameters = {}, {}, set(), {}, {}
-    private = {}
+    private, displaced = {}, {}
     for full, (module, key) in sorted(owners.items()):
         a, b = old[module], new[module]
         f, g = a.defs.get(key), b.defs.get(key)
         if key in b.constants:
-            if a.constants.get(key) != b.constants[key]:
-                uses = _tile_arguments(b, key)
-                if full in startup or key in a.constants and _tile_arguments(a, key) != uses:
+            if repr(a.constants.get(key)) != repr(b.constants[key]):
+                uses = _constant_uses(b, key)
+                if full in startup or key in a.constants and _constant_uses(a, key) != uses:
                     raise Rejected("CONSTANT_DEPENDENCY", full)
                 kinds[full] = "constant"
                 changes[full] = "modify" if key in a.constants else "add"
@@ -339,19 +536,27 @@ def _group(snapshot):
                     changes.setdefault(kernel, "rebuild")
             continue
         if key in a.imports or key in b.imports:
-            if f or g:
-                raise Rejected("REPLACED_IMPORT", full)
+            if f:
+                # The old local implementation is displaced by the reviewed
+                # extension under the same spelling. Authenticate it at prepare.
+                displaced[full] = {"kind": _kind(f), "before": _tree_hash(f), "operation": "delete"}
+                binds[full] = "modify"
+                continue
+            if g:
+                # Only the local import binding changes. The provider module
+                # may have other users and must keep its original object.
+                kinds[full] = _kind(g)
+                changes[full] = "modify"
+                continue
             if a.imports.get(key) != b.imports.get(key):
                 binds[full] = "add" if key not in a.imports else "delete" if key not in b.imports else "modify"
             continue
         kinds[full] = _kind(g or f)
         if f and g and _tree_hash(f) == _tree_hash(g):
             continue
-        if f and g and _kind(f) != _kind(g):
-            raise Rejected("CALL_ABI_CHANGED", full)
         if key.rsplit(".", 1)[-1] in _STARTUP or full in startup:
             raise Rejected("INITIALIZER_DEPENDENCY", full)
-        if f and g and kinds[full] == "python":
+        if f and g and kinds[full] == _kind(f) == "python":
             same_header = _header(f) == _header(g)
             changed_writes = _state_writes(f) != _state_writes(g)
             if "." in key and not same_header:
@@ -361,7 +566,7 @@ def _group(snapshot):
                 raise Rejected("PERSISTENT_WRITE", full)
             elif same_header:
                 roots.add(full)
-        if f and not g and not plain_jit(f):
+        if f and not g and not joint_jit(f):
             _validate_method(f, module, key)
         changes[full] = "delete" if not g else "add" if not f else "modify"
 
@@ -401,6 +606,8 @@ def _group(snapshot):
     covered = _closure(after, roots) | _closure(before, roots)
     from .extensions import bind
     artifacts = bind(snapshot, new, binds, _closure(after, roots))
+    if displaced.keys() - artifacts.keys():
+        raise Rejected("REPLACED_IMPORT", "a local implementation requires a verified replacement")
     if set(changes) - covered:
         raise Rejected("UNREACHED_DEFINITION", sorted(set(changes) - covered)[0])
     if len(changes) + len(binds) > 128:
@@ -420,8 +627,11 @@ def _group(snapshot):
             continue
         if name in binds:
             group["imports"][key] = (a.imports.get(key), b.imports.get(key))
+            if name in displaced:
+                group.setdefault("displaced", {})[key] = displaced[name]
             summary.append({"symbol": name, "operation": binds[name],
-                            "kind": "native" if name in artifacts else "import"})
+                            "kind": "native" if name in artifacts else "import",
+                            **({"previous_kind": displaced[name]["kind"]} if name in displaced else {})})
             continue
         fn = b.defs.get(key)
         op = changes.get(name, "observe")
@@ -429,11 +639,15 @@ def _group(snapshot):
             edit = _definition_edit(row.path, module, a.defs, b.defs, key, complete=True)
             if ast.get_docstring(a.defs[key], clean=False) != ast.get_docstring(fn, clean=False):
                 raise Rejected("METHOD_METADATA", name)
+            from .restart import _optional_profile
+            original, edited = _startup_edges(a.tree), _startup_edges(b.tree)
+            info = {}
             for label, boundary in (("graph", _GRAPH), ("step", _STEP)):
-                paths = call_paths(_startup_edges(b.tree), boundary)
+                paths = {**call_paths(original, boundary), **call_paths(edited, boundary)}
                 if key in paths:
-                    break
-            info = {label: paths[key]} if key in paths else {}
+                    info[label] = paths[key]
+            if _optional_profile(key, info.get("graph", []), a.defs, b.defs, (original, edited)):
+                info["optional_profile"] = info["graph"][0]
             if name in registered:
                 info["dispatcher_required"] = [registered[name]]
             entries.append((edit, {**row.manifest(), "dependencies": info}))
@@ -443,8 +657,12 @@ def _group(snapshot):
             group["definitions"][key] = {
                 "kind": kinds[name], "operation": op, "source": ast.unparse(fn) if fn else None,
                 "before": _tree_hash(a.defs[key]) if key in a.defs else None,
+                **({"previous_kind": _kind(a.defs[key])} if key in a.defs and _kind(a.defs[key]) != kinds[name] else {}),
+                **({"previous_import": a.imports[key]} if key in a.imports else {}),
             }
-        summary.append({"symbol": name, "operation": op, "kind": kinds[name]})
+        old_kind = _kind(a.defs[key]) if key in a.defs else "import" if key in a.imports else None
+        summary.append({"symbol": name, "operation": op, "kind": kinds[name],
+                        **({"previous_kind": old_kind} if old_kind and old_kind != kinds[name] else {})})
     # Every JIT dependency must end at a launch we can count. Inlined callees
     # are reported as rebuilt, never as independently launched kernels.
     kernels = {name for name in changes if name not in removed and kinds[name] == "triton"}
@@ -466,4 +684,4 @@ def _group(snapshot):
                      **({"artifacts": artifacts} if artifacts else {}),
                      "parameters": parameters,
                      "dependencies": {k: v for k, v in edges.items() if v},
-                     "jit": any(kinds[k] == "triton" for k in changes)}
+                     "jit": any("triton" in (s["kind"], s.get("previous_kind")) for s in summary)}

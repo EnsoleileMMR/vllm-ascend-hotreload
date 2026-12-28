@@ -10,6 +10,7 @@ import time
 import uuid
 
 from .plan import classify
+from .graph_runtime import Verification, evidence_keys
 from . import host, quota_control, schedule_control
 from .reference import approval, limit_difference, reference, valid_prior
 from ..managed import progress
@@ -41,7 +42,8 @@ def _resource_delta(before, after):
     if not before or len(before) != len(after):
         return {}
     result = {}
-    for key in ("rss_kb", "rss_anon_kb", "fds", "allocated", "reserved", "resident_extensions"):
+    for key in ("rss_kb", "rss_anon_kb", "fds", "allocated", "reserved", "resident_extensions",
+                "resident_image_bytes", "failed_extensions"):
         if all(type(w.get("memory", {}).get(key)) is int for w in (*before, *after)):
             result[key] = sum(b["memory"][key] - a["memory"][key] for a, b in zip(before, after))
     return result
@@ -154,12 +156,17 @@ async def resume(c):
 
 
 def _stable(workers):
+    def signature(row):
+        graph = row["graph"]
+        return (graph["shapes"], graph.get("kind"), graph.get("descriptors"), graph.get("owners"),
+                graph.get("unverified_owners"))
+
     for w in workers:
-        if w["graph"]["shapes"] != workers[0]["graph"]["shapes"]:
+        if signature(w) != signature(workers[0]):
             raise Uncertain("rank graph plans differ")
         if not w["graph"]["ready"] or not w["resources"]["weights"]["count"] or not w["resources"]["kv"]["count"]:
             raise Uncertain("unexpected model, graph or KV state")
-    return [(w["resources"], w["graph"]["shapes"]) for w in workers]
+    return [(w["resources"], signature(w)) for w in workers]
 
 
 def _check(workers, original, *, epoch, stage, digest):
@@ -280,12 +287,34 @@ def _check_shapes(c, shapes, settings):
              f"cannot verify capture shapes up to {max(shapes)} with a {limit}-sequence decode step")
 
 
-def _prompts(c, n):
+def verification_plan(c, graph, settings):
+    limit = c.client.vllm_config.model_config.max_model_len - 3
+    _require(limit > 0, "context too short for probe")
+    try:
+        plan = Verification.plan(graph, limit)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    if graph["shapes"]:
+        _check_shapes(c, [n for n, _ in plan.waves], settings)
+        budget = settings.get("max_num_scheduled_tokens")
+        _require(not budget or all(tokens <= budget for _, tokens in plan.waves),
+                 "prefill verification exceeds the scheduled token budget")
+    return plan
+
+
+def _prompts(c, n, prefill=0):
     base = [101, 103, 109, 117, 131, 146, 158, 167, 188, 190, 212]
     model = c.client.vllm_config.model_config
     limit = model.max_model_len - 3
     if limit < 1:
         raise Uncertain("context too short for probe")
+    if prefill:
+        # Use distinct first tokens so two requests cannot share a cached prefix.
+        width, extra = divmod(prefill, n)
+        if not 1 <= width <= width + bool(extra) <= limit:
+            raise Uncertain("invalid prefill wave")
+        body = base * (1 + width // len(base))
+        return [[195 + i] + body[:width - 1 + (i < extra)] for i in range(n)]
     if n == 1:
         base = (base * 6)[:min(64, limit) - 1]
     elif getattr(c, "managed", False):
@@ -297,14 +326,14 @@ def _prompts(c, n):
     return [base + [195 + i] for i in range(n)]
 
 
-async def verify(c, shapes, *, long_prefill=False):
+async def verify(c, workload, *, long_prefill=False):
     await ranks(c, "probe")
     await resume(c)
     answers = []
-    for n in sorted(set(shapes) | {1}):
+    for n, prefill in workload.waves:
         # Single-sequence Eager also needs to exercise a larger prefill.
         # A tiny prompt + decode alone can miss the large-row kernel path.
-        prompts = _prompts(c, n)
+        prompts = _prompts(c, n, prefill)
         answers.append(await asyncio.wait_for(_batch(c, prompts, 3), timeout=180))
     if long_prefill:
         rng = random.Random(1729)
@@ -316,7 +345,9 @@ async def verify(c, shapes, *, long_prefill=False):
     for w in seen:
         if not w["scores"] or "nonfinite" in w["scores"]:
             raise Refused("empty or nonfinite logits")
-        missing = [n for n in shapes if not w["graph"]["replays"].get(str(n))]
+        graph = w["graph"]
+        _require(graph["ready"] and workload.check(graph), "graph plans changed during verification")
+        missing = sorted(n for n in workload.expected if not graph["replays"].get(n))
         _require(not missing, f"rank {w['rank']} did not replay shapes {missing}")
     return {"output": _digest(answers), "logits": [_digest(w["scores"]) for w in seen],
             "tokens": _digest([[answer[0] for answer in wave] for wave in answers]),
@@ -325,8 +356,21 @@ async def verify(c, shapes, *, long_prefill=False):
             "replay": [w["graph"]["replays"] for w in seen]}
 
 
-def _graph_scope(c, workers):
-    if workers[0]["graph"].get("kind") == "segmented":
+def _graph_scope(c, workers, *, spec=None, plan=None):
+    kinds = {w["graph"].get("kind") for w in workers}
+    if kinds & {"segmented", "mixed"}:
+        _require(len(kinds) == 1, "rank graph modes differ")
+        # Managed definitions can run outside the graph. Each Worker resolves
+        # ownership at prepare. Recheck the actual plan before any installation.
+        if (getattr(c, "managed", False) and spec and spec.get("targets")
+                and spec.get("site", "").startswith("definitions.")):
+            _require(all(w["graph"].get("ready") and w["graph"].get("shapes") for w in workers),
+                     "segmented replay needs a complete capture plan")
+            if plan is not None and (plan.get("recapture") or "L2" in plan["levels"]):
+                _require(all(w["graph"].get("descriptors") for w in workers)
+                         and os.getenv("RSI_LIVE_EXPERIMENTAL_SEGMENTS") == "1",
+                         "segmented recapture requires descriptor evidence and experimental opt-in")
+            return
         _require(c.testing and os.getenv("RSI_LIVE_EXPERIMENTAL_SEGMENTS") == "1",
                  "segmented graphs disabled after restoration drift")
 
@@ -358,9 +402,8 @@ async def describe(c, spec):
         limits = spec.get("limits")
         if type(limits) is dict and quota_control.FIELD in limits:
             return await quota_control.describe(c, spec)
-        _require(type(limits) is dict and 1 <= len(limits) <= 2 and
-                 (set(limits) <= set(_BASIC) or set(limits) == {_THRESHOLD}),
-                 "provide step/admission limits or an independent long prefill threshold")
+        _require(type(limits) is dict and limits and set(limits) <= {*_BASIC, _THRESHOLD},
+                 "provide scheduler admission, token or prefill limits")
         s = await sched(c)
         await sched(c, "plan", expected_epoch=s["epoch"], **limits)
         return classify("scheduler", "scheduler.limits", "limits", in_model=False, graphs=False).to_dict()
@@ -412,11 +455,12 @@ def _spec(body):
     return body
 
 
-def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
+def _check_execution(initial, built, snapshot, plan, engine, undo):
     from .family import local_targets
     if plan.get("targets"):
         plan = {**plan, "targets": local_targets(plan["targets"], engine)}
     for a, b, w in zip(initial, built, snapshot):
+        required = evidence_keys(w["graph"]) if not engine else set()
         if not engine:
             _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
                      "unexpected graph rebuild count")
@@ -435,7 +479,7 @@ def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
                     for symbol, count in joint[label].items():
                         if symbol in joint["in_graph"]:
                             records = joint["recordings"]
-                            hit = (bool(shapes) and set(records) == set(map(str, shapes))
+                            hit = (bool(required) and set(records) == required
                                    and all(row.get(symbol, 0) > 0 for row in records.values()))
                         else:
                             hit = count > previous_counts[label][symbol]
@@ -452,7 +496,7 @@ def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
                     per_member = stats.get("member_captures", [])
                     capture = set(plan.get("capture_targets", plan["targets"]))
                     _require(len(per_member) == n and all(
-                        type(v) is int and v >= len(shapes) if key in capture else y > x
+                        type(v) is int and v >= len(required) if key in capture else y > x
                         for key, v, x, y in zip(plan["targets"], per_member, prior, current)),
                              "model group member missed graph capture")
                 else:
@@ -466,11 +510,11 @@ def _check_execution(initial, built, snapshot, plan, shapes, engine, undo):
             if plan["recapture"]:
                 _require(w["capture_hits"] > 0, "no candidate calls during capture")
                 captures = stats.get("capture_calls")
-                _require(type(captures) is int and len(shapes) <= captures <= stats["calls"],
+                _require(type(captures) is int and len(required) <= captures <= stats["calls"],
                          "insufficient on-stream graph recording evidence")
-                if w["graph"].get("kind") == "full":
+                if w["graph"].get("kind") in ("full", "segmented", "mixed"):
                     recorded = w.get("recordings") or {}
-                    _require(set(recorded) == set(map(str, shapes))
+                    _require(set(recorded) == required
                              and all(type(v) is int and v > 0 for v in recorded.values())
                              and sum(recorded.values()) <= min(captures, w["capture_hits"]),
                              "candidate missed one or more full graph buckets")
@@ -490,7 +534,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         data["reject_rank"] = reject_rank
     before = await ranks(c, "status")
     _healthy(c, before)
-    _graph_scope(c, before)
+    _graph_scope(c, before, spec=spec)
     old = program.active_digest
     initial = {"worker": before}
     if "engine" in dispatch:
@@ -518,9 +562,8 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
     if definitions and not undo and owner == "worker":
         from ..managed.restart_reference import expected as cold_target
         approval = cold_target(c, before, spec)
-    shapes = before[0]["graph"]["shapes"]
-    if shapes:
-        _check_shapes(c, shapes, await sched(c))
+    graph = before[0]["graph"]
+    workload = verification_plan(c, graph, await sched(c) if graph["shapes"] else {})
     start = tick()
     progress.mark(c, "verify_baseline")
     # Immediate trial reversal is still inside the original closed gate.
@@ -537,7 +580,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         out["before_source"] = "trial_unwrapped"
     else:
         try:
-            base = await verify(c, shapes)
+            base = await verify(c, workload)
         except Refused as exc:
             raise Uncertain("baseline probe failed") from exc
     out["before"] = base
@@ -596,6 +639,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             prior = program.code_stack[-2] if len(program.code_stack) > 1 else "base"
             _require(program.code_stack and digest == prior, "wrong parent publication")
         out["plan"] = plan = _combined_plan(owner, plans)
+        _graph_scope(c, before, spec=spec, plan=plan)
         c.journal.record("prepared", out["request_id"], digest=digest,
                          ranks=sum(map(len, prepared.values())), tx=data["tx"],
                          owners={role: len(rows) for role, rows in prepared.items()})
@@ -605,7 +649,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         check(built, "built", digest)
         start = tick()
         progress.mark(c, "verify_candidate")
-        got = await verify(c, shapes)
+        got = await verify(c, workload)
         out["after"] = got
         out["timings"]["verify"] = tick()-start
         if not definitions:
@@ -620,7 +664,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
         check(snapshot, "built", digest)
         for role in dispatch:
-            _check_execution(initial[role], built[role], snapshot[role], plans[role], shapes, role == "engine", undo)
+            _check_execution(initial[role], built[role], snapshot[role], plans[role], role == "engine", undo)
         if not undo and definitions:
             sealed = await phase("seal")
             check(sealed, "built", digest)
@@ -630,7 +674,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                 _require(all(w["active"]["stats"]["joint"]["probes"] == 0 for w in sealed["worker"]),
                          "a temporary declaration probe remains installed")
             progress.mark(c, "verify_unwrapped")
-            out["unwrapped"] = await verify(c, shapes)
+            out["unwrapped"] = await verify(c, workload)
             _require(_same(got, out["unwrapped"]), "removing receiver probes changed the result")
     except Refused as exc:
         progress.remember_error(c, exc)
@@ -646,7 +690,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                     graph, records = w["graph"], w["recordings"] or {}
                     if (not stats["sealed"] or not stats["current"] or stats["errors"] or joint.get("probes")
                             or not graph["ready"] or graph["rebuilds"] <= a["graph"]["rebuilds"]
-                            or not records or set(records) != set(map(str, shapes)) or min(records.values()) < 1
+                            or not records or set(records) != evidence_keys(graph) or min(records.values()) < 1
                             or sum(records.values()) > min(w["capture_hits"], stats["capture_calls"])):
                         raise Uncertain("cannot verify the recovered graph")
                     out["recovery_capture"].append({
@@ -655,7 +699,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                     })
             if c.managed and any(p["lineage"] != program.code_stack for rows in restored.values() for p in rows):
                 raise Uncertain("parent lineage not restored")
-            out["restored"] = await verify(c, shapes)
+            out["restored"] = await verify(c, workload)
             _healthy(c, await ranks(c, "status"))
         except Refused as failure:
             raise Uncertain("cannot verify recovery") from failure
@@ -710,15 +754,16 @@ async def _verify_limits(c, prior, target):
         waves.append([[111 + 9*j + k for k in range(61)] for j in range(n)])
     if prior["max_num_scheduled_tokens"] != target["max_num_scheduled_tokens"]:
         low, high = sorted((prior["max_num_scheduled_tokens"], target["max_num_scheduled_tokens"]))
-        length = min(capacity-6, max(low+1, 1377), high)
-        _require(low < length <= 8192, "cannot verify a changed chunk boundary")
+        token_length = min(capacity-6, max(low+1, 1377), high)
+        _require(low < token_length <= 8192, "cannot verify a changed chunk boundary")
         rng = random.Random(1729)
-        waves.append([[rng.randrange(101, 20000) for _ in range(length)]])
+        waves.append([[rng.randrange(101, 20000) for _ in range(token_length)]])
     threshold = prior.get(_THRESHOLD, 0) != target.get(_THRESHOLD, 0)
     if threshold:
         high = max(prior[_THRESHOLD], target[_THRESHOLD])
-        length = min(capacity-6, prior["max_num_scheduled_tokens"], 8192, max(high+1, 1377))
-        _require(length > high and prior["max_num_active_reqs"] >= 2,
+        length = min(capacity-6, prior["max_num_scheduled_tokens"], target["max_num_scheduled_tokens"],
+                     8192, max(high+1, 1377))
+        _require(length > high and min(prior["max_num_active_reqs"], target["max_num_active_reqs"]) >= 2,
                  "cannot exercise contended prefill")
         rng = random.Random(9847)
         waves.append([[rng.randrange(101, 20000) for _ in range(length)] for _ in range(2)])
@@ -740,8 +785,13 @@ async def _verify_limits(c, prior, target):
             _require(metrics["peak_active_reqs"] == min(n, start["max_num_active_reqs"]),
                      "probe did not exercise admission limit")
         if prior["max_num_scheduled_tokens"] != target["max_num_scheduled_tokens"]:
-            _require(metrics["peak_scheduled_tokens"] == min(start["max_num_scheduled_tokens"],
-                      max(sum(map(len, wave)) for wave in waves)), "probe did not exercise token limit")
+            # A simultaneous prefill cap may split the contended wave. The
+            # single-request wave still has to cross the lower token budget.
+            budget = start["max_num_scheduled_tokens"]
+            peak = metrics["peak_scheduled_tokens"]
+            upper = min(budget, max(sum(map(len, wave)) for wave in waves))
+            _require(min(budget, token_length) <= peak <= upper if threshold else peak == upper,
+                     "probe did not exercise token limit")
         if threshold:
             cap = start[_THRESHOLD]
             _require(metrics["peak_contended_prefill_tokens"] == (cap or length)
@@ -867,8 +917,7 @@ async def _calibrate(c, body, *, on_busy="drain"):
     target = _limits(settings)
     if _THRESHOLD in target:
         prior = {_THRESHOLD: target[_THRESHOLD], **prior}
-    _require(settings["epoch"] == 0 and prior != target and prior.keys() == target.keys() and
-             (prior.get(_THRESHOLD) == target.get(_THRESHOLD) or all(prior[k] == target[k] for k in _BASIC)),
+    _require(settings["epoch"] == 0 and prior != target and prior.keys() == target.keys(),
              "require distinct cold target and prior")
     if on_busy == "refuse" and (c.gate.requests or getattr(c.client, "get_num_unfinished_requests", lambda: 0)()):
         raise Refused("BUSY: service has outstanding requests")
@@ -1173,8 +1222,11 @@ async def handle(c, action, body):
                 spec = _spec(body)
                 if c.managed:
                     _can_publish(c, spec)
-                _graph_scope(c, await ranks(c, "status"))
-                return 200, {**info, "plan": await describe(c, spec)}
+                workers = await ranks(c, "status")
+                _graph_scope(c, workers, spec=spec)
+                plan = await describe(c, spec)
+                _graph_scope(c, workers, spec=spec, plan=plan)
+                return 200, {**info, "plan": plan}
             undo = action == "rollback"
             trial = action == "trial"
             calibrate = c.managed and action in ("limits-reference", "restart-reference")

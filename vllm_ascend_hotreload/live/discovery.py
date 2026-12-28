@@ -182,7 +182,7 @@ class Inventory:
         symbol = identity["module"], identity["qualname"]
         name = symbol[1].rsplit(".", 1)[-1]
         sites, issues, refs = {}, [], []
-        matched_classes = {}
+        matched_classes, bound_classes, scopes = {}, set(), set()
         for path, obj in self.shared:
             if _owner(obj, symbol):
                 issues.append({"site": (path + "." + name)[:512], "reason": "UNVERIFIED_RECEIVER"})
@@ -198,12 +198,26 @@ class Inventory:
             delegates = _delegation(cls, name, symbol) if _symbol(func) != symbol else ()
             if name in _mapping(obj):
                 issues.append({"site": key, "reason": "INSTANCE_OVERRIDE"})
-            elif type(descriptor) not in (types.FunctionType, staticmethod) or (_symbol(func) != symbol and not delegates):
+            elif type(descriptor) not in (types.FunctionType, staticmethod, classmethod) or (_symbol(func) != symbol and not delegates):
                 issues.append({"site": key, "reason": "OVERRIDDEN_METHOD",
                                "qualname": func.__qualname__ if func else None})
             elif _descriptor(cls, "__getattribute__") is not object.__getattribute__:
                 issues.append({"site": key, "reason": "DYNAMIC_DISPATCH"})
             else:
+                if type(descriptor) in (classmethod, staticmethod):
+                    # cls is shared by all instances of a concrete subclass.
+                    # A static method has no receiver; attribute it to its defining function.
+                    binding = cls if type(descriptor) is classmethod else func
+                    scope = (binding, path.partition(".")[0], cls)
+                    if binding in bound_classes:
+                        # One probe per callable, but a class used by a runner
+                        # and a model must still contribute both dependency paths.
+                        if scope not in scopes:
+                            refs.append(key)
+                            scopes.add(scope)
+                        continue
+                    bound_classes.add(binding)
+                    scopes.add(scope)
                 target = Target(obj, name, path == "model" or path.startswith("model."), delegates)
                 sites[key] = target
                 if delegates:
@@ -212,7 +226,7 @@ class Inventory:
                     for attr, value in vars(base).items():
                         if attr != name and _function(value) is func:
                             refs.append(path + "." + attr)
-        covered = {id(t.owner) for t in sites.values()}
+        covered = {id(t.owner) for t in sites.values()} | {id(cls) for cls in bound_classes}
         for label, ref in self.aliases:
             if _symbol(_function(ref)) != symbol:
                 continue
@@ -426,7 +440,18 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
     if tuple(sorted(key for _, keys, _ in bindings for key in keys)) != targets:
         raise ValueError("signed inventory does not cover complete scope")
     required = {m.site for m in active.members} if active is not None else set()
-    sites = {}
+    sites, indices = {}, {}
+
+    def resolve(identity):
+        if owner_lookup is not None:
+            return owner_lookup(identity)
+        module = identity["module"]
+        if module not in indices:
+            indices[module] = Inventory.worker(participant.runner, module, participant.worker)
+        return discover_definition(participant.runner, identity, worker=participant.worker,
+                                   compiled=participant.compiled, graphs=participant.graphs.plan,
+                                   index=indices[module])
+
     for identity, keys, guards in bindings:
         if not keys or local_targets(keys, engine) not in ((), keys):
             raise ValueError("a definition must have one owner role")
@@ -435,11 +460,7 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
             if not required.issuperset(keys) or not active or identity.get("parent") != active.digest:
                 raise ValueError("wrong parent definition")
             required.difference_update(keys)
-        if owner_lookup is not None:
-            found, row = owner_lookup(identity)
-        else:
-            found, row = discover_definition(participant.runner, identity, worker=participant.worker,
-                                             compiled=participant.compiled, graphs=participant.graphs.plan)
+        found, row = resolve(identity)
         if not own:
             info = row["process"]
             if found or any(info.get(k) for k in ("receivers", "references", "module_function", "incomplete")):
@@ -453,13 +474,11 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
         raise ValueError("incomplete definition inventory")
     for method in recipe.get("private_methods", {}).values():
         identity = method["identity"]
+        found, row = resolve(identity)
         if engine:
-            found, row = owner_lookup(identity)
             if found or any(row["process"].get(k) for k in ("receivers", "references", "incomplete")):
                 raise ValueError("private Worker method also used in scheduler")
             continue
-        found, row = discover_definition(participant.runner, identity, worker=participant.worker,
-                                         compiled=participant.compiled, graphs=participant.graphs.plan)
         if (not found or sorted(found) != method["receivers"] or row["process"]["references"]
                 or row["process"]["guard"] not in method["guards"] or any(t.in_model for t in found.values())):
             raise ValueError("private method has unverified consumers")

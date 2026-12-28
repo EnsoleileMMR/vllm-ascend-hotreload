@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import stat
 
+from ..live.graph_runtime import evidence_keys
 from .ipc import decode, encode
 from .planner import Rejected, digest
 
@@ -217,9 +218,14 @@ def verified(engine, plan, action, prior=None):
         helpers = {d["symbol"] for d in source["changes"]
                    if d["kind"] == "python" and d["operation"] in ("add", "modify")} - roots
         artifacts = source.get("parent_artifacts" if removed else "artifacts", {})
+        parent = source.get("parent_joint") if removed else None
+        native = {d["symbol"] for d in source["changes"] if d["kind"] == "native"}
+        launches = source["launches"]
+        if parent:
+            helpers, native, launches = set(parent["helpers"]), set(parent["native"]), parent["launches"]
         if (item.get("native", {}) != {k: row["sha256"] for k, row in artifacts.items()}
-                or {d["symbol"] for d in source["changes"] if d["kind"] == "native"} != artifacts.keys()
-                or bool(artifacts) != ("L3" in plan["runtime"]["levels"])):
+                or native != artifacts.keys()
+                or not parent and bool(artifacts) != ("L3" in plan["runtime"]["levels"])):
             return False
         helpers.update(artifacts)
         expected_views = [(key.rpartition(".")[0], view["tensor"], view["array"])
@@ -232,7 +238,7 @@ def verified(engine, plan, action, prior=None):
             return False
         calls = item["launches"]
         parameters = source["parent_parameters"] if removed else source.get("parameters", {})
-        if (set(item["helpers"]) != helpers or set(calls) != set(source["launches"])
+        if (set(item["helpers"]) != helpers or set(calls) != set(launches)
                 or item.get("parameters", {}) != parameters or item.get("parameter_misses", 0)
                 or any(type(n) is not int or n <= 0 for n in (*calls.values(), *item["helpers"].values()))
                 or item["probes"] != 0 or item["retired_calls"] != 0 or item["unidentified"] != 0
@@ -241,10 +247,11 @@ def verified(engine, plan, action, prior=None):
         captured = set(plan["runtime"].get("capture_targets", []))
         graph_roots = {d["module"] + "." + d["qualname"] for d in source["definitions"]
                        if captured.intersection(d["receivers"])}
-        expected = _closure(source["dependencies"], graph_roots) & (helpers | calls.keys())
+        expected = (set(parent.get("in_graph", ())) if parent else
+                    _closure(source["dependencies"], graph_roots) & (helpers | calls.keys()))
         recordings = item["recordings"]
         return (set(item["in_graph"]) == expected and (not expected or
-                (bool(graph["shapes"]) and set(recordings) == set(map(str, graph["shapes"]))
+                (bool(graph["shapes"]) and set(recordings) == evidence_keys(graph)
                  and all(set(row) == expected and all(type(n) is int and n > 0 for n in row.values())
                          for row in recordings.values()))))
 
@@ -257,14 +264,18 @@ def verified(engine, plan, action, prior=None):
         if plan["runtime"].get("recapture"):
             targets = local_targets(spec["targets"], False)
             capture = set(plan["runtime"].get("capture_targets", targets))
+            if removed:
+                targets = local_targets(sorted(key for group in source.get("parent_receivers", [])
+                                               for key in group), False)
+                capture = set(source.get("parent_capture_targets", ()))
             probes = result["after"] if removed else result["unwrapped"]
             for i, row in enumerate(result["workers"]):
                 graph = row["graph"]
-                shapes = set(map(str, graph["shapes"]))
-                if (not shapes or graph["ready"] is not True or graph["kind"] != "full"
+                shapes = evidence_keys(graph)
+                if (not shapes or graph["ready"] is not True or graph["kind"] not in ("full", "segmented", "mixed")
                         or not _coverage(graph["replays"], shapes) or graph["replays"] != probes["replay"][i]
                         or not _coverage(result["after"]["replay"][i], shapes)
-                        or not removed and not capture_ok(row, targets, shapes, capture)):
+                        or (not removed or capture) and not capture_ok(row, targets, shapes, capture)):
                     return False
         return (result["validation"]["snapshot"] == source["snapshot"] and
                 all(group_ok(result[role], role == "engines", count, size, removed)
@@ -368,6 +379,7 @@ def context(c, workers, snapshot, targets):
         "model": digest(json.loads(hf.to_json_string(use_diff=False)) if hf else None),
         "tp": c.tp, "dtype": str(getattr(model, "dtype", None)), "max_model_len": model.max_model_len,
         "graph": workers[0]["graph"].get("kind"), "shapes": workers[0]["graph"]["shapes"],
+        **({"descriptors": workers[0]["graph"]["descriptors"]} if workers[0]["graph"].get("descriptors") else {}),
         "task_queue": os.getenv("TASK_QUEUE_ENABLE"),
         "versions": {k: _version(k) for k in
                      ("vllm", "vllm-ascend", "torch", "torch-npu", "vllm-ascend-hotreload")},
@@ -459,12 +471,11 @@ async def calibrate(c, *, on_busy):
         tx._require(targets and all(r["targets"] == targets and r["snapshot"] == snapshot for r in rows),
                     "cold Worker inventories differ")
         meta = context(c, workers, snapshot, targets)
-        if meta["shapes"]:
-            tx._check_shapes(c, meta["shapes"], settings)
+        workload = tx.verification_plan(c, workers[0]["graph"], settings)
         samples = []
         for step in ("first_sample", "repeat_sample"):
             progress.mark(c, step, phase="reference")
-            measured = await tx.verify(c, meta["shapes"])
+            measured = await tx.verify(c, workload)
             samples.append({k: measured[k] for k in ("output", "logits")})
         tx._require(samples[0] == samples[1], "unstable cold target")
         tx._healthy(c, await tx.ranks(c, "status"))

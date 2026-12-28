@@ -4,7 +4,10 @@ from collections import Counter
 from datetime import timedelta
 from contextlib import contextmanager
 import gc
+import inspect
 import weakref
+
+from .graph_runtime import GraphInventory, lifecycle
 
 
 def _recapture_group(parallel, tp, world, dist):
@@ -33,119 +36,126 @@ def _recapture_group(parallel, tp, world, dist):
 class Graphs:
     def __init__(self, runner):
         self.runner = runner
-        self.manager = m = runner.cudagraph_manager
-        self.rebuilds = 0
-        self.destroyed = 0
+        self.inventory = GraphInventory(runner)
+        self.manager = m = self.inventory.owners.get("target")
+        self.rebuilds = self.destroyed = 0
         self.replays = Counter()
-        self.breakable = getattr(m, "breakable_cg_runner", None) if getattr(m, "use_breakable_cg", False) else None
-        if self.breakable and m.graphs:
-            raise ValueError("mixed segmented and full graphs")
-        self.plan = self.keys()
-        if len({d.num_tokens for d in self.plan}) != len(self.plan):
-            raise ValueError("ambiguous graph buckets need descriptor-aware probes")
-        if m is not None and m.needs_capture() and not self.plan:
+        self.breakable = self.inventory.wrappers.get("target")
+        # The framework owns the capture inputs. Keeping live descriptors here
+        # could pin non-comparing fields (e.g. auxiliary execution handles).
+        self.plan = frozenset(self.inventory.descriptors)
+        if m is not None and m.needs_capture() and "target" not in self.inventory.active():
             raise ValueError("incomplete capture at admission")
+
+    def snapshot(self):
+        inventory = self.inventory
+        rows = inventory.scan()
+        modes = {r["kind"] for r in rows.values()}
+        kind = "mixed" if len(modes) > 1 else next(iter(modes), "eager")
+        return {"shapes": sorted({r["num_tokens"] for r in rows.values()}),
+                "kind": kind, "descriptors": inventory.descriptors,
+                "owners": sorted(inventory.owners), "unverified_owners": inventory.unverified(),
+                "ready": not self.replays.get("unexpected") and rows == inventory.rows and all(
+                    inventory.owners[name]._graphs_captured for name in inventory.active()),
+                "replays": dict(self.replays),
+                "rebuilds": self.rebuilds, "destroyed_full_graphs": self.destroyed}
+
+    @property
+    def labels(self):
+        if hasattr(self, "inventory"):
+            return self.plan
+        return {str(d.num_tokens) for d in self.plan}
+
+    @contextmanager
+    def _observe(self, recording, factory):
+        # Keep temporary observers separate from the graph objects they observe.
+        # A failed installation must restore every earlier hook.
+        from .bindings import Slots
+        inventory = getattr(self, "inventory", None)
+        paths = list(inventory.hooks(recording)) if inventory else []
+        if not paths and recording and hasattr(self.manager, "_capture_stream"):
+            paths = [("target", "full", self.manager, "_capture_stream")]
+        hooks = Slots()
+        for role, kind, obj, attr in paths:
+            def label(entry, role=role, kind=kind):
+                if inventory and inventory.rows:
+                    return inventory.key(role, kind, entry)
+                desc = entry.batch_descriptor if kind == "segmented" else entry
+                return str(desc.num_tokens)
+            hooks.add(obj, attr, factory(getattr(obj, attr), label, kind))
+        try:
+            hooks.write(True)
+            yield
+        finally:
+            hooks.write(False)
 
     @contextmanager
     def replay_probe(self):
-        """Observe real replays only during a fenced verification wave."""
+        """Observe actual replays only during a fenced verification wave."""
         self.replays.clear()
-        if not self.plan:
+
+        def probe(original, label, kind):
+            def observe(entry, *args, **kwargs):
+                result = original(entry, *args, **kwargs)
+                # Never raise a local observer error in a distributed forward.
+                try:
+                    key = label(entry)
+                except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                    key = "unexpected"
+                self.replays[key] += 1
+                return result
+            return observe
+
+        with self._observe(False, probe):
             yield
-            return
-        owner, name = ((self.breakable, "_replay") if self.breakable
-                       else (self.manager, "run_fullgraph"))
-        original = getattr(owner, name)
-        local = name in vars(owner)
-        previous = vars(owner).get(name)
-
-        def observe(entry, *args, **kwargs):
-            result = original(entry, *args, **kwargs)
-            desc = entry.batch_descriptor if self.breakable else entry
-            self.replays[desc.num_tokens] += 1
-            return result
-
-        setattr(owner, name, observe)
-        try:
-            yield
-        finally:
-            if getattr(owner, name) is not observe:
-                raise RuntimeError("replay probe ownership lost")
-            if local:
-                setattr(owner, name, previous)
-            else:
-                delattr(owner, name)
-
-    def keys(self):
-        if self.runner.cudagraph_manager is not self.manager:
-            raise RuntimeError("graph manager changed")
-        if self.manager is None:
-            return frozenset()
-        if not self.breakable:
-            return frozenset(self.manager.graphs)
-        if self.manager.breakable_cg_runner is not self.breakable:
-            raise RuntimeError("graph wrapper changed")
-        return frozenset(e.batch_descriptor for e in self.breakable.entries.values()
-                         if e.capture is not None)
-
-    def snapshot(self):
-        keys = self.keys()
-        return {"shapes": sorted(k.num_tokens for k in keys),
-                "kind": "segmented" if self.breakable else ("full" if self.plan else "eager"),
-                "ready": self.plan == keys and (not keys or bool(self.manager._graphs_captured)),
-                "replays": {str(k): v for k, v in self.replays.items()},
-                "rebuilds": self.rebuilds, "destroyed_full_graphs": self.destroyed}
 
     @contextmanager
     def recordings(self, candidate):
-        """Count real on-stream dispatches per full graph, excluding eager warmups."""
-        manager = self.manager
-        if candidate is None or self.breakable or not hasattr(manager, "_capture_stream"):
+        """Record per-descriptor on-stream calls. Never credit eager warmups."""
+        if candidate is None:
             yield None
             return
-        old = manager._capture_stream
-        had_attr = "_capture_stream" in vars(manager)
-        attr = vars(manager).get("_capture_stream")
-        starts, counts = [], {}
+        spans, counts = [], {}
         joint = getattr(candidate, "joint", None)
 
         def counters():
             roots = getattr(candidate, "capture_vector", (candidate.capture_calls,))
             return roots, joint.capture_vector() if joint else ()
 
-        def observe(desc):
-            stream = old(desc)
-            starts.append((desc.num_tokens, counters()))
-            return stream
+        def probe(original, label, kind):
+            def observe(entry, *args, **kwargs):
+                # Defer validating the descriptor until all ranks have finished
+                # their collectives. Segments have an explicit end boundary.
+                if kind == "segmented":
+                    start = counters()
+                    result = original(entry, *args, **kwargs)
+                    spans.append((label, entry, start, counters()))
+                else:
+                    result = original(entry, *args, **kwargs)
+                    spans.append((label, entry, counters(), None))
+                return result
+            return observe
 
-        manager._capture_stream = observe
-        try:
+        with self._observe(True, probe):
             yield counts
-            ends = [n for _, n in starts[1:]] + [counters()]
-            for (size, (start, first)), (end, last) in zip(starts, ends):
-                if str(size) in counts:
-                    raise RuntimeError("duplicate graph capture descriptor")
-                deltas = [b - a for a, b in zip(start, end)]
-                if joint:
-                    joint.record(size, first, last)
-                members = getattr(candidate, "capture_members", getattr(candidate, "members", ()))
-                if members:
-                    if len(deltas) != len(members):
-                        raise ValueError("incomplete recording evidence for the model group")
-                    # Evaluate only after every rank has finished capture. A
-                    # missing method must not break an in-flight collective.
-                    missed = [m.site for m, n in zip(members, deltas) if n <= 0]
-                    if missed:
-                        raise ValueError(f"missing recording evidence: shape={size}, "
-                                         f"missed={len(missed)}, first={missed[0]}")
-                counts[str(size)] = sum(deltas) if all(n > 0 for n in deltas) else 0
-        finally:
-            if manager._capture_stream is not observe:
-                raise RuntimeError("capture instrumentation ownership lost")
-            if had_attr:
-                manager._capture_stream = attr
-            else:
-                del manager._capture_stream
+        ends = [s[2] for s in spans[1:]] + [counters()]
+        for (label, desc, (start, first), stop), fallback in zip(spans, ends):
+            size = label(desc)
+            end, last = stop or fallback
+            if size in counts:
+                raise RuntimeError("duplicate graph capture descriptor")
+            deltas = [b - a for a, b in zip(start, end)]
+            if joint:
+                joint.record(size, first, last)
+            members = getattr(candidate, "capture_members", getattr(candidate, "members", ()))
+            if members:
+                if len(deltas) != len(members):
+                    raise ValueError("incomplete recording evidence for the model group")
+                missed = [m.site for m, n in zip(members, deltas) if n <= 0]
+                if missed:
+                    raise ValueError(f"missing recording evidence: shape={size}, "
+                                     f"missed={len(missed)}, first={missed[0]}")
+            counts[size] = sum(deltas) if all(n > 0 for n in deltas) else 0
 
     def rendezvous(self):
         import torch.distributed as dist
@@ -159,38 +169,80 @@ class Graphs:
             dist.monitored_barrier(group=group.cpu_group, timeout=timedelta(seconds=60),
                                    wait_all_ranks=True)
 
+    def validate_hooks(self):
+        for recording in (True, False):
+            for _, _, obj, method in self.inventory.hooks(recording):
+                if not callable(getattr(obj, method, None)):
+                    raise ValueError("missing descriptor observation hook: " + method)
+
+    def prepare_recapture(self):
+        """Fail before mutation if the manager set cannot be retired as a unit."""
+        inventory = self.inventory
+        inventory.require_known_scope()
+        active = inventory.active()
+        if "target" not in active:
+            raise ValueError("no active target graph manager")
+        self.validate_hooks()
+        releases = []
+        managers = []
+        for name, manager in inventory.owners.items():
+            if name not in active:
+                continue
+            managers.append(manager)
+            if manager is not self.manager:
+                release = getattr(manager, "release_graphs", None)
+                if not callable(release) or not hasattr(manager, "pool"):
+                    raise ValueError("missing graph release or pool capability on " + name)
+                inspect.signature(release).bind()
+                releases.append(release)
+        release, renew, capture = lifecycle(self.runner, self.manager, segmented=any(inventory.wrappers.values()))
+        if release:
+            releases.append(release)
+        elif len(managers) > 1:
+            raise ValueError("multiple graph owners require a common release protocol")
+        return managers, releases, renew, capture
+
     def recapture(self):
         if not self.plan:
             return
         import torch
         from vllm.config import set_current_vllm_config
         from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
-        from vllm_ascend.worker.sentinel.graph_recovery import _renew_graph_pool, _recapture_model
 
-        r, m = self.runner, self.manager
+        r = self.runner
+        managers, releases, renew, capture = self.prepare_recapture()
         with set_current_vllm_config(r.vllm_config):
             torch.npu.synchronize()
             self.fence()
-            # FULL graphs are NPU objects. Synchronize all producers first,
-            # then explicitly retire device programs before dropping owners.
-            old = [weakref.ref(g) for g in m.graphs.values()]
-            for program in m.graphs.values():
-                program.reset()
-                self.destroyed += 1
-            if old:
-                del program
-            AclGraphSleepWakeupManager(r.vllm_config, lambda: r).sleep()
-            if self.keys():
+            self.replays.clear()
+            sleeper = AclGraphSleepWakeupManager(r.vllm_config, lambda: r)
+            old = [weakref.ref(g) for m in managers for g in m.graphs.values()]
+            if releases:
+                for release in releases:
+                    release()
+            else:
+                for program in self.manager.graphs.values():
+                    program.reset()
+                if old:
+                    del program
+            sleeper.sleep()
+            if self.inventory.scan():
                 raise RuntimeError("retired graph still active")
-            m.hidden_states = m.intermediate_tensors = None
-            m.aux_hidden_states = []
+            for m in managers:
+                for name, value in (("hidden_states", None), ("intermediate_tensors", None), ("aux_hidden_states", [])):
+                    if hasattr(m, name):
+                        setattr(m, name, value)
             gc.collect()
             if any(ref() is not None for ref in old):
                 raise RuntimeError("retired full graph still referenced")
-            _renew_graph_pool(r)
+            self.destroyed += len(old)
+            renew()
+            for m in managers:
+                if m is not self.manager:
+                    m.pool = self.manager.pool
             torch.npu.synchronize()
             self.fence()
-            _recapture_model(r)
+            capture()
             torch.npu.synchronize()
             self.fence()
             self.rebuilds += 1

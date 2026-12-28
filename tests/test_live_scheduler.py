@@ -245,15 +245,25 @@ class LiveScheduler(unittest.TestCase):
         self.assertEqual(self.call("plan", 4, max_num_scheduled_tokens=512)["target"],
                          {**limits, "max_num_scheduled_tokens": 512})
 
-    def test_prefill_requires_observable_independent_change(self):
+    def test_prefill_and_step_limits_share_one_rollback(self):
+        self.core.pause_generation("wait")
+        change = dict(max_num_active_reqs=2, max_num_scheduled_tokens=1024, long_prefill_token_threshold=512)
+        self.assertEqual(self.call("plan", **change)["target"], change)
+        applied = self.call("apply", **change)
+        self.assertEqual((applied["epoch"], applied["depth"]), (1, 1))
+        self.assertEqual(live._settings(self.s), (2, 1024, 512))
+        self.assertTrue(self.call("rollback", 1)["ok"])
+        self.assertEqual(live._settings(self.s), (8, 2048, 0))
+
+    def test_prefill_requires_observable_change(self):
         self.core.pause_generation("wait")
         before = self.call()
         for value in (-1, 0, 2048, 4096, 512.0, False, True, None, "512"):
             with self.subTest(value=value):
                 self.assertFalse(self.call("apply", long_prefill_token_threshold=value)["ok"])
                 self.assertEqual(self.call(), before)
-        self.assertEqual(self.call("plan", max_num_active_reqs=2, long_prefill_token_threshold=512)["code"],
-                         "INVALID_FIELDS")
+        self.assertEqual(self.call("plan", max_num_scheduled_tokens=512, long_prefill_token_threshold=512)["code"],
+                         "PREFILL_RANGE")
         with patch.object(self.s, "max_model_len", 256):
             self.assertEqual(self.call("plan", long_prefill_token_threshold=256)["code"], "PREFILL_RANGE")
         self.assertTrue(self.call("apply", max_num_scheduled_tokens=768)["ok"])

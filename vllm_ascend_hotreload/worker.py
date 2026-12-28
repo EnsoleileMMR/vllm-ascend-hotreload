@@ -118,23 +118,25 @@ class Slot:
         dist.monitored_barrier(group=group.cpu_group,timeout=timedelta(seconds=30),wait_all_ranks=True)
     def recapture(self):
         from vllm.config import set_current_vllm_config
-        from vllm_ascend.worker.sentinel.graph_recovery import _renew_graph_pool,_recapture_model
+        from .live.graph_runtime import lifecycle
         from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
         r,m=self.r,self.m
+        release,renew,capture=lifecycle(r,m)
         with set_current_vllm_config(r.vllm_config):
             torch.npu.synchronize()
             self.capture_fence("drained")
+            if release:release()
             AclGraphSleepWakeupManager(r.vllm_config,lambda:r).sleep()
             if self.graph_keys():raise RuntimeError("graphs still active")
             m.hidden_states=None
             m.intermediate_tensors=None
             m.aux_hidden_states=[]
             gc.collect()
-            _renew_graph_pool(r)
+            renew()
             torch.npu.synchronize()
             self.capture_fence("pool_ready")
             before=self.hits.copy()
-            _recapture_model(r)
+            capture()
             torch.npu.synchronize()
             self.capture_fence("captured")
             self.capture_hits=dict(self.hits-before)

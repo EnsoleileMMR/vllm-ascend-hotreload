@@ -55,9 +55,8 @@ async def change(c, spec, undo, out):
     workers = await ranks(c, "status")
     _healthy(c, workers)
     _graph_scope(c, workers)
-    shapes = workers[0]["graph"]["shapes"]
-    from .transaction import _check_shapes
-    _check_shapes(c, shapes, c.scheduler_state)
+    from .transaction import verification_plan
+    workload = verification_plan(c, workers[0]["graph"], c.scheduler_state)
     site, variant = spec["site"], spec["variant"]
     if undo:
         current = status(c)
@@ -77,7 +76,7 @@ async def change(c, spec, undo, out):
     rid = out["request_id"]
     t = time.perf_counter()
     try:
-        out["before"] = base = await verify(c, shapes)
+        out["before"] = base = await verify(c, workload)
     except Refused as exc:
         raise Uncertain("API baseline probe failed") from exc
     expected = _golden(c, base, undo, out)
@@ -88,7 +87,7 @@ async def change(c, spec, undo, out):
     c.host = None if undo else patch
     try:
         t = time.perf_counter()
-        out["after"] = trial = await verify(c, shapes)
+        out["after"] = trial = await verify(c, workload)
         out["timings"]["verify"] = time.perf_counter()-t
         _require(_same(expected, trial), "API candidate changes reference answers")
         _require(undo or patch.calls > calls, "API candidate not reached")
@@ -97,7 +96,7 @@ async def change(c, spec, undo, out):
         patch.install() if undo else patch.restore()
         c.host = patch if undo else None
         try:
-            out["restored"] = await verify(c, shapes)
+            out["restored"] = await verify(c, workload)
             if not _same(expected, out["restored"]):
                 raise Uncertain("API restoration drift")
         except Refused as failure:

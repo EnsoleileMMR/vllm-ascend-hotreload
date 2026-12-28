@@ -40,14 +40,15 @@ class _Probe:
             import torch
             self.capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
         node = ast.parse(factory.source).body[0]
-        call = ast.parse(self.name + ("(self)" if bound else "()")).body[0]
+        receiver = (node.args.posonlyargs + node.args.args)[0].arg if bound else ""
+        call = ast.parse(f"{self.name}({receiver})").body[0]
         node.body.insert(int(ast.get_docstring(node) is not None), call)
         self.code = _compile_body(node, factory.identity, factory.code.co_filename)
         if self.code.co_freevars != factory.code.co_freevars or self.name in self.globals:
             raise ValueError("incompatible entry probe")
 
     def add(self, member):
-        key = id(member.target.owner) if self.bound else None
+        key = id(member.target.method.__self__) if self.bound else None
         if key in self.members:
             raise ValueError("cannot attribute a shared static method to individual receivers")
         self.members[key] = member
@@ -98,7 +99,7 @@ def _receiver(target):
     if target.name in vars(target.owner):
         raise ValueError("an instance already overrides the selected definition")
     raw = target.base_method() if target.delegates else inspect.getattr_static(type(target.owner), target.name)
-    func = raw.__func__ if isinstance(raw, staticmethod) else raw
+    func = raw.__func__ if isinstance(raw, (staticmethod, classmethod)) else raw
     method = target.method
     if not inspect.isfunction(func) or getattr(method, "__func__", method) is not func:
         raise ValueError("descriptor or receiver changed")
@@ -112,7 +113,7 @@ class Definitions:
     Merely restoring an instance attribute would leave stale bound references.
     """
 
-    def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None):
+    def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None, roots=()):
         from .packages import _pin
         self.site = plan.site
         self.variant = self.digest = plan.variant
@@ -154,7 +155,7 @@ class Definitions:
             graph_roots = {f.identity["module"] + "." + f.identity["qualname"] for key, f in factories.items()
                            if key in plan.capture_targets}
             self.joint = Joint(bundle, graph_roots, standby=None if plan.recapture else standby,
-                               revision=plan.variant, prior=prior, sites=sites)
+                               revision=plan.variant, prior=prior, sites=sites, roots=roots)
 
     @property
     def calls(self):
@@ -239,7 +240,8 @@ class Definitions:
             if self.joint:
                 self.joint.reprobe()
             for member in self.members:
-                member.calls = member.capture_calls = member.errors = 0
+                if member.target.in_model:
+                    member.calls = member.capture_calls = member.errors = 0
                 member.install()
             for fn, probe in self.probes.items():
                 probe.install()
@@ -268,6 +270,11 @@ class Definitions:
     def restore(self):
         if not self._owned():
             raise RuntimeError("definition ownership lost")
+        # An escaped declaration without a predecessor must leave the sealed
+        # version intact. Check the entire undo set before changing any body.
+        checked = bool(self.joint and self.joint.sealed and self.joint.installed)
+        if checked:
+            self.joint.prepare_restore()
         self.installed = False
         for member in reversed(self.members):
             member.restore()
@@ -279,7 +286,7 @@ class Definitions:
                 self.probes[fn].remove()
                 self.observed.remove(fn)
         if self.joint:
-            self.joint.restore()
+            self.joint.restore(checked=checked)
         if not self._owned():
             raise RuntimeError("failed to restore original code")
 

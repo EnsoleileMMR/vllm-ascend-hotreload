@@ -201,9 +201,18 @@ def compact(reply):
                 continue
             if runtime.get("recapture"):
                 out["coverage"]["capture_calls"] = sum(s.get("capture_calls", 0) for s in stats)
+                graphs = [w.get("graph", {}) for w in engine.get(role, [])]
+                if graphs and all(g.get("descriptors") for g in graphs):
+                    coverage["graph_programs"] = sum(len(g["descriptors"]) for g in graphs)
+                    coverage["replayed_programs"] = sum(
+                        sum(g.get("replays", {}).get(key, 0) > 0 for key in g["descriptors"]) for g in graphs)
             if stats[0].get("rebuilt_chain"):
                 out["rebuilt_chain"] = stats[0]["rebuilt_chain"]
             if "joint" in stats[0]:
+                for field in ("rebound_references", "invalidated_caches"):
+                    value = sum(s.get("joint", {}).get(field, 0) for s in stats)
+                    if value:
+                        coverage[field] = value
                 if source.get("parameters"):
                     out["coverage"]["parameters"] = [s["joint"]["parameters"] for s in stats]
                 out["coverage"]["launches"] = {

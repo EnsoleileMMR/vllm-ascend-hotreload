@@ -83,6 +83,28 @@ class StepMethod(unittest.TestCase):
         self.assertEqual(self.obj.steps, [("begin", True), ("body", True), ("end", True)] * 3)
         self.assertEqual(torch.is_inference_mode_enabled(), before)
 
+    def test_no_grad_launcher_preserves_the_actual_wrapper(self):
+        module = types.ModuleType("vllm_ascend.example")
+        module.torch = torch
+        source = """class Launcher:
+    @torch.no_grad()
+    def call(self, value):
+        return value + 1, torch.is_grad_enabled()
+"""
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {module.__name__: module}):
+            path = Path(tmp) / "example.py"
+            path.write_text(source, encoding="utf8")
+            exec(compile(source, str(path), "exec"), vars(module))
+            edit = analyze("vllm_ascend/example.py", source, source.replace("+ 1", "+ 2"))
+            target = module.Launcher().call
+            original = target.__wrapped__
+            factory = method_factory(edit.identity(), edit.source)(target)
+            with torch.enable_grad():
+                self.assertEqual(factory(target, 3), (5, False))
+                self.assertTrue(torch.is_grad_enabled())
+            wrong = types.MethodType(torch.inference_mode()(original), target.__self__)
+            self.assertFalse(matches(wrong, edit.identity()))
+
     def test_never_drop_or_replace_the_context(self):
         guard = self.original.__wrapped__
         for wrong in [guard, guard.__wrapped__, torch.no_grad()(guard), torch.inference_mode(False)(guard),

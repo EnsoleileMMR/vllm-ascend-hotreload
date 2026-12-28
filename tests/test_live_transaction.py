@@ -69,9 +69,10 @@ class StackedModel(Model):
 class Rank:
     def __init__(self, index, shapes):
         self.rank = index
+        self.capture_shapes = tuple(shapes)
         model = Model()
         manager = NS(
-            graphs={Batch(n): model.forward() for n in shapes},
+            graphs={Batch(n): model.forward() for n in self.capture_shapes},
             _graphs_captured=bool(shapes),
             _capture_stream=lambda desc: None,
             needs_capture=lambda: bool(shapes),
@@ -85,6 +86,9 @@ class Rank:
             cudagraph_manager=manager,
         )
         self.participant = worker.Participant(self)
+        # This fixture replaces the NPU release/capture lifecycle, but uses
+        # the same descriptor probes and validates them before installation.
+        self.participant.graphs.prepare_recapture = self.participant.graphs.validate_hooks
         self.participant.graphs.recapture = self.recapture
         self.fail_capture = False
 
@@ -94,7 +98,8 @@ class Rank:
         if self.fail_capture:
             self.fail_capture = False
             raise RuntimeError("failed after old graph retirement")
-        for shape in self.participant.graphs.plan:
+        for n in self.capture_shapes:
+            shape = Batch(n)
             manager._capture_stream(shape)
             manager.graphs[shape] = self.model_runner.model.forward()
         self.participant.graphs.rebuilds += 1

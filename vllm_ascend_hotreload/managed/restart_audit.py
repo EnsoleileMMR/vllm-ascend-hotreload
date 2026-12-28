@@ -4,6 +4,7 @@ All inputs must come from the trusted operator. Hashes detect mixing of sessions
 and source versions. They cannot authenticate files provided by another party.
 """
 from ..live.transaction import _digest as score_digest
+from ..live.graph_runtime import evidence_keys
 from .ipc import MAX_OUT, decode
 from .planner import Rejected, digest
 from .restart_reference import _coverage, capture_ok, confirmed, verified
@@ -30,7 +31,7 @@ def _sample(data):
 
 
 def _identity(engine):
-    return [(w["rank"], w["resources"], w["graph"]["shapes"]) for w in engine["workers"]]
+    return [(w["rank"], w["resources"], w["graph"]["shapes"], w["graph"].get("descriptors")) for w in engine["workers"]]
 
 
 def _positive(value):
@@ -55,7 +56,7 @@ def _execution(meta, plan, trial, live, undo):
     plan_digest = digest(inner)
     first = runtime.get("engine_revision", plan["base_revision"])
     count = len(plan["modify"])
-    shapes = {str(x) for x in meta["shapes"]}
+    shapes = evidence_keys(meta)
     for result, start, end in ((trial, first, first), (live, first, first+1), (undo, first+1, first+2)):
         _require(result["expected_epoch"] == start and result["epoch"] == end and result.get("cores") == cores,
                  "a core identity or engine epoch changed")
@@ -79,6 +80,7 @@ def _execution(meta, plan, trial, live, undo):
             graph = row["graph"]
             _require(graph["ready"] is True and graph["kind"] == meta["graph"]
                      and graph["shapes"] == meta["shapes"] and graph["replays"] == sample["replay"][i]
+                     and graph.get("descriptors", {}) == meta.get("descriptors", {})
                      and type(graph["rebuilds"]) is int and graph["rebuilds"] >= int(inner["recapture"]),
                      "Worker graph state disagrees with cold configuration or final probe")
             if active and inner["recapture"]:

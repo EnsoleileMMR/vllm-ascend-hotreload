@@ -6,77 +6,24 @@ imported, and no source probe remains on the serving path.
 """
 import ast
 import __future__
-from collections import Counter
+from collections import ChainMap, Counter
 from hashlib import sha256
 from importlib.machinery import ModuleSpec, PathFinder
 import os
 from pathlib import Path
 import sys
-from types import CodeType, FunctionType, ModuleType
+from types import CellType, CodeType, FunctionType, ModuleType
 from uuid import uuid4
 
 from ..managed.source import _compile_body, _installed_node, _tree_hash
+from .bindings import _MISSING, Slots as _Slots, read as _read, references
 from .packages import _pin
 
-_MISSING = object()
 
-
-def _read(owner, name):
-    if type(owner) is dict:
-        return owner.get(name, _MISSING)
-    if type(owner) is FunctionType:
-        return getattr(owner, name)
-    return vars(owner).get(name, _MISSING)
-
-
-def _same_tile(value, expected):
+def _same_constant(value, expected):
     if expected is None:
         return value is _MISSING
-    return type(value) is int and value == expected
-
-
-class _Slots:
-    """Compare exact identities before writing, including on a partial abort."""
-
-    def __init__(self):
-        self.entries = {}
-        self.written = set()
-
-    def add(self, owner, name, value):
-        key = (id(owner), name)
-        old = _read(owner, name)
-        if key in self.entries:
-            if self.entries[key][3] is not value:
-                raise ValueError("conflicting changes to " + name)
-            return
-        if old is not value:
-            self.entries[key] = owner, name, old, value
-
-    def owned(self, covered=()):
-        return all(key in covered or _read(owner, name) is (new if key in self.written else old)
-                   for key, (owner, name, old, new) in self.entries.items())
-
-    def write(self, active):
-        for key in self.entries if active else reversed(self.entries):
-            if (key in self.written) == active:
-                continue
-            owner, name, old, new = self.entries[key]
-            if _read(owner, name) is not (old if active else new):
-                raise RuntimeError("lost ownership of " + name)
-            value = new if active else old
-            if type(owner) is dict:
-                if value is _MISSING:
-                    del owner[name]
-                else:
-                    owner[name] = value
-            elif value is _MISSING:
-                delattr(owner, name)
-            else:
-                setattr(owner, name, value)
-            if active:
-                self.written.add(key)
-            else:
-                self.written.remove(key)
+    return type(value) is type(expected) and type(value) in (int, bool, float) and repr(value) == repr(expected)
 
 
 def _module(name):
@@ -94,79 +41,64 @@ def _owner(module, name):
     return owner, key
 
 
+def _jit_body(kernel):
+    from ..managed.jit_chain import _inner
+    from ..managed.source import joint_jit
+    inner = _inner(kernel)
+    if inner:
+        depth, fn = inner
+        node = _installed_node(fn)
+        if depth == len(node.decorator_list) and joint_jit(node):
+            return fn
+    raise ValueError("unrecognized Triton decorator chain")
+
+
 def _check_function(original, item, name):
+    if "previous_import" in item:
+        provider, field = item["previous_import"]
+        if not field or original is _MISSING or _read(_module(provider), field) is not original:
+            raise ValueError("imported provider changed: " + name)
+        return
     if item["operation"] == "add":
         if original is not _MISSING:
             raise ValueError("definition already exists: " + name)
         return
-    if isinstance(original, staticmethod):
+    if isinstance(original, (staticmethod, classmethod)):
         original = original.__func__
-    fn = getattr(original, "fn", None) if item["kind"] == "triton" else original
+    is_jit = item.get("previous_kind", item["kind"]) == "triton"
+    fn = _jit_body(original) if is_jit else original
     if type(fn) is not FunctionType or _tree_hash(_installed_node(fn)) != item["before"]:
         raise ValueError("baseline definition changed: " + name)
     from .definitions import _compiled_body
     _compiled_body(fn, {"qualname": fn.__qualname__})
-    if item["kind"] == "triton" and not callable(getattr(original, "run", None)):
+    if is_jit and not callable(getattr(original, "run", None)):
         raise ValueError("unrecognized Triton launcher: " + name)
 
 
 def consumers(symbols):
-    """Follow live direct and module-qualified JIT references, including unchanged importers."""
-    from ..managed.jit_chain import _inner
-    sites = set(symbols)
-    result = set()
-    modules = [(name, module) for name, module in tuple(sys.modules.items())
-               if name.startswith(("vllm.", "vllm_ascend.")) and isinstance(module, ModuleType)]
-    for _ in range(16):
-        identities, parents = set(), {}
-        for site in sites:
-            namespace, _, key = site.rpartition(".")
-            owner = sys.modules.get(namespace)
-            if isinstance(owner, ModuleType) and key in vars(owner):
-                identities.add(id(vars(owner)[key]))
-                parents.setdefault(id(owner), set()).add(key)
-        if not identities:
-            break
-        more = set()
-        for name, mod in modules:
-            items = vars(mod).copy()
-            aliases = {key for key, obj in items.items() if id(obj) in identities}
-            qualified = {key: parents[id(obj)] for key, obj in items.items() if id(obj) in parents}
-            if not aliases and not qualified:
-                continue
-            for key, value in items.items():
-                if id(value) in identities:
-                    continue
-                inner = _inner(value)
-                fn = inner[1] if inner else value
-                if type(fn) is not FunctionType or fn.__globals__ is not vars(mod):
-                    continue
-                names = set(fn.__code__.co_names)
-                if aliases & names or any(q in names and names & members for q, members in qualified.items()):
-                    site = name + "." + key
-                    result.add(site)
-                    if inner:
-                        more.add(site)
-        if more <= sites:
-            break
-        sites.update(more)
-    else:
-        raise ValueError("JIT dependency depth exceeds the discovery budget")
-    return sorted(result)
+    from .dependencies import index
+    return index.consumers(symbols)
 
 
 def _changed_kernels(recipe):
     return [name + "." + key for name, row in recipe["modules"].items()
-            for key, item in row["definitions"].items()
-            if item["kind"] == "triton" and item["operation"] != "add"]
+            for key, item in (row["definitions"] | row.get("displaced", {})).items()
+            if item.get("previous_kind", item["kind"]) == "triton" and "previous_import" not in item
+            and item["operation"] != "add"]
 
 
-def _same_layout(a, b):
+def _extends(a, b):
     def definitions(row):
-        return {key: (v["kind"], v["operation"], v["before"]) for key, v in row["definitions"].items()}
-    return (a["base"] == b["base"] and a["imports"] == b["imports"]
-            and a.get("constants", {}).keys() == b.get("constants", {}).keys()
-            and definitions(a) == definitions(b))
+        return {key: (v["kind"], v["operation"], v["before"], v.get("previous_kind"), v.get("previous_import"))
+                for key, v in row["definitions"].items()}
+
+    def contains(old, new):
+        return all(new.get(k) == v for k, v in old.items())
+
+    return (a["base"] == b["base"] and contains(a["imports"], b["imports"])
+            and contains(a.get("displaced", {}), b.get("displaced", {}))
+            and a.get("constants", {}).keys() <= b.get("constants", {}).keys()
+            and contains(definitions(a), definitions(b)))
 
 
 def inspect_modules(bundle, prior=None):
@@ -177,12 +109,12 @@ def inspect_modules(bundle, prior=None):
         images = {authenticate(k, row).digest for k, row in bundle["artifacts"].items()}
         if len(images | _RESIDENT.keys()) > _LIMIT:
             raise ValueError("native residency budget reached, recycle Worker")
-    if prior and (not prior.sealed or not prior.owned() or prior.live.keys() != bundle["modules"].keys()):
+    if prior and (not prior.sealed or not prior.owned() or not prior.live.keys() <= bundle["modules"].keys()):
         raise ValueError("joint predecessor changed")
     for name, change in bundle["modules"].items():
-        if prior:
-            if (prior.live[name] is not _module(name)
-                    or not _same_layout(prior.recipe["modules"][name], change)):
+        retained = prior.recipe["modules"].get(name, {}) if prior else {}
+        if retained:
+            if prior.live[name] is not _module(name) or not _extends(retained, change):
                 raise ValueError("joint predecessor has different bindings: " + name)
         elif change["base"] is None:
             parent, _, leaf = name.rpartition(".")
@@ -196,14 +128,14 @@ def inspect_modules(bundle, prior=None):
         if change["base"] is not None and (not file or sha256(Path(file).read_bytes()).hexdigest() != change["base"]):
             raise ValueError("installed dependency differs: " + name)
         loaded[name] = mod
-        if prior:
-            # The previous version owns these live slots. Their installed
-            # source hashes were checked on first activation, before mutation.
-            continue
         for key, (old, _) in change.get("constants", {}).items():
-            if not _same_tile(_read(mod, key), old):
+            if key in retained.get("constants", {}):
+                continue
+            if not _same_constant(_read(mod, key), old):
                 raise ValueError("stale launch constant: " + name + "." + key)
-        for key, item in change["definitions"].items():
+        for key, item in (change["definitions"] | change.get("displaced", {})).items():
+            if key in retained.get("definitions", {}) or key in retained.get("displaced", {}):
+                continue
             owner, field = _owner(mod, key)
             _check_function(_read(owner, field), item, name + "." + key)
     changed = _changed_kernels(bundle)
@@ -232,8 +164,26 @@ def _leaf_scope(node, code, env):
     return {key: env[key] for key in free | {"__name__"}}
 
 
+def _trim_scope(scope, change):
+    """Drop unrelated module state from private JIT namespaces after linking."""
+    keep = {"__name__", "__file__", "__package__", "__builtins__", "__spec__", "tl", "triton"}
+    for item in change["definitions"].values():
+        if item["kind"] != "triton" or not item["source"]:
+            continue
+        for node in ast.walk(ast.parse(item["source"])):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                keep.add(node.id)
+            elif isinstance(node, ast.Constant) and type(node.value) is str:
+                # Runtime annotation resolution may consult a quoted type.
+                keep.add(node.value.partition(".")[0])
+    if keep.intersection({"globals", "locals", "eval", "exec", "vars"}):
+        return
+    for key in scope.keys() - keep:
+        del scope[key]
+
+
 class Joint:
-    def __init__(self, recipe, graph_roots, *, standby=None, revision=None, prior=None, sites=None):
+    def __init__(self, recipe, graph_roots, *, standby=None, revision=None, prior=None, sites=None, roots=()):
         self.live = inspect_modules(recipe, prior)
         self.mirrors, self.view_evidence = [], []
         if recipe.get("private_methods"):
@@ -242,8 +192,10 @@ class Joint:
         self.prior = prior
         self.sealed = False
         self.installed = False
-        self.guards = {}
+        self.guards = ChainMap()
         self.recipe = recipe
+        # The worker and sites already own these roots. Never retain an inventory.
+        self.roots = tuple(roots) + tuple(t.owner for t in (sites or {}).values())
         self.slots = _Slots()
         self.probes = _Slots()
         self.pins = []
@@ -322,20 +274,29 @@ class Joint:
                 raise ValueError("cyclic change to module imports")
             for name in ready:
                 change, owner, env = modules[name], self.live[name], scopes[name]
-                linked = self.prior is not None or change["base"] is not None
+                retained = self.prior.recipe["modules"].get(name, {}) if self.prior else {}
+                linked = bool(retained) or change["base"] is not None
                 for key, (old, new) in change.get("constants", {}).items():
-                    if self.prior:
-                        old = self.prior.recipe["modules"][name]["constants"][key][1]
-                    if not _same_tile(_read(owner, key), old):
+                    if key in retained.get("constants", {}):
+                        old = retained["constants"][key][1]
+                    if not _same_constant(_read(owner, key), old):
                         raise ValueError("launch constant changed: " + name + "." + key)
                     self.slots.add(owner, key, new)
                     env[key] = new
                 for key, (old, new) in change["imports"].items():
-                    if self.prior:
+                    inherited = key in retained.get("imports", {})
+                    if inherited:
                         old = new
                     symbol = name + "." + key
                     artifact = self.recipe.get("artifacts", {}).get(symbol)
-                    previous = self.prior.entries[symbol] if self.prior and artifact else imported(old, False)
+                    displaced = change.get("displaced", {}).get(key)
+                    if displaced and not inherited:
+                        previous = _read(owner, key)
+                        _check_function(previous, displaced, symbol)
+                        if displaced["kind"] == "triton":
+                            self._observe(Joint._watch_kernel, previous, symbol, True)
+                    else:
+                        previous = self.prior.entries[symbol] if inherited and artifact else imported(old, False)
                     if _read(owner, key) is not previous:
                         raise ValueError("stale import: " + name + "." + key)
                     if artifact:
@@ -343,7 +304,7 @@ class Joint:
                         if tuple(new) != (artifact["module"], artifact["entry"]):
                             raise ValueError("extension binding differs from declaration")
                         value = prepare(symbol, artifact)
-                        if self.prior and value is not previous:
+                        if (inherited or displaced) and value is not previous:
                             replaced[id(previous)] = previous, value, symbol
                         self._observe(Joint._watch_native, owner, key, symbol, artifact["sha256"], value)
                     else:
@@ -361,22 +322,33 @@ class Joint:
                     fresh = _MISSING
                     if item["source"]:
                         fresh = self._definition(name, key, change, item, env)
+                    previous_kind = (item["kind"] if key in retained.get("definitions", {}) else
+                                     "import" if "previous_import" in item
+                                     else item.get("previous_kind", item["kind"]))
+                    if previous_kind == "triton" and old is not _MISSING:
+                        self._observe(Joint._watch_kernel, old, full, True)
+                    if old is not _MISSING and previous_kind != "import" and (
+                            item["kind"] == "triton" or item["kind"] != previous_kind):
+                        replaced[id(old)] = (old, fresh, full)
                     if item["kind"] == "triton":
-                        if old is not _MISSING:
-                            replaced[id(old)] = (old, fresh, full)
-                            self._observe(Joint._watch_kernel, old, full, True)
                         if full in self.launches:
                             self._observe(Joint._watch_kernel, fresh, full)
                     elif fresh is not _MISSING:
-                        if old is not _MISSING:
-                            if type(old) is not FunctionType or type(fresh) is not FunctionType or old.__closure__:
+                        if old is not _MISSING and previous_kind == "python":
+                            if type(old) is not type(fresh):
+                                raise ValueError("helper descriptor changed: " + full)
+                            before, after = ((old.__func__, fresh.__func__) if type(old) in (staticmethod, classmethod)
+                                             else (old, fresh))
+                            if type(before) is not FunctionType or before.__closure__:
                                 raise ValueError("unsupported helper signature change: " + full)
                             for attr in ("__code__", "__defaults__", "__kwdefaults__", "__annotations__", "__doc__"):
-                                self.slots.add(old, attr, getattr(fresh, attr))
+                                self.slots.add(before, attr, getattr(after, attr))
                             fresh = old
                         self._observe(Joint._watch_helper, fresh, full, item["source"], name, key)
                     elif old is not _MISSING:
                         replaced[id(old)] = (old, fresh, full)
+                        if type(old) in (staticmethod, classmethod):
+                            replaced[id(old.__func__)] = old.__func__, fresh, full
                     if linked:
                         self.slots.add(obj, field, fresh)
                     if obj is owner:
@@ -385,7 +357,19 @@ class Joint:
                         else:
                             env[field] = fresh
                 pending.remove(name)
-        self._aliases(replaced)
+        for name, scope in scopes.items():
+            # New modules own their public namespace. Never trim one of those.
+            if scope is not vars(self.live[name]):
+                _trim_scope(scope, modules[name])
+        self.replacements = replaced
+        self.rebound = 0
+        self._discover_bindings()
+
+    def _discover_bindings(self):
+        """Discover newly stored references as well as aliases present at prepare."""
+        bound = references(self.replacements, self.roots, skip=self.slots.entries)
+        self.rebound += len(bound.entries)
+        self.slots.entries.update(bound.entries)
 
     def _definition(self, module, key, change, item, env):
         text = item["source"] + "\n"
@@ -412,6 +396,14 @@ class Joint:
                     self.leaves[symbol] = lease, cached
                     self.reused.append(symbol)
                     return cached
+        if item["kind"] == "triton":
+            from ..managed.source import joint_jit
+            from ..managed.jit_config import named_default
+            if not joint_jit(node, env):
+                raise ValueError("invalid or unbounded live tuning parameters: " + symbol)
+            for default in node.args.defaults + node.args.kw_defaults:
+                if isinstance(default, (ast.Subscript, ast.Name)) and not named_default(default, env):
+                    raise ValueError("unverified kernel default: " + symbol)
         local = {}
         exec(code, env, local)
         value = local[node.name]
@@ -421,16 +413,25 @@ class Joint:
             if lease is not None:
                 self.leaves[symbol] = lease, value
             return value
-        static = isinstance(value, staticmethod)
-        fn = value.__func__ if static else value
-        if type(fn) is not FunctionType or fn.__closure__ or "." in key and "__class__" in fn.__code__.co_names:
+        descriptor = type(value) if type(value) in (staticmethod, classmethod) else None
+        fn = value.__func__ if descriptor else value
+        if type(fn) is not FunctionType or fn.__closure__:
             raise ValueError("unsupported new helper: " + key)
+        body, closure = fn.__code__, None
+        if "." in key:
+            # Compile the class lexical scope just as the temporary probe does.
+            # Preserve name mangling and bind super() to the existing class.
+            body = _compile_body(node, {"module": module, "qualname": key}, filename)
+            if body.co_freevars == ("__class__",):
+                closure = (CellType(_owner(self.live[module], key)[0]),)
+            elif body.co_freevars:
+                raise ValueError("unknown helper closure: " + key)
         # Regular helpers see subsequent changes to the application's module
         # globals. Only the JIT specialization owns a private compile namespace.
-        fresh = FunctionType(fn.__code__, vars(self.live[module]), fn.__name__, fn.__defaults__)
+        fresh = FunctionType(body, vars(self.live[module]), fn.__name__, fn.__defaults__, closure)
         fresh.__kwdefaults__, fresh.__annotations__ = fn.__kwdefaults__, fn.__annotations__
         fresh.__qualname__ = key
-        return staticmethod(fresh) if static else fresh
+        return descriptor(fresh) if descriptor else fresh
 
     def _observe(self, watch, *args):
         # Keep the recipe for an interrupted undo, never the probe closures.
@@ -442,11 +443,11 @@ class Joint:
         if (not self.sealed or not self.installed or not self.owned() or self.recording_specs is None
                 or self.probes.entries):
             raise RuntimeError("cannot observe recovered graph bindings")
-        self.binaries.clear()
+        # Launch and helper totals belong to this revision. Graph evidence
+        # belongs only to the current generation. Graph-external helpers do
+        # not have to run during capture to retain their verified totals.
         self.recordings.clear()
-        self.parameters.clear()
-        self.native.clear()
-        self.launches = dict.fromkeys(self.launches, 0)
+        self.captures = dict.fromkeys(self.captures, 0)
         self.captures = dict.fromkeys(self.captures, 0)
         for watch, args in self.recording_specs:
             watch(self, *args)
@@ -456,7 +457,8 @@ class Joint:
         import torch
         capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
         self.entries[symbol] = entry
-        self.helpers[symbol] = self.captures[symbol] = 0
+        self.helpers.setdefault(symbol, 0)
+        self.captures[symbol] = 0
 
         def observed(*args, **kwargs):
             in_graph = capture and capture()
@@ -473,8 +475,8 @@ class Joint:
     def _watch_helper(self, raw, full, source, module, key):
         import torch
         capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
-        fn = raw.__func__ if isinstance(raw, staticmethod) else raw
-        self.helpers[full] = 0
+        fn = raw.__func__ if isinstance(raw, (staticmethod, classmethod)) else raw
+        self.helpers.setdefault(full, 0)
         self.captures[full] = 0
 
         def enter():
@@ -495,6 +497,11 @@ class Joint:
 
     def _watch_kernel(self, kernel, symbol, retired=False):
         import torch
+        # An autotuner can discard the compiled handle returned by run().
+        # Observe the innermost JIT launch, preserving the outer tuning cache.
+        body = _jit_body(kernel)
+        while kernel.fn is not body:
+            kernel = kernel.fn
         run = kernel.run
         parameters = self.recipe.get("parameters", {}).get(symbol)
         capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
@@ -524,55 +531,33 @@ class Joint:
 
         self.probes.add(kernel, "run", observed)
 
-    def _aliases(self, replaced):
-        if not replaced:
-            return
-        # Include already imported aliases outside the edited files. An
-        # explicit source import change owns its own slot and takes priority.
-        for name, module in tuple(sys.modules.items()):
-            if not isinstance(module, ModuleType) or name.partition(".")[0] not in ("vllm", "vllm_ascend"):
-                continue
-            for key, value in tuple(vars(module).items()):
-                entry = replaced.get(id(value))
-                if not entry or (id(module), key) in self.slots.entries:
-                    continue
-                old, fresh, full = entry
-                if fresh is _MISSING:
-                    raise ValueError(f"removed definition {full} still bound at {name}.{key}")
-                self.slots.add(module, key, fresh)
-
     def _late_aliases(self):
-        # from-import can also occur *after* publication. Recheck at the
-        # rollback fence before changing any binding, preserving abort state.
-        prior = {}
-        created = set()
+        # Late imports/registrations are not part of the original write set.
+        # Only reverse implementations actually created by this revision.
+        reverse, created = {}, set()
         for owner, key, old, new in self.slots.entries.values():
             if owner is sys.modules and old is _MISSING:
-                created.add(new)
-            if not isinstance(owner, ModuleType) or new is _MISSING:
-                continue
-            if (type(new) is FunctionType or isinstance(new, ModuleType) or callable(getattr(type(new), "run", None))
-                    or any(new is v for v in self.entries.values())):
-                previous = prior.setdefault(id(new), old)
-                if previous is _MISSING and old is not _MISSING:
-                    prior[id(new)] = old
-        for value in self.entries.values():
-            prior.setdefault(id(value), _MISSING)
-        if not prior:
-            return
-        for name, module in tuple(sys.modules.items()):
-            if (name.partition(".")[0] not in ("vllm", "vllm_ascend")
-                    or not isinstance(module, ModuleType) or module in created):
-                continue
-            for attr, value in tuple(vars(module).items()):
-                slot = (id(module), attr)
-                if slot in self.slots.entries or id(value) not in prior:
+                created.add(id(new))
+                reverse[id(new)] = new, old, key
+        for name, change in self.recipe["modules"].items():
+            mod = self.live[name]
+            for key in change["definitions"].keys() | change["imports"].keys():
+                owner, field = _owner(mod, key)
+                current = _read(owner, field)
+                symbol = name + "." + key
+                if current is _MISSING or (key in change["imports"] and symbol not in self.entries):
                     continue
-                old = prior[id(value)]
-                if old is _MISSING:
-                    raise RuntimeError(f"new external binding has no previous implementation: {name}.{attr}")
-                self.slots.entries[slot] = module, attr, old, value
-                self.slots.written.add(slot)
+                entry = self.slots.entries.get((id(owner), field))
+                if entry is None and id(mod) not in created:
+                    continue  # An in-place body update preserves all aliases.
+                previous = entry[2] if entry else _MISSING
+                if type(current) in (staticmethod, classmethod):
+                    current = current.__func__
+                    if type(previous) in (staticmethod, classmethod):
+                        previous = previous.__func__
+                reverse[id(current)] = current, previous, symbol
+        late = references(reverse, self.roots, skip=self.slots.entries, excluded=created, rollback=True)
+        self.slots.adopt_undo(late)
 
     def owned(self):
         if not all(row.valid() for row in self.mirrors):
@@ -585,6 +570,7 @@ class Joint:
         return True
 
     def install(self, observe):
+        self._discover_bindings()
         self.slots.write(True)
         self.installed = True
         if observe:
@@ -596,21 +582,22 @@ class Joint:
             # A late from-import during verification can retain an observer
             # even when the declaring module already has its built-in back.
             # Never reopen if the previous owner of that alias is unknown.
-            escaped = {id(value) for obj, _, _, value in self.probes.entries.values()
+            escaped = {id(value): (value, entry, key) for obj, key, entry, value in self.probes.entries.values()
                        if isinstance(obj, ModuleType)}
-            for name, module in tuple(sys.modules.items()):
-                if isinstance(module, ModuleType) and name.partition(".")[0] in ("vllm", "vllm_ascend"):
-                    for key, value in tuple(vars(module).items()):
-                        if id(value) in escaped:
-                            raise RuntimeError(f"native probe escaped to {name}.{key}")
+            if references(escaped, self.roots).entries:
+                raise RuntimeError("native probe escaped to an external binding")
         # Observers close over this revision. Release their references as
         # soon as all slots have been restored, even if cyclic GC is frozen.
         self.probes.entries.clear()
         if self.sealed or not self.installed:
             return
+        # The canary may have lazily initialized a registry. Include its slots
+        # in the same undo log before the final uninstrumented verification.
+        self._discover_bindings()
+        self.slots.write(True)
         # Freeze the exact installed version, including declarations in a
         # newly added module and unchanged aliases inherited from any parent.
-        self.guards = self.prior.guards.copy() if self.prior else {}
+        self.guards = self.prior.guards.new_child() if self.prior else ChainMap()
         for entry, (owner, key, _, value) in self.slots.entries.items():
             self.guards[entry] = owner, key, value
         for name, change in self.recipe["modules"].items():
@@ -621,15 +608,19 @@ class Joint:
                 item = change["definitions"].get(key)
                 if not item or obj is _MISSING:
                     continue
-                fn = obj.fn if item["kind"] == "triton" else obj.__func__ if isinstance(obj, staticmethod) else obj
+                fn = _jit_body(obj) if item["kind"] == "triton" else obj.__func__ if isinstance(obj, (staticmethod, classmethod)) else obj
                 if type(fn) is FunctionType:
                     self.guards[id(fn), "__code__"] = fn, "__code__", fn.__code__
         self.sealed = True
 
-    def restore(self):
-        self.seal()
+    def prepare_restore(self):
         if self.slots.written:
             self._late_aliases()
+
+    def restore(self, *, checked=False):
+        self.seal()
+        if not checked:
+            self.prepare_restore()
         if self.installed:
             for row in self.mirrors:
                 row.restore()
@@ -665,4 +656,6 @@ class Joint:
                 "captures": dict(self.captures), "binaries": dict(self.binaries),
                 "in_graph": self.in_graph, "recordings": self.recordings,
                 "unidentified": self.unidentified, "retired_calls": self.retired_calls,
-                "live_bindings": len(self.slots.written), "probes": len(self.probes.written)}
+                "rebound_references": self.rebound, "live_bindings": len(self.slots.written),
+                "invalidated_caches": sum(key == "_compiled_cache" for _, key in self.slots.written),
+                "probes": len(self.probes.written)}

@@ -102,6 +102,35 @@ class Report(unittest.TestCase):
         factory = source.method_factory(self.identity, self.edit.source)
         return Definitions(plan, sites, dict.fromkeys(keys, factory))
 
+    def test_classmethod_updates_cached_class_and_instance_dispatch(self):
+        before = BASE.replace("    def adjust(self, x):", "    @classmethod\n    def adjust(cls, x):")
+        self.load(before, before.replace("x + 4", "x + 9"))
+        self.runner.other = self.module.Helper()
+        self.runner.adjust_alias = self.module.Helper.adjust
+        previous = self.runner.other.adjust
+        sites, report = self.lookup()
+        self.assertEqual(len(sites), 1, report)
+        revision = self.change(sites)
+        revision.install()
+        self.assertEqual(self.runner.adjust_alias(1), 10)
+        self.assertEqual(previous(1), 10)
+        self.assertEqual(revision.stats()["member_calls"], [2])
+        revision.seal()
+        self.assertIs(previous.__func__, self.runner.other.adjust.__func__)
+        self.assertEqual(self.module.Helper.adjust(1), 10)
+        revision.restore()
+        self.assertEqual(previous(1), 5)
+
+    def test_shared_class_binding_preserves_model_scope_without_duplicate_probes(self):
+        before = BASE.replace("    def adjust(self, x):", "    @classmethod\n    def adjust(cls, x):")
+        self.load(before, before.replace("x + 4", "x + 6"))
+        self.runner.model.helper = self.module.Helper()
+        sites, report = self.lookup(graphs=True)
+        self.assertEqual(len(sites), 1, report)
+        self.assertEqual(report["process"]["level"], "L2")
+        self.assertIn("model.helper.adjust", report["process"]["references"])
+        self.assertTrue(next(iter(sites.values())).in_model)
+
     def test_direct_dispatch_is_distinct_from_inlined_and_fake_functions(self):
         from vllm_ascend_hotreload.live.plan import classify
         registry = {}
@@ -202,6 +231,31 @@ direct_register_custom_op(op_name="compute", op_func=run, fake_impl=fake, dispat
         with self.assertRaises(restart.NeedsRebuild):
             analyze_group(snapshot(before, after.replace("def run(x)", "def run(x, b=3)")))
 
+    def test_verified_input_guard_is_kept_around_a_replaced_launcher(self):
+        guards = types.ModuleType("vllm_ascend.sample_utils")
+        sys.modules[guards.__name__] = guards
+        exec("""from functools import wraps
+def input_guard(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs) + 10
+    return wrapper
+""", vars(guards))
+        before = ("from vllm_ascend.sample_utils import input_guard\n"
+                  "@input_guard\ndef apply(x):\n    return x + 4\n"
+                  + BASE.replace("return x * 2", "return apply(x)"))
+        self.load(before, before.replace("return x + 4", "return x + 8", 1))
+        outer = self.module.apply
+        sites, row = self.lookup()
+        self.assertTrue(sites, row)
+        revision = self.change(sites)
+        revision.install()
+        self.assertEqual(outer(1), 19)
+        revision.seal()
+        self.assertIs(self.module.apply, outer)
+        revision.restore()
+        self.assertEqual(outer(1), 15)
+
     def test_arbitrary_helper_cached_callback_and_unwrapped_restore(self):
         self.load()
         sites, row = self.lookup(graphs=True)
@@ -243,6 +297,21 @@ class Runner(OptionalProfile):"""))
             setattr(self.runner, name, None)
         del self.runner.adaptive_verification
         self.assertFalse(self.lookup(compiled=True)[0])
+
+    def test_capture_alias_and_reordered_guard_are_equivalent(self):
+        self.load(BASE.replace("class Runner:", """class Runner:
+    def capture_model(self, profile_only=False):
+        manager = self.cudagraph_manager
+        manager.capture()
+        if not profile_only and self.adaptive_verification is not None:
+            self.profile_adaptive_verification()
+    def profile_adaptive_verification(self):
+        self.execute_model(1)
+"""))
+        self.runner.adaptive_verification = self.runner.speculator = self.runner.speculative_config = None
+        self.assertTrue(self.lookup(compiled=True, graphs=True)[0])
+        self.runner.speculator = object()
+        self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
 
     def test_cleared_field_does_not_prove_a_branch_was_inactive_during_capture(self):
         self.load(BASE.replace("class Runner:", """from tests.test_runtime_discovery import TemporaryCapture

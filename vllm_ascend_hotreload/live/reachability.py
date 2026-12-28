@@ -38,30 +38,62 @@ def _inactive_profile(node, runner):
     for name in ("speculative_config", "speculator", "adaptive_verification"):
         if name not in storage or storage[name] is not None or _descriptor(type(runner), name) is not None:
             return None
-    guard = ast.parse("self.adaptive_verification is not None and not profile_only", mode="eval").body
+    def attribute(expr, name):
+        return (isinstance(expr, ast.Attribute) and expr.attr == name
+                and isinstance(expr.value, ast.Name) and expr.value.id == "self")
+
+    def disabled(test):
+        terms = test.values if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
+        return any(isinstance(t, ast.Compare) and attribute(t.left, "adaptive_verification")
+                   and len(t.ops) == 1 and isinstance(t.ops[0], ast.IsNot)
+                   and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value is None
+                   for t in terms)
+
+    # Track simple local aliases in the same block, with exactly one assignment.
+    # Never infer an inactive branch from fields that may have been written here.
+    from collections import Counter
+    writes = Counter(n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+    if any(attribute(n, "adaptive_verification") and not isinstance(n.ctx, ast.Load) for n in ast.walk(node)):
+        return None
     for block in ast.walk(node):
         if not isinstance(block, (ast.With, ast.FunctionDef, ast.If)):
             continue
-        recorded = False
+        aliases, recorded = set(), False
         for stmt in block.body:
-            if (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
-                    and ast.unparse(stmt.value.func) == "self.cudagraph_manager.capture"):
-                recorded = True
-            if (recorded and isinstance(stmt, ast.If)
-                    and ast.dump(stmt.test) == ast.dump(guard)
-                    and isinstance(stmt.body[0], ast.Expr)
-                    and ast.unparse(stmt.body[0].value) == "self.profile_adaptive_verification()"):
-                return stmt.body[0].value
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                    and writes[stmt.targets[0].id] == 1 and attribute(stmt.value, "cudagraph_manager")):
+                aliases.add(stmt.targets[0].id)
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                fn = stmt.value.func
+                if isinstance(fn, ast.Attribute) and fn.attr == "capture":
+                    recorded |= (attribute(fn.value, "cudagraph_manager")
+                                 or isinstance(fn.value, ast.Name) and fn.value.id in aliases)
+            if recorded and isinstance(stmt, ast.If) and disabled(stmt.test):
+                first = stmt.body[0]
+                if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+                        and attribute(first.value.func, "profile_adaptive_verification")):
+                    return first.value
     return None
 
 
 def _calls(fn, possible, *, direct, capture_runner=None):
-    """Check actual call expressions. Merely storing a bound method is not a call."""
+    from .dependencies import index
     try:
-        node = _installed_node(fn)
+        if capture_runner is not None:
+            # This exception depends on mutable runner state, never cache it.
+            names = _call_names(fn, direct, capture_runner)
+        else:
+            names = index.names(fn.__code__, "direct" if direct else "calls",
+                                lambda _: _call_names(fn, direct, None))
     except (OSError, TypeError, SyntaxError, IndexError, ValueError):
-        # Unavailable source can only add dependencies, never discharge them.
+        # Source unavailable: retain the conservative bytecode edges.
         return possible
+    return possible & names
+
+
+def _call_names(fn, direct, capture_runner):
+    """Check actual call expressions. Merely storing a bound method is not a call."""
+    node = _installed_node(fn)
     inactive = _inactive_profile(node, capture_runner) if capture_runner is not None else None
     names = set()
     for item in ast.walk(node):
@@ -78,7 +110,7 @@ def _calls(fn, possible, *, direct, capture_runner=None):
         elif (isinstance(callee, ast.Call) and isinstance(callee.func, ast.Name)
               and callee.func.id == "getattr" and len(callee.args) >= 2 and isinstance(callee.args[1], ast.Constant)):
             names.add(callee.args[1].value)
-    return possible & names
+    return names
 
 
 def _implementation(value):
@@ -250,6 +282,16 @@ def dependencies(index, identity, sites, references):
     if runner is not None and (_descriptor(type(runner), "__getattribute__") is not object.__getattribute__
                                or sum(type(o) is type(runner) for o in index.owners.values()) > 1):
         runner = None
+    optional = impact.pop("optional_profile", None)
+    if (optional and runner is not None and type(runner) in classes
+            and optional == type(runner).__qualname__ + ".capture_model"
+            and "capture_model" not in _mapping(runner)):
+        capture = _function(_descriptor(type(runner), "capture_model"))
+        if capture and capture.__module__ == symbol[0]:
+            # The signed source graph has no other path. Re-check the live
+            # optional edge; all other runtime paths are still merged below.
+            if not _calls(capture, {"profile_adaptive_verification"}, direct=True, capture_runner=runner):
+                impact.pop("graph", None)
     functions, helpers = _module_callers(symbol) if standalone else (None, {})
     for cls, (aliases, direct) in classes.items():
         edges = _live_edges(cls, symbol, aliases, direct, functions=functions,

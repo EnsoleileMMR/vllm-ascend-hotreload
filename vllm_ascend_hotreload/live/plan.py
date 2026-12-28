@@ -1,6 +1,6 @@
 """A change's implementation type and the resources it invalidates are independent."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,38 @@ class Plan:
     recapture: bool
     targets: tuple[str, ...] = ()
     capture_targets: tuple[str, ...] = ()
+
+    def definitions(self, targets, live, bundle=None, *, engine=False):
+        """Compose one ordered revision across Python, JIT, native and graph resources."""
+        if engine and (bundle or self.recapture):
+            raise ValueError("scheduler cannot own device resources")
+        levels = list(self.levels)
+        links = []
+        if bundle:
+            levels = ["L0"]
+            if any(m["views"] for m in bundle.get("private_methods", {}).values()):
+                links.append("checkpoint_cpu_mirrors")
+            if bundle.get("artifacts"):
+                links.append("load_extensions")
+            links.append("link_revision")
+            if bundle["jit"]:
+                links.append("rebuild_changed_jit")
+                levels.append("L1")
+            if bundle.get("artifacts"):
+                levels.append("L3")
+            if self.recapture:
+                levels.append("L2")
+        actions = []
+        for step in self.actions:
+            if step == "bind_method":
+                actions.extend(links)
+                actions.append("swap_definition")
+            elif step == "commit":
+                actions.extend(("remove_probes_and_reverify", "commit"))
+            elif not (engine and step == "verify_resources"):
+                actions.append(step)
+        captured = tuple(k for k in targets if self.recapture and k in live and live[k].in_model)
+        return replace(self, actions=tuple(actions), levels=tuple(levels), targets=targets, capture_targets=captured)
 
     def to_dict(self):
         result = asdict(self)

@@ -7,29 +7,69 @@ import sys
 import tempfile
 import threading
 
-_RESIDENT = {}
+
+class ImagePool(dict):
+    """The loader can retain addresses after a failed import. Never evict a slot."""
+
+    def __init__(self):
+        super().__init__()
+        self.sizes = {}
+
+
+_RESIDENT = ImagePool()
+_TENSORS = ImagePool()
 _LIMIT = 8
-_LOADING = threading.Lock()
+_LOADING = threading.RLock()
 
 
-def load_image(name, digest, payload, *, cache=None, limit=_LIMIT):
+def residency():
+    # Input sizes are exact. They do not claim to measure mapped pages or HBM.
+    with _LOADING:
+        pools = (_RESIDENT, _TENSORS)
+        return {"resident_extensions": sum(len(pool) for pool in pools),
+                "resident_image_bytes": sum(pool.sizes.get(key, 0) for pool in pools for key in pool),
+                "failed_extensions": sum(value is None for pool in pools for value in pool.values())}
+
+
+def _load_checked(name, digest, payload, cache, limit, *, validate=None, probe=None):
+    """Share slot accounting and failure handling across all native entry routes.
+
+    Callers already authenticated bytes and constrained the module name. Only
+    successful initial validation and any device probe publish a usable image.
+    """
+    with _LOADING:
+        if digest in cache:
+            module = cache[digest]
+            if module is None:
+                raise ValueError("native image failed or is still loading, recycle Worker")
+            if validate:
+                validate(module)
+            return module
+        if len(cache) >= limit:
+            raise ValueError("native residency budget reached, recycle Worker")
+        from ..artifacts import load
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / (name + ".so")
+            path.write_bytes(payload)
+            cache[digest] = None
+            if isinstance(cache, ImagePool):
+                cache.sizes[digest] = len(payload)
+            module = load("live_" + digest + "." + name, path)
+        if validate:
+            validate(module)
+        if probe:
+            probe(module)
+        cache[digest] = module
+        return module
+
+
+def load_image(name, digest, payload, *, cache=None, limit=_LIMIT, validate=None):
     if (not isinstance(name, str) or not re.fullmatch("rsi_[A-Za-z0-9_]{1,92}", name)
             or not isinstance(payload, bytes) or len(payload) > 64 * 1024**2
             or not payload.startswith(b"\x7fELF") or sha256(payload).hexdigest() != digest):
         raise ValueError("native image format or digest mismatch")
     cache = _RESIDENT if cache is None else cache
-    with _LOADING:
-        if digest not in cache:
-            if len(cache) >= limit:
-                raise ValueError("native residency budget reached, recycle Worker")
-            from ..artifacts import load
-            with tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / (name + ".so")
-                path.write_bytes(payload)
-                # CPython may keep an image mapped even after a failed import.
-                cache[digest] = None
-                cache[digest] = load("live_" + digest + "." + name, path)
-        return cache[digest]
+    return _load_checked(name, digest, payload, cache, limit, validate=validate)
 
 
 def authenticate(symbol, row):
@@ -60,5 +100,6 @@ def entry_point(module, row, symbol):
 
 def prepare(symbol, row):
     grant = authenticate(symbol, row)
-    module = load_image(row["module"], grant.digest, grant.payload)
+    module = load_image(row["module"], grant.digest, grant.payload,
+                        validate=lambda image: entry_point(image, row, symbol))
     return entry_point(module, row, symbol)

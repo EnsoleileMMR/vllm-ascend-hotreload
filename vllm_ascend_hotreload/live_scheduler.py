@@ -356,7 +356,7 @@ class _LiveLimits:
             return reply("INVALID_ACTION")
         fields = payload.keys() - {"action", "expected_epoch"}
         if action in ("plan", "apply"):
-            if not fields or not fields.issubset(_FIELDS) or (_PREFILL in fields and len(fields) != 1):
+            if not fields or not fields.issubset(_FIELDS):
                 return reply("INVALID_FIELDS")
         elif fields:
             return reply("INVALID_FIELDS")

@@ -48,8 +48,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                                         "expected_revision": revision}}
         if not (automatic and not approval and previous.get("scope") == "complete_worktree"
                 and previous.get("strategy") in ("swap_definition", "joint_update")
-                and previous.get("validation") == "unchanged_baseline"
-                and not current["runtime"].get("recapture")):
+                and previous.get("validation") == "unchanged_baseline"):
             raise error
         parents = {(m["path"], m["qualname"]): m for m in previous["definitions"]}
     bundle = None
@@ -58,12 +57,11 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         if not snapshot.files:
             raise error
         edits, bundle = await resolve_group(snapshot, workspace, lookup)
-        # Repeated tuning of a retained revision keeps its ownership boundary.
-        # Recheck all imports and bindings on each participant during prepare.
-        def layout(group):
-            return ([(v["symbol"], v["kind"], v["operation"]) for v in group["changes"]],
-                    group["launches"], group["dependencies"])
-        if layout(previous) != layout(bundle) or parents.keys() != {(e.path, e.qualname) for e, _ in edits}:
+        # A successor can grow the ownership boundary. Every previous binding
+        # must be accounted for and checked against its live owner at prepare.
+        def retained(group):
+            return {(v["symbol"], v["kind"]) for v in group["changes"]}
+        if not retained(previous) <= retained(bundle):
             raise error
     else:
         try:
@@ -101,8 +99,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         # Auxiliary Python bindings can be used in another process even if
         # the changed launch site itself only exists on the Worker.
         for module, group in bundle["modules"].items():
-            for key, item in group["definitions"].items():
-                if item["kind"] != "python" or not item["before"]:
+            for key, item in (group["definitions"] | group.get("displaced", {})).items():
+                if item.get("previous_kind", item["kind"]) != "python" or not item["before"]:
                     continue
                 identity = {"module": module, "qualname": key, "kind": "python", "before": item["before"],
                             "file_hash": group["base"]}
@@ -228,11 +226,32 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),
                       parent_definitions=len(parents), parent_strategy=previous["strategy"])
+        captured = set(current["runtime"].get("capture_targets", ()))
+        if current["runtime"].get("recapture"):
+            if not captured:
+                raise error
+            source["parent_capture_targets"] = sorted(captured)
         if previous["strategy"] == "joint_update":
             source["parent_parameters"] = previous.get("parameters", {})
+            # The prior scope can be smaller. Keep just its verification
+            # contract, never the nested receipt or source of every ancestor.
+            source["parent_joint"] = {
+                "helpers": sorted({v["symbol"] for v in previous["changes"]
+                                   if v["kind"] == "python" and v["operation"] in ("add", "modify")}
+                                  - {m["module"] + "." + m["qualname"] for m in previous["definitions"]}),
+                "launches": previous["launches"],
+                "native": sorted(previous.get("artifacts", {})),
+            }
+            if captured:
+                from .changes import _closure
+                graph_roots = {m["module"] + "." + m["qualname"] for m in previous["definitions"]
+                               if captured.intersection(m["receivers"])}
+                affected = _closure(previous["dependencies"], graph_roots)
+                observed = set().union(*source["parent_joint"].values())
+                source["parent_joint"]["in_graph"] = sorted(affected & observed)
             if previous.get("artifacts"):
                 source["parent_artifacts"] = previous["artifacts"]
-        if owner == "mixed":
+        if owner == "mixed" or captured:
             source["parent_receivers"] = [m["receivers"] for m in parents.values()]
     if pin:
         source.update(validation="cold_target", approved_pin=pin)

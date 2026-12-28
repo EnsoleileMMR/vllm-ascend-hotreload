@@ -214,6 +214,19 @@ class Quick(unittest.TestCase):
         self.assertEqual(info["coverage"], {"workers": 2, "hit_workers": 1, "calls": 4, "capture_calls": 4})
         self.assertEqual(info["rebuilt_chain"], ["inner", "kernel"])
 
+    def test_compact_counts_distinct_graph_programs_and_rebound_worker_slots(self):
+        plan = {"spec": {"kind": "python"}, "modify": ["worker:0", "worker:1"],
+                "runtime": {"kind": "python", "levels": ["L0", "L1", "L2"], "recapture": True}}
+        workers = [{"graph": {"descriptors": {"4-main": {}, "4-draft": {}},
+                              "replays": {"4-main": 8, "4-draft": n, "unexpected": 7}},
+                    "active": {"stats": {"calls": 1, "joint": {"rebound_references": 2,
+                                                              "invalidated_caches": n}}}}
+                   for n in (0, 1)]
+        info = quick.compact({"code": "REJECTED", "plan": plan, "evidence": {"workers": workers}})
+        data = info["coverage"]
+        self.assertEqual((data["graph_programs"], data["replayed_programs"]), (4, 3))
+        self.assertEqual((data["rebound_references"], data["invalidated_caches"]), (4, 1))
+
     def test_no_partial_change_or_invalid_arguments(self):
         reply = {"code": "COLD_START_REQUIRED", "source": {
             "blockers": [{"code": "INITIALIZER_DEPENDENCY"}], "next_action": "serve --boot-worktree DIR"}}

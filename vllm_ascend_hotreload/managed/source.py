@@ -72,7 +72,7 @@ def dispatch_declarations(tree):
         op = getattr(kw.get("op_name"), "value", None)
         if (None not in kw and "target_lib" not in kw and isinstance(kw.get("fake_impl"), ast.Name)
                 and isinstance(kw.get("op_func"), ast.Name) and type(op) is str and op.isidentifier()
-                and getattr(kw.get("dispatch_key"), "value", None) == "PrivateUse1"):
+                and ("dispatch_key" not in kw or getattr(kw["dispatch_key"], "value", None) == "PrivateUse1")):
             result[kw["op_func"]] = "vllm::" + op
     return result
 
@@ -81,18 +81,36 @@ def plain_jit(node):
     """Allow the exact decorator forms on the registered Ascend launchers."""
     if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
         return False
-    decorator, = node.decorator_list
+    return _jit_decorator(node, node.decorator_list[0])
+
+
+def _jit_decorator(node, decorator):
     if ast.unparse(decorator) == "triton.jit":
         return True
     if (not isinstance(decorator, ast.Call) or ast.unparse(decorator.func) != "triton.jit"
-            or decorator.args or len(decorator.keywords) != 1):
-        return False
-    kw, = decorator.keywords
-    if kw.arg != "do_not_specialize" or not isinstance(kw.value, (ast.Tuple, ast.List)):
+            or decorator.args):
         return False
     args = {arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
-    return all(isinstance(item, ast.Constant) and type(item.value) is str and item.value in args
-               for item in kw.value.elts)
+    options = {"do_not_specialize", "do_not_specialize_on_alignment"}
+    return (len({kw.arg for kw in decorator.keywords}) == len(decorator.keywords)
+            and all(kw.arg in options and isinstance(kw.value, (ast.Tuple, ast.List))
+                    and all(isinstance(item, ast.Constant) and type(item.value) is str and item.value in args
+                            for item in kw.value.elts) for kw in decorator.keywords))
+
+
+def joint_jit(node, env=None):
+    """Reconstruct the complete tuning chain, with a fresh specialization cache."""
+    from .jit_config import wrappers_supported
+    if not isinstance(node, ast.FunctionDef) or not node.decorator_list:
+        return False
+    *wrappers, jit = node.decorator_list
+    return _jit_decorator(node, jit) and wrappers_supported(wrappers, env)
+
+
+def conditional_jit(node):
+    """An unchanged feature gate is never re-executed. Live ownership proves the branch."""
+    return (isinstance(node, ast.If) and isinstance(node.test, ast.Name) and not node.orelse
+            and all(joint_jit(fn) for fn in node.body))
 
 
 def _uses_class(node):
@@ -114,15 +132,22 @@ def _local_callbacks(node):
     """
     items = list(ast.walk(node))
     calls = {part.func for part in items if isinstance(part, ast.Call)}
+    grids = {f.slice for f in calls if isinstance(f, ast.Subscript)}
     local = {kw.value for part in items if isinstance(part, ast.Call) and isinstance(part.func, ast.Name)
              and part.func.id in ("max", "min", "sorted") for kw in part.keywords
              if kw.arg == "key" and isinstance(kw.value, ast.Lambda)}
+    local.update(value for value in grids if isinstance(value, ast.Lambda))
     for part in items:
-        if part is node or not isinstance(part, ast.FunctionDef) or part.decorator_list:
+        if isinstance(part, ast.FunctionDef) and part is not node and not part.decorator_list:
+            name, fn, allowed = part.name, part, calls | grids
+        elif (isinstance(part, ast.Assign) and len(part.targets) == 1
+              and isinstance(part.targets[0], ast.Name) and isinstance(part.value, ast.Lambda)):
+            name, fn, allowed = part.targets[0].id, part.value, grids
+        else:
             continue
-        refs = [x for x in items if isinstance(x, ast.Name) and x.id == part.name]
-        if refs and all(x in calls for x in refs):
-            local.add(part)
+        refs = [x for x in items if isinstance(x, ast.Name) and x.id == name and isinstance(x.ctx, ast.Load)]
+        if refs and all(x in allowed for x in refs):
+            local.add(fn)
     return local
 
 
@@ -132,13 +157,17 @@ def _validate_method(node, module, qualname):
     decorators = [ast.unparse(d) for d in node.decorator_list]
     standalone = "." not in qualname
     static = not standalone and decorators == ["staticmethod"]
-    guarded = ((decorators == ["runtime_guard_sample_tokens"] and (module, qualname) == _GUARDED)
+    class_bound = not standalone and decorators == ["classmethod"]
+    guarded = ((decorators in (["torch.inference_mode()"], ["torch.no_grad()"], ["input_guard"])
+                and (module, qualname) not in (_STEP, _GUARDED))
+               or (decorators == ["runtime_guard_sample_tokens"] and (module, qualname) == _GUARDED)
                or (decorators == ["torch.inference_mode()", "runtime_guard_step"]
                    and (module, qualname) == _STEP))
-    if (decorators and not static and not guarded) or ((static or standalone) and _uses_class(node)):
-        raise Rejected("UNSUPPORTED_METHOD", "expected a synchronous instance method or staticmethod")
+    if (decorators and not (static or class_bound or guarded)) or ((static or standalone) and _uses_class(node)):
+        raise Rejected("UNSUPPORTED_METHOD", "unsupported synchronous method decorator")
     positional = node.args.posonlyargs + node.args.args
-    if (not (static or standalone) and (not positional or positional[0].arg != "self")) or node.name.startswith("__"):
+    receiver = "cls" if class_bound else "self"
+    if (not (static or standalone) and (not positional or positional[0].arg != receiver)) or node.name.startswith("__"):
         raise Rejected("REQUIRES_RESTART", "initialization, special methods and non-instance targets need an adapter")
     forbidden = (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.FunctionDef,
                  ast.Yield, ast.YieldFrom, ast.Lambda, ast.Await, ast.Import, ast.ImportFrom)
@@ -154,6 +183,9 @@ def _validate_method(node, module, qualname):
         if isinstance(part, ast.ImportFrom) and not part.level and part.module and (
                 part.module.split(".")[0] in {"vllm", "vllm_ascend", "torch", "triton"}
                 and all(alias.name != "*" for alias in part.names)):
+            continue
+        if isinstance(part, ast.Import) and all(
+                alias.name.split(".")[0] in {"vllm", "vllm_ascend", "torch", "triton"} for alias in part.names):
             continue
         if isinstance(part, forbidden):
             raise Rejected("UNSUPPORTED_METHOD", "nested code, imports, generators or static class access need review")
@@ -262,20 +294,39 @@ def _definition_edit(path, module, old, new, key, *, complete=False):
     return Edit(path, module, key, _tree_hash(old[key]), _tree_hash(node), source, kind, baseline)
 
 
-def _inference_body(wrapper, runner):
-    """Recognize PyTorch's enabled inference context, never a general context manager."""
+def _context_code(decorator, live):
+    """Some PyTorch builds relabel context frames with CodeType.replace()."""
+    for template in decorator.__code__.co_consts:
+        if template is live:
+            return True
+        if (type(template) is not types.CodeType or template.co_freevars != live.co_freevars
+                or template.co_filename != live.co_filename or template.co_firstlineno != live.co_firstlineno):
+            continue
+        # Only the two display names may change. The bytecode, defaults
+        # captured by the closure, and context owner are still verified.
+        labels = {"co_name": live.co_name}
+        if hasattr(live, "co_qualname"):
+            labels["co_qualname"] = live.co_qualname
+        if template.replace(**labels) == live:
+            return True
+    return False
+
+
+def _inference_body(wrapper, runner, mode_name="inference_mode"):
+    """Recognize the declared PyTorch mode and verify the captured owner."""
     torch = sys.modules.get("torch")
     context = sys.modules.get("torch.utils._contextlib")
     decorator = getattr(context, "context_decorator", None)
-    mode = getattr(torch, "inference_mode", None)
+    mode = getattr(torch, mode_name, None)
     if (not isinstance(mode, type) or getattr(runner, "torch", None) is not torch
             or not inspect.isfunction(decorator) or wrapper.__globals__ is not vars(context)
-            or not any(code is wrapper.__code__ for code in decorator.__code__.co_consts)
+            or not _context_code(decorator, wrapper.__code__)
             or wrapper.__code__.co_freevars != ("ctx_factory", "func")):
         raise ValueError("unrecognized inference context")
     factory, inner = (cell.cell_contents for cell in wrapper.__closure__)
     if (not inspect.ismethod(factory) or type(factory.__self__) is not mode
-            or factory.__func__ is not mode.clone or getattr(factory.__self__, "mode", None) is not True
+            or factory.__func__ is not mode.clone
+            or mode_name == "inference_mode" and getattr(factory.__self__, "mode", None) is not True
             or not inspect.isfunction(inner) or wrapper.__wrapped__ is not inner):
         raise ValueError("inference context owner changed")
     return inner
@@ -292,7 +343,22 @@ def _guard_body(wrapper):
     elif identity == _GUARDED:
         name, captured = "runtime_guard_sample_tokens", "sample_tokens_fn"
     else:
-        raise ValueError("unrecognized guarded method")
+        owner = sys.modules.get(identity[0])
+        body = wrapper.__wrapped__
+        if (owner is None or not inspect.isfunction(body) or body.__globals__ is not vars(owner)
+                or (body.__module__, body.__qualname__) != identity):
+            raise ValueError("inference wrapper owner changed")
+        decorators = [ast.unparse(d) for d in _installed_node(body).decorator_list]
+        if decorators in (["torch.inference_mode()"], ["torch.no_grad()"]):
+            mode = "no_grad" if decorators == ["torch.no_grad()"] else "inference_mode"
+            return _inference_body(wrapper, owner, mode)
+        if decorators != ["input_guard"]:
+            raise ValueError("unrecognized launcher wrapper")
+        guard = vars(owner).get("input_guard")
+        hooks = sys.modules.get(guard.__module__) if inspect.isfunction(guard) else None
+        if hooks is None or not guard.__module__.startswith(("vllm.", "vllm_ascend.")):
+            raise ValueError("unrecognized input guard owner")
+        runner, name, captured = owner, "input_guard", "fn"
     guard = getattr(hooks, name, None)
     body = getattr(wrapper, "__wrapped__", None)
     if ((wrapper.__module__, wrapper.__qualname__) != identity
@@ -370,7 +436,9 @@ def matches(original, identity, checkout=None):
         node = _installed_node(func)
         static, guarded = _validate_method(node, identity["module"], identity["qualname"])
         wrapped = func is not getattr(original, "__func__", original)
-        if static != inspect.isfunction(original) or guarded != wrapped:
+        class_bound = any(isinstance(d, ast.Name) and d.id == "classmethod" for d in node.decorator_list)
+        if (static != inspect.isfunction(original) or guarded != wrapped or
+                class_bound != isinstance(getattr(original, "__self__", None), type)):
             return False
         return _tree_hash(node) == identity["before"]
     except (ValueError, OSError, TypeError, SyntaxError, Rejected, IndexError):

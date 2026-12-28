@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from vllm_ascend_hotreload.live import native
+from vllm_ascend_hotreload.live import extensions, native
 
 
 class NativeBudgetTest(unittest.TestCase):
@@ -38,6 +38,25 @@ class NativeBudgetTest(unittest.TestCase):
                 native.materialize("copy", self.key, data)
         self.assertFalse(native._resident)
         self.loader.assert_not_called()
+
+    def test_shared_image_accounting_includes_failed_imports_without_retry(self):
+        bad = b"\x7fELFbroken"
+        key = sha256(bad).hexdigest()
+        with patch.object(extensions, "_RESIDENT", extensions.ImagePool()), \
+                patch.object(extensions, "_TENSORS", extensions.ImagePool()), \
+                patch.object(native, "_resident", extensions._TENSORS):
+            self.loader.side_effect = [self.module, ImportError("broken")]
+            self.load()
+            self.load()
+            with self.assertRaises(ImportError):
+                extensions.load_image("rsi_ops", key, bad)
+            with self.assertRaisesRegex(ValueError, "failed"):
+                extensions.load_image("rsi_ops", key, bad)
+            self.assertEqual(self.loader.call_count, 2)
+            self.assertEqual(extensions.residency(), {
+                "resident_extensions": 2, "resident_image_bytes": len(self.data) + len(bad),
+                "failed_extensions": 1,
+            })
 
     def test_reserves_before_loading_and_keeps_failed_imports_in_budget(self):
         def fail(name, path):

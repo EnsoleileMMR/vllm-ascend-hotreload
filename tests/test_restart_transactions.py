@@ -499,6 +499,34 @@ class LiveScheduler(Scheduler):
         changed["restoration"]["workers"][1]["graph"]["replays"]["2"] = 0
         self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
 
+    async def test_retained_graph_successor_rebuilds_and_verifies_its_actual_parent(self):
+        service = self.deploy("graphs-chain", shapes=(1, 2))
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        self.file.write_bytes(EQUAL)
+        first = await service.handle({**msg, "action": "apply", "request_id": "first"})
+        self.assertEqual(first["code"], "COMMITTED", str(first)[:560])
+        parent = [f.__func__.__code__ for f in self.aliases]
+        self.file.write_bytes(EQUAL.replace(b".clone()", b".clone().clone()"))
+        trial = await service.handle({**msg, "action": "trial", "request_id": "child"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:620])
+        restored = trial["evidence"]["restoration"]["workers"]
+        for row in restored:
+            self.assertEqual(row["graph"]["rebuilds"], 3)
+            self.assertEqual(set(row["recordings"]), {"1", "2"})
+            self.assertEqual(row["active"]["digest"], first["plan"]["spec"]["variant"])
+            self.assertTrue(row["active"]["stats"]["sealed"])
+        for fn, code in zip(self.aliases, parent):
+            self.assertIs(fn.__func__.__code__, code)
+        broken = deepcopy(trial["evidence"])
+        broken["restoration"]["workers"][1]["recordings"].pop("2")
+        self.assertFalse(ref.verified(broken, trial["plan"], "trial"))
+        keep = await service.handle({"action": "apply", "trial_id": "child", "request_id": "second"})
+        self.assertEqual(keep["code"], "COMMITTED", str(keep)[:500])
+        for rid in ("undo2", "undo1"):
+            undo = await service.handle({"action": "rollback", "request_id": rid})
+            self.assertEqual(undo["code"], "ROLLED_BACK", str(undo)[:500])
+        self.assert_clean()
+
     async def test_audit_rechecks_graphs_score_steps_and_both_recoveries(self):
         from vllm_ascend_hotreload.managed.planner import Rejected
         from vllm_ascend_hotreload.managed.restart_audit import audit
