@@ -183,10 +183,38 @@ def _wrap(wrapper, stage):
     return call
 
 
-def install(wrapper):
-    """Install once on the executor's boundary, leaving user extensions intact."""
+def _observe_constructor(cls):
+    original = cls.__init__
+    if getattr(original, _STATE, False):
+        return
+
+    @wraps(original)
+    def initialize(self, *args, **kwargs):
+        with observe(self, "worker_constructor"):
+            return original(self, *args, **kwargs)
+
+    setattr(initialize, _STATE, True)
+    cls.__init__ = initialize
+
+
+def install(worker_base):
+    """Cover the resolved Worker and the executor's calls, not user extensions."""
+    wrapper = worker_base.WorkerWrapperBase
     if not os.getenv(MANAGED) or getattr(wrapper, _STATE, False):
         return
+    # A spawned Worker can load this plugin *inside* init_worker. Wrapping
+    # init_worker itself would miss that first construction. Intercept only
+    # worker_base's local resolver, which is called after plugin registration.
+    resolve = worker_base.resolve_obj_by_qualname
+
+    @wraps(resolve)
+    def resolve_worker(*args, **kwargs):
+        cls = resolve(*args, **kwargs)
+        if os.getenv(MANAGED) and isinstance(cls, type) and issubclass(cls, worker_base.WorkerBase):
+            _observe_constructor(cls)
+        return cls
+
+    worker_base.resolve_obj_by_qualname = resolve_worker
     for stage in sorted(_REQUIRED | {"get_kv_cache_spec", "compile_or_warm_up_model"}):
         setattr(wrapper, stage, _wrap(wrapper, stage))
     setattr(wrapper, _STATE, True)
@@ -199,7 +227,7 @@ def check(worker, identity, graphs, info, has_sites):
     history = _mapping(worker).get(_STATE)
     if type(history) is not _History:
         return [{"reason": "LIFECYCLE_EVIDENCE_INCOMPLETE", "missing": ["history"]}] if has_sites else []
-    missing = _REQUIRED - history.completed
+    missing = (_REQUIRED | {"worker_constructor"}) - history.completed
     if graphs and not history.capture:
         missing.add("capture")
     key = identity["module"], _name(identity["qualname"])

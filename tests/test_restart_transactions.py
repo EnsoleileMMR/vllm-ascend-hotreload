@@ -79,12 +79,13 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             spec.loader.exec_module(module)
             self.modules.append(module)
             # The CPU fixture bypasses vLLM's WorkerWrapperBase.
-            with lifecycle.observe(rank, "init_device"):
+            with lifecycle.observe(rank, "worker_constructor"):
                 runner = rank.model_runner
+            with lifecycle.observe(rank, "init_device"):
+                runner.get_model = lambda r=runner: r.model
             with lifecycle.observe(rank, "load_model"):
                 runner.model = module.Model()
             with lifecycle.observe(rank, "initialize_from_config"):
-                runner.get_model = lambda r=runner: r.model
                 rank.participant.sites = sites.discover(runner)
             if shapes:
                 with lifecycle.observe(rank, "capture_model"):

@@ -103,8 +103,17 @@ class Lifecycle(TestCase):
             def __getattr__(self, name):
                 return getattr(self.worker, name)
 
+        class Concrete(Worker):
+            def __init__(self, runner, before=skip, after=skip):
+                self.first = before(runner.helper)
+                super().__init__(runner)
+                self.last = after(runner.helper)
+
+        self.worker_base = NS(WorkerWrapperBase=Wrapper, WorkerBase=Worker,
+                              resolve_obj_by_qualname={"worker": Concrete, "other": NS}.__getitem__)
         self.wrapper = Wrapper
-        lifecycle.install(Wrapper)
+        lifecycle.install(self.worker_base)
+        self.concrete = self.worker_base.resolve_obj_by_qualname("worker")
 
     def load(self, before=SOURCE):
         self.path.write_bytes(before.encode())
@@ -116,7 +125,7 @@ class Lifecycle(TestCase):
         self.identity = {**edit.identity(), "file_hash": info["base"], "dependencies": info["dependencies"]}
 
     def boot(self, *, init=skip, load=skip, config=skip, capture=skip):
-        w = self.wrapper(Worker(self.module.Runner()))
+        w = self.wrapper(self.concrete(self.module.Runner()))
         self.assertEqual(w.init_device(init), w.worker.cache)
         w.load_model(callback=load)
         w.initialize_from_config(config)
@@ -141,6 +150,23 @@ class Lifecycle(TestCase):
                     self.assertIn({"reason": why, "observed_in": expected}, report["diagnostics"])
                     self.assertIn("step", report["process"]["dependencies"])
                     self.assertTrue(report["process"]["incomplete"])
+
+    def test_concrete_constructor_before_and_after_super_is_observed(self):
+        # Simulate the resolver call after plugins were loaded inside init_worker.
+        resolve = self.worker_base.resolve_obj_by_qualname
+        constructor = self.concrete.__init__
+        self.assertIs(resolve("worker"), self.concrete)
+        self.assertIs(self.concrete.__init__, constructor)
+        self.assertIs(resolve("other"), NS)
+        for side in ("before", "after"):
+            worker = self.concrete(self.module.Runner(), **{side: registry})
+            self.assertEqual(getattr(worker, "first" if side == "before" else "last"), 4)
+            wrapper = self.wrapper(worker)
+            wrapper.init_device(skip)
+            wrapper.load_model(callback=skip)
+            wrapper.initialize_from_config(skip)
+            self.assertIn({"reason": "INITIALIZER_DEPENDENCY", "observed_in": "worker_constructor"},
+                          self.lookup(worker, graphs=False)["diagnostics"])
 
     def test_delegated_cache_spec_is_observed_when_present(self):
         worker = self.boot()
@@ -217,7 +243,7 @@ class Lifecycle(TestCase):
 
     def test_errors_and_repeated_registration_preserve_native_behavior(self):
         original = self.wrapper.init_device
-        lifecycle.install(self.wrapper)
+        lifecycle.install(self.worker_base)
         self.assertIs(original, self.wrapper.init_device)
         previous = sys.getprofile()
         with self.assertRaisesRegex(LookupError, "load error"):
@@ -252,7 +278,7 @@ class Lifecycle(TestCase):
         with lifecycle.observe(worker, "init_device"):
             worker.init_device(skip)
         diag = self.lookup(worker)["diagnostics"][0]
-        self.assertEqual(diag["missing"], ["capture", "initialize_from_config", "load_model"])
+        self.assertEqual(diag["missing"], ["capture", "initialize_from_config", "load_model", "worker_constructor"])
         previous = sys.getprofile()
         try:
             other = lambda *args: None
@@ -314,7 +340,7 @@ class Lifecycle(TestCase):
                       report["diagnostics"])
 
     def test_no_capture_cannot_certify_a_graph_worker(self):
-        worker = Worker(self.module.Runner())
+        worker = self.concrete(self.module.Runner())
         wrapper = self.wrapper(worker)
         wrapper.init_device(skip)
         wrapper.load_model(callback=skip)
