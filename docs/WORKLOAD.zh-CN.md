@@ -25,6 +25,8 @@ hr try --workload batch.json --coverage phases --benchmark 0
 
 例如 `coverage.by_phase` 返回 `{"status":"COMPLETE","canary":1,"workload":0}`，表示固定自检进入了函数，指定批次没有进入。可以为目标路径调整输入后重跑。入口命中也不能保证某条具体分支已执行。
 
+一次替换多个接收对象时，简版还会给出 `coverage.by_phase.by_receiver`。例如调用方两阶段分别命中 3 次和 2 次，辅助函数分别命中 3 次和 0 次，合计为 6 次和 2 次。只看合计会误以为负载覆盖了辅助函数，应按目标路径查看各自的次数。
+
 - 只在显式请求时，在自检和带探针负载之间对每个参与角色多读一次状态。没有额外推理。关闭时保留原路径。
 - `--full` 下查看 `evidence.phase_coverage.rows`，组部署在 `evidence.engine` 下。每行按角色、rank 和 `receivers` 排列，`counts` 依次记录重建后、自检后和指定负载后的累计入口次数。对相邻向量逐项做差。简版合计所有接收对象的增量。
 - `NOT_RUN` 表示负载尚未开始，`UNKNOWN` 表示没有完整证据。两者都不能当作 0。原有整段命中检查、输出验证和性能判定保持不变。

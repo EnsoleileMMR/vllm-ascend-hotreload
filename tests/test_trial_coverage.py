@@ -31,10 +31,25 @@ class TrialCoverage(unittest.TestCase):
     def test_distinct_roles_and_nonzero_start(self):
         raw = collect(self.out, self.spec, *self.windows)
         self.out["phase_coverage"] = raw
-        self.assertEqual(summary(checked(self.out, self.plan)),
-                         dict(status="COMPLETE", canary=2, workload=2))
+        counts = summary(checked(self.out, self.plan))
+        by_receiver = counts.pop("by_receiver")
+        self.assertEqual(counts, dict(status="COMPLETE", canary=2, workload=2))
+        self.assertEqual(by_receiver["model.a"], dict(canary=1, workload=0))
+        self.assertEqual(by_receiver["model.b"], dict(canary=0, workload=1))
+        self.assertEqual(by_receiver["engine.scheduler.step"], dict(canary=1, workload=1))
         self.assertEqual(deltas(raw["rows"][0]["counts"], 2), ([1, 0], [0, 1]))
         raw["rows"].pop()
+        self.assertEqual(checked(self.out, self.plan), {"status": "UNKNOWN"})
+
+    def test_replayed_counts_require_the_same_request_workload_and_candidate(self):
+        for field in ("request_id", "workload_id", "variant"):
+            raw = collect(self.out, self.spec, *self.windows)
+            raw[field] = "different"
+            self.out["phase_coverage"] = raw
+            self.assertEqual(checked(self.out, self.plan), {"status": "UNKNOWN"})
+        self.out["phase_coverage"] = {"status": "NOT_RUN"}
+        self.assertEqual(checked(self.out, self.plan), {"status": "NOT_RUN"})
+        self.out["code"] = "TRIAL_RESTORED"
         self.assertEqual(checked(self.out, self.plan), {"status": "UNKNOWN"})
 
     def test_bad_diagnostic_copies_are_never_zero_hits(self):

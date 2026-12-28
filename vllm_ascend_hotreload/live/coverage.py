@@ -66,12 +66,17 @@ def collect(out, spec, *windows):
 def summary(report):
     if report["status"] != "COMPLETE":
         return {"status": report["status"]}
-    canary = workload = 0
+    parts = {}
     for row in report["rows"]:
         fixed, requested = deltas(row["counts"], len(row["receivers"]))
-        canary += sum(fixed)
-        workload += sum(requested)
-    return {"status": "COMPLETE", "canary": canary, "workload": workload}
+        for receiver, a, b in zip(row["receivers"], fixed, requested):
+            counts = parts.setdefault(receiver, {"canary": 0, "workload": 0})
+            counts["canary"] += a
+            counts["workload"] += b
+    result = {k: sum(v[k] for v in parts.values()) for k in ("canary", "workload")}
+    if len(parts) > 1:
+        result["by_receiver"] = parts
+    return {"status": "COMPLETE", **result}
 
 
 def checked(engine, plan):
