@@ -1,76 +1,51 @@
 """Bounded instrumentation of already-admitted Python definitions for one trial."""
 import ast
-from collections import Counter
-from copy import copy
-from difflib import SequenceMatcher
 
 from ..managed.planner import digest
 from ..managed.source import _tree_hash
+from .diff_regions import MAX_PATH, MAX_SLOTS, Limit, Regions, suites
 
-MAX_SLOTS = 96
 _SIMPLE = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Return, ast.Raise,
            ast.Break, ast.Continue, ast.Delete)
 _NESTED = (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp, ast.IfExp, ast.BoolOp)
 
 
-class Limit(Exception):
-    pass
+def _partial(node):
+    return any(isinstance(n, _NESTED) or (isinstance(n, ast.Compare) and len(n.ops) > 1) for n in ast.walk(node))
 
 
-def _partial(node, direct=None):
-    return any((isinstance(n, _NESTED) and n is not direct) or
-               (isinstance(n, ast.Compare) and len(n.ops) > 1) for n in ast.walk(node))
-
-
-def _same_op(old, new):
-    return (type(old) is type(new) and type(old.op) is type(new.op)
-            and len(old.values) == len(new.values))
-
-
-def _operands(old, node):
-    """Follow unchanged terms across e.g. 'if a' -> 'if a and b'."""
-    if _same_op(old, node):
-        return old.values
-    if old is None:
-        return [None] * len(node.values)
-    previous = old.values if isinstance(old, ast.BoolOp) else [old]
-    by_hash = {_tree_hash(n): n for n in previous}
-    return [by_hash.get(_tree_hash(n)) for n in node.values]
-
-
-def _without_value(node):
-    shell = copy(node)
-    shell.value = None
-    return _tree_hash(shell)
+def _negation(node):
+    return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
 
 
 class Instrument:
-    """Rewrite a fresh candidate AST. Coordinates always index the unmodified tree."""
+    """Apply temporary counters to the candidate, then reconcile against the original diff."""
 
     def __init__(self, name, old, new, budget=MAX_SLOTS):
         self.name = name
         self.budget = budget
-        self.counts, self.points, self.omitted = [], [], []
-        self.index = {n: i for i, n in enumerate(ast.walk(new))}
-        self.schema = dict(before=_tree_hash(old), after=_tree_hash(new), points=self.points, omitted=self.omitted)
-        if len(self.index) > 4096 or sum(1 for _ in ast.walk(old)) > 4096:
+        self.counts, self.points = [], []
+        self.index = {}
+        for i, node in enumerate(ast.walk(new)):
+            if i >= 4096:
+                raise Limit
+            self.index[node] = i
+        if sum(1 for _ in ast.walk(old)) > 4096:
             raise Limit
-        a, b = (int(ast.get_docstring(n, clean=False) is not None) for n in (old, new))
-        if ast.get_docstring(old, clean=False) != ast.get_docstring(new, clean=False):
-            self.skip("body", "DOCSTRING")
-        new.body[b:] = self.block(old.body[a:], new.body[b:], "body", b, old_offset=a)
+        self.regions = Regions(old, new)
+        self.omitted = self.regions.omitted
+        self.schema = dict(before=_tree_hash(old), after=_tree_hash(new), points=self.points, omitted=self.omitted,
+                           edit_id=digest(sorted(p for group in self.regions.edits.values() for p in group)))
+        new.body = self.block(new.body)
+        self.regions.reconcile(self.points)
         ast.fix_missing_locations(new)
 
-    def skip(self, path, reason):
-        if len(self.omitted) >= MAX_SLOTS or len(path) > 320:
-            raise Limit
-        self.omitted.append(dict(path=path, reason=reason))
-
-    def point(self, path, node, role, *events):
+    def point(self, path, node, precision, *events, supported=True):
         start = len(self.counts)
-        if start + len(events) > self.budget or len(path) > 320:
+        if start + len(events) > self.budget or len(path) > MAX_PATH:
             raise Limit
-        self.points.append(dict(node=self.index[node], path=path, role=role, events=list(events)))
+        role = "change" if supported and path in self.regions.edits else "context"
+        self.points.append(dict(node=self.index[node], path=path, role=role, precision=precision, events=list(events)))
         self.counts.extend([0] * len(events))
 
         def mark(i=0, flag=True, *, stmt=False):
@@ -80,157 +55,124 @@ class Instrument:
 
         return mark
 
-    def removed_terms(self, old, node, path):
-        if not isinstance(old, ast.BoolOp) or node is None:
-            return False
-        terms = node.values if isinstance(node, ast.BoolOp) else [node]
-        if len(terms) >= len(old.values):
-            return False
-        subset = Counter(map(_tree_hash, terms)) <= Counter(map(_tree_hash, old.values))
-        self.skip(path, "OLD_ONLY" if subset else "UNPAIRED_OLD_REGION")
-        return subset and (not isinstance(node, ast.BoolOp) or type(old.op) is type(node.op))
-
-    def condition(self, old, node, path):
-        # Only descend through truth contexts. A user object never crosses a
-        # probe call boundary and its truth method is invoked just once.
+    def condition(self, node, path, *, decision=False):
+        """Only coerce a result in a truth context. Never evaluate the operand twice."""
         if isinstance(node, ast.BoolOp):
-            previous = _operands(old, node)
-            node.values = [self.condition(previous[i], v, f"{path}.values[{i}]")
-                           for i, v in enumerate(node.values)]
-        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            same = isinstance(old, ast.UnaryOp) and isinstance(old.op, ast.Not)
-            node.operand = self.condition(old.operand if same else None, node.operand, path + ".operand")
-        else:
-            role = "context" if old is not None and _tree_hash(old) == _tree_hash(node) else "change"
-            if _partial(node):
-                role = "context"
-                self.skip(path, "INNER_EVALUATION")
-            mark = self.point(path, node, role, "start", "truthy", "falsy")
-            choose = ast.copy_location(ast.IfExp(test=node, body=mark(1), orelse=mark(2, False)), node)
-            return ast.copy_location(ast.BoolOp(op=ast.And(), values=[mark(), choose]), node)
+            node.values = [self.condition(v, f"{path}.values[{i}]") for i, v in enumerate(node.values)]
+        elif _negation(node):
+            node.operand = self.condition(node.operand, path + ".operand")
+        elif _partial(node):
+            if path in self.regions.changed:
+                self.regions.skip(path, "INNER_EVALUATION")
+            return node
+        elif not decision:
+            return self.truth(node, path)
+        # The enclosing if already records its decision. A changed *nested*
+        # connective needs its own event, even when all its terms are unchanged.
+        if not decision and path in self.regions.edits:
+            return self.truth(node, path)
         return node
 
-    def decision(self, prev, node, path, role):
+    def truth(self, node, path):
+        mark = self.point(path, node, "condition", "start", "truthy", "falsy")
+        choose = ast.copy_location(ast.IfExp(test=node, body=mark(1), orelse=mark(2, False)), node)
+        return ast.copy_location(ast.BoolOp(op=ast.And(), values=[mark(), choose]), node)
+
+    def decision(self, node, path):
         head = node.test
-        changed = prev is None or _tree_hash(head) != _tree_hash(prev)
-        logical = isinstance(head, ast.BoolOp) or (isinstance(head, ast.UnaryOp) and isinstance(head.op, ast.Not))
-        removed = self.removed_terms(prev, head, path)
-        if (not changed or removed or (isinstance(head, ast.BoolOp) and isinstance(prev, ast.BoolOp)
-                                       and type(prev.op) is type(head.op))):
-            role = "context"
-        elif not logical and _partial(head):
-            role = "context"
-            self.skip(path, "INNER_EVALUATION")
-        mark = self.point(path, head, role, "test", "then", "else")
-        if changed and logical:
-            node.test = self.condition(prev, head, path)
+        logical = isinstance(head, ast.BoolOp) or _negation(head)
+        supported = logical or not _partial(head)
+        mark = self.point(path, head, "decision", "test", "then", "else", supported=supported)
+        if path in self.regions.changed:
+            node.test = self.condition(head, path, decision=True)
         return mark
 
-    def conditional_value(self, previous, value, path):
-        prev = previous if isinstance(previous, ast.IfExp) else None
-        mark = self.decision(prev.test if prev else None, value, path + ".test", "change")
-        value.test = ast.copy_location(ast.BoolOp(op=ast.And(), values=[mark(), value.test]), value.test)
-        for i, field in enumerate(("body", "orelse"), 1):
-            term = getattr(value, field)
-            guards = [mark(i)]
-            if not prev or _tree_hash(getattr(prev, field)) != _tree_hash(term):
-                if _partial(term):
-                    self.skip(path + "." + field, "INNER_EVALUATION")
-                else:
-                    guards.append(self.point(path + "." + field, term, "change", "start")())
-            # Return the original arm's value even if its truth method raises.
-            expr = ast.BoolOp(op=ast.And(), values=[*guards, term])
-            setattr(value, field, ast.copy_location(expr, term))
+    def value(self, node, path):
+        """Use neutral guards in value contexts, preserving identity and short circuiting."""
+        if isinstance(node, ast.IfExp):
+            mark = self.decision(node, path + ".test")
+            node.test = ast.copy_location(ast.BoolOp(op=ast.And(), values=[mark(), node.test]), node.test)
+            for i, field in enumerate(("body", "orelse"), 1):
+                term = getattr(node, field)
+                key = path + "." + field
+                guards = [mark(i)]
+                if key in self.regions.edits:
+                    guards.append(self.point(key, term, "operand", "start")())
+                expr = ast.BoolOp(op=ast.And(), values=[*guards, self.value(term, key)])
+                setattr(node, field, ast.copy_location(expr, term))
+        elif isinstance(node, ast.BoolOp):
+            terms = []
+            for i, term in enumerate(node.values):
+                key = f"{path}.values[{i}]"
+                start = self.point(key, term, "operand", "start")
+                terms.extend([start(flag=isinstance(node.op, ast.And)), self.value(term, key)])
+            node.values = terms
+        elif _negation(node):
+            # A value-producing "not" may test the object returned by an
+            # inner short circuit again. Do not replace that object by a bool.
+            operand = node.operand
+            key = path + ".operand"
+            value = self.value(operand, key)
+            if key in self.regions.edits:
+                start = self.point(key, operand, "operand", "start")
+                value = ast.copy_location(ast.BoolOp(op=ast.And(), values=[start(), value]), operand)
+            node.operand = value
+        elif path in self.regions.changed and _partial(node):
+            self.regions.skip(path, "INNER_EVALUATION")
+        return node
 
-    def simple(self, old, node, path, role):
+    def simple(self, node, path):
         if ((isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))
                 or (isinstance(node, ast.AnnAssign) and node.value is None)):
-            self.skip(path, "NO_EXECUTABLE_VALUE")
+            self.regions.skip(path, "NO_EXECUTABLE_VALUE")
             return [node]
-        value = getattr(node, "value", None)
-        direct = value if isinstance(value, (ast.BoolOp, ast.IfExp)) and isinstance(
-            node, (ast.Return, ast.Assign, ast.AugAssign, ast.AnnAssign)) else None
-        previous = getattr(old, "value", None)
-        ternary = isinstance(direct, ast.IfExp)
-        if not ternary and _partial(node, direct):
-            self.skip(path, "INNER_EVALUATION")
-            role = "context"
-        same_boolean = (isinstance(direct, ast.BoolOp) and isinstance(previous, ast.BoolOp)
-                        and type(previous.op) is type(direct.op))
-        removed = self.removed_terms(previous, value, path + ".value")
-        if ((ternary or same_boolean or removed) and type(old) is type(node)
-                and _without_value(old) == _without_value(node)):
-            role = "context"
-        mark = self.point(path, node, role, "reached")
-        if ternary:
-            self.conditional_value(previous, value, path + ".value")
-        elif direct:
-            # x and True and y / x or False or y: never coerce the returned value.
-            operands = _operands(previous, value)
-            terms = []
-            for i, term in enumerate(value.values):
-                prior = operands[i]
-                kind = "context" if prior is not None and _tree_hash(prior) == _tree_hash(term) else "change"
-                if _partial(term):
-                    kind = "context"
-                start = self.point(f"{path}.value.values[{i}]", term, kind, "start")
-                terms.extend([start(flag=isinstance(value.op, ast.And)), term])
-            value.values = terms
+        direct = (isinstance(node, (ast.Return, ast.Assign, ast.AugAssign, ast.AnnAssign))
+                  and (isinstance(node.value, (ast.BoolOp, ast.IfExp)) or _negation(node.value)))
+        supported = direct or not _partial(node)
+        mark = self.point(path, node, "statement", "reached", supported=supported)
+        if direct:
+            node.value = self.value(node.value, path + ".value")
+        elif not supported:
+            self.regions.skip(path, "INNER_EVALUATION")
         return [mark(stmt=True), node]
 
-    def statement(self, old, node, path, *, context=False):
+    def statement(self, node, path):
         if isinstance(node, _SIMPLE):
-            return self.simple(old, node, path, "context" if context else "change")
-        if not isinstance(node, (ast.If, ast.For, ast.While)):
-            self.skip(path, "UNSUPPORTED_REGION")
+            return self.simple(node, path)
+        if node in self.regions.compound:
+            for owner, field, _ in suites(node):
+                setattr(owner, field, self.block(getattr(owner, field)))
             return [node]
-        paired = type(old) is type(node)
-        name = "iter" if isinstance(node, ast.For) else "test"
-        head, prev = getattr(node, name), getattr(old, name) if paired else None
-        changed = not paired or _tree_hash(head) != _tree_hash(prev)
-        if isinstance(node, ast.For) and paired:
-            changed |= _tree_hash(node.target) != _tree_hash(old.target)
-        role = "change" if changed and not context else "context"
+        if not isinstance(node, (ast.If, ast.For, ast.While)):
+            self.regions.skip(path, "UNSUPPORTED_REGION")
+            return [node]
+        before, first = [], []
         if isinstance(node, ast.If):
-            mark = self.decision(prev, node, path + ".test", role)
+            mark = self.decision(node, path + ".test")
         else:
-            mark = self.point(path, node, role, "loop", "body", "exhausted")
-            if changed and _partial(head):
-                self.skip(path + "." + name, "INNER_EVALUATION")
-        for i, field in enumerate(("body", "orelse"), 1):
-            branch = getattr(node, field)
-            if (not paired and old is not None and field == "body" and len(branch) == 1
-                    and _tree_hash(branch[0]) == _tree_hash(old)):
-                body = self.statement(None, branch[0], path + ".body[0]", context=True)
-            else:
-                body = self.block(getattr(old, field) if paired else [], branch, path + "." + field)
-            setattr(node, field, [mark(i, stmt=True), *body])
-        return [mark(stmt=True), node]
+            mark = self.point(path, node, "loop", "loop", "body", "exhausted")
+            if isinstance(node, ast.While) and path + ".test" in self.regions.changed:
+                node.test = self.condition(node.test, path + ".test")
+            if isinstance(node, ast.For):
+                if path + ".iter" in self.regions.changed:
+                    if _partial(node.iter):
+                        self.regions.skip(path + ".iter", "INNER_EVALUATION")
+                    else:
+                        before.append(self.point(path + ".iter", node.iter, "operand", "start")(stmt=True))
+                if path + ".target" in self.regions.changed:
+                    first.append(self.point(path + ".target", node.target, "binding", "bound")(stmt=True))
+        node.body = [mark(1, stmt=True), *first, *self.block(node.body)]
+        node.orelse = [mark(2, stmt=True), *self.block(node.orelse)]
+        return [*before, mark(stmt=True), node]
 
-    def block(self, old, new, path, offset=0, *, old_offset=0):
-        if max(len(old), len(new)) > 512:
-            raise Limit
-        a, b = list(map(_tree_hash, old)), list(map(_tree_hash, new))
-        if a == b:
-            return new
-        ca, cb = Counter(a), Counter(b)
-        common = ca.keys() & cb.keys()
-        if ([k for k in a if k in common] != [k for k in b if k in common]
-                or any(ca[k] != cb[k] for k in common)):
-            self.skip(path, "AMBIGUOUS_MOVE_OR_REPEAT")
-            return new
+    def block(self, body):
         result = []
-        for tag, i, j, k, end in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-            if tag == "equal":
-                result.extend(new[k:end])
-                continue
-            one = tag == "replace" and j - i == end - k == 1
-            if i < j and not one:
-                self.skip(f"{path}[{i + old_offset}:{j + old_offset}]",
-                          "OLD_ONLY" if tag == "delete" else "UNPAIRED_OLD_REGION")
-            for ix in range(k, end):
-                previous = old[i] if one else None
-                result.extend(self.statement(previous, new[ix], f"{path}[{ix + offset}]"))
+        for stmt in body:
+            path = self.regions.statements.get(stmt)
+            if path is None:
+                result.append(stmt)
+            else:
+                result.extend(self.statement(stmt, path))
         return result
 
 
@@ -323,9 +265,15 @@ def summary(engine, plan, phases):
         for symbol, d in definitions.items():
             info = data["maps"][symbol]
             where = dict(symbol=symbol, file=d["path"])
+            # Recheck the pre-instrumentation inventory for each definition,
+            # even when other definitions or other sites already have hits.
+            fields = [field for item in info["points"] + info["omitted"] for field in item.get("edits", [])]
+            _require(len(set(fields)) == len(fields) and digest(sorted(fields)) == info["edit_id"])
+            _require(info["before"] == info["after"] or fields or info["omitted"])
             omitted.extend({**where, **item} for item in info["omitted"])
             pos = 0
             for p in info["points"]:
+                _require(p["role"] in ("change", "context") and (p["role"] == "change") == bool(p.get("edits")))
                 events = p["events"]
                 canary, workload = [dict(zip(events, a[pos:pos + len(events)])) for a in totals[symbol]]
                 pos += len(events)
@@ -334,7 +282,7 @@ def summary(engine, plan, phases):
                     for counts in (canary, workload):
                         _require(counts[events[0]] >= counts[events[1]] + counts[events[2]])
                 points.append(dict(**where, role=p["role"], path=p["path"], span=p["span"],
-                                   canary=canary, workload=workload,
+                                   precision=p["precision"], edits=p.get("edits", []), canary=canary, workload=workload,
                                    status="HIT" if workload[events[0]] else "MISS"))
         _require(points or omitted)
         return dict(status="PARTIAL" if omitted else "COMPLETE", scope="instrumented",

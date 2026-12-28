@@ -85,6 +85,7 @@ class _DiffProbe(_Probe):
     """One counter vector per definition, shared by all of its receivers."""
 
     def instrument(self, fn, factory, node, budget):
+        from ..managed.planner import digest
         from ..managed.source import _installed_node, _tree_hash
         from .diff_coverage import Instrument, Limit
         old = _installed_node(fn)
@@ -94,10 +95,10 @@ class _DiffProbe(_Probe):
         try:
             plan = Instrument(self.name, old, node, budget)
             self.schema, self.counts = plan.schema, plan.counts
-        except Limit:
+        except (Limit, RecursionError):
             # Discard the entire partially rewritten tree.
             node = ast.parse(factory.source).body[0]
-            self.schema = dict(before=factory.identity["before"], after=_tree_hash(node), points=[],
+            self.schema = dict(before=factory.identity["before"], after=_tree_hash(node), points=[], edit_id=digest([]),
                                omitted=[dict(path="body", reason="LIMIT")])
             self.counts = []
         return node

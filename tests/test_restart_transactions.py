@@ -304,6 +304,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
 
     async def test_diff_trial_binds_original_lines_and_retires_before_unwrapped_measurements(self):
         from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        from vllm_ascend_hotreload.managed.planner import digest
         service = self.deploy("diff")
         # The empty line and comment disappear in the signed ast.unparse source.
         self.file.write_bytes(BEFORE.replace(
@@ -338,7 +339,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             damaged = deepcopy(result)
             damaged["evidence"]["diff_coverage"][key] = value
             self.assertEqual(quick.compact(damaged)["coverage"]["diff"], {"status": "UNKNOWN"})
-        for kind in ("reordered", "decreasing", "different_schema", "missing_rank"):
+        for kind in ("reordered", "decreasing", "different_schema", "missing_rank", "lost_edit", "duplicate_edit"):
             damaged = deepcopy(result)
             raw = damaged["evidence"]["diff_coverage"]
             symbol = next(iter(raw["maps"]))
@@ -348,6 +349,15 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
                 raw["rows"][0]["counts"][symbol][1][0] += 100
             elif kind == "different_schema":
                 raw["maps"][symbol]["points"][0]["span"][0] += 1
+            elif kind in ("lost_edit", "duplicate_edit"):
+                # An internally consistent transport digest cannot replace the independent inventory.
+                point = next(p for p in raw["maps"][symbol]["points"] if p["role"] == "change")
+                if kind == "lost_edit":
+                    point.pop("edits")
+                    point["role"] = "context"
+                else:
+                    point["edits"].append(point["edits"][0])
+                raw["map_id"] = digest(raw["maps"])
             else:
                 raw["rows"].pop()
             self.assertEqual(quick.compact(damaged)["coverage"]["diff"], {"status": "UNKNOWN"})
@@ -377,6 +387,53 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         report = quick.compact(res)["coverage"]["diff"]
         self.assertEqual(report["status"], "COMPLETE", report)
         self.assertEqual([(p["path"], p["status"]) for p in report["points"]], [("body[1]", "HIT")])
+        undo = await service.handle(dict(action="rollback", request_id="undo"))
+        self.assertEqual(undo["code"], "ROLLED_BACK")
+        self.aliases_are(3)
+
+    async def test_diff_trial_reconciles_each_region_against_the_installed_parent(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        service = self.deploy("regions")
+        msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo))
+        parent = BEFORE.replace(
+            b"        return torch", b"        if self.training and (self.training or bool(self.training)):\n"
+            b"            return torch.tensor([1.0, 2.0, 3.0])\n        return torch")
+        self.file.write_bytes(parent)
+        trial = await service.handle(dict(msg, request_id="parent"))
+        self.assertEqual(trial["code"], "TRIAL_RESTORED")
+        keep = await service.handle(dict(action="apply", trial_id="parent", request_id="keep"))
+        self.assertEqual(keep["code"], "COMMITTED")
+        base = parent.replace(b"3.0])\n    def", b"3.0]).clone()\n    def")
+
+        async def stream(c, tokens, workload):
+            for alias in self.aliases:
+                with patch.object(alias.__self__, "training", training):
+                    alias()
+            return [[[1]]], {}
+
+        async def run(name, source):
+            self.file.write_bytes(source)
+            with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+                result = await service.handle(dict(msg, request_id=name, coverage="diff",
+                                                   workload=dict(prompts=[[1]], max_tokens=1)))
+            self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:500])
+            return quick.compact(result)["coverage"]["diff"]
+
+        for training in (True, False):
+            report = await run("combined-" + str(int(training)), base.replace(b" or bool", b" and bool"))
+            self.assertEqual(report["status"], "COMPLETE", report)
+            inner, ret = [p for p in report["points"] if p["role"] == "change"]
+            self.assertEqual(inner["edits"], ["body[0].test.values[1].op"])
+            self.assertEqual(inner["precision"], "condition")
+            self.assertEqual(inner["canary"]["start"], 2)
+            self.assertEqual(inner["workload"]["start"], 2 if training else 0)
+            self.assertEqual(inner["status"], "HIT" if training else "MISS")
+            self.assertEqual(ret["precision"], "statement")
+            self.assertEqual(ret["status"], "MISS" if training else "HIT")
+        report = await run("ambiguous", base.replace(b"self.training and", b"self.training and self.training and"))
+        self.assertEqual(report["status"], "PARTIAL", report)
+        self.assertIn("AMBIGUOUS_MOVE_OR_REPEAT", [o["reason"] for o in report["omitted"]])
+        self.assertEqual([p["path"] for p in report["points"] if p["role"] == "change"], ["body[1]"])
         undo = await service.handle(dict(action="rollback", request_id="undo"))
         self.assertEqual(undo["code"], "ROLLED_BACK")
         self.aliases_are(3)
