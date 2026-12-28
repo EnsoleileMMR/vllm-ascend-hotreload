@@ -43,6 +43,8 @@ def parse(argv):
             sub.add_argument("--workload", type=Path, help="deterministic token batch for coverage and timing (JSON file or -)")
             sub.add_argument("--logprob-ref", type=Path, help="frozen teacher-forced reference (JSON file or -)")
         if name == "try":
+            from ..live.coverage import MODES
+            sub.add_argument("--coverage", choices=MODES, help="report L0 canary and workload entry counts")
             sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
                              help="samples per phase (default 3, 0 for validation only or paired/cold trials)")
         if name == "reload":
@@ -60,6 +62,8 @@ def parse(argv):
     elif args.action == "reload" and ((args.require_gain and not args.trial)
                                      or (args.dry_run and (args.trial or args.request_id))):
         parser.error("unexpected options")
+    if args.action == "try" and args.coverage and not args.workload:
+        parser.error("--coverage requires --workload")
     if args.action in ("try", "reload"):
         files = (args.spec, args.workload, args.logprob_ref)
         if files.count(Path("-")) > 1:
@@ -241,6 +245,9 @@ def compact(reply):
                 reused = [s.get("joint", {}).get("reused_jit", []) for s in stats]
                 if any(reused):
                     coverage["reused_jit"] = reused
+    if "phase_coverage" in engine:
+        from ..live.coverage import checked, summary
+        out.setdefault("coverage", {})["by_phase"] = summary(checked(engine, plan))
     if isinstance(engine.get("benchmark"), dict) and "performance" in out:
         runs = engine["benchmark"]
         medians = {k: runs[k]["summary"]["tokens_s"]["median"]
@@ -319,6 +326,8 @@ async def execute(args):
             fields["logprob_ref"] = read_spec(args.logprob_ref)
             validate(fields["logprob_ref"])
     if args.action == "try":
+        if args.coverage:
+            fields["coverage"] = args.coverage
         samples = args.benchmark
         if samples is None:
             cold = status.get("restart", {}).get("mode") in ("approved_cold_target", "cold_directory")

@@ -18,7 +18,7 @@ _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
     "plan": _PLAN,
-    "trial": _PLAN | _WRITE | {"plan_id", "benchmark"},
+    "trial": _PLAN | _WRITE | {"plan_id", "benchmark", "coverage"},
     "apply": _PLAN | _WRITE | {"plan_id", "trial_id", "require_gain"},
     "rollback": _VERSION | _WRITE | {"to"},
     "limits-reference": _WRITE | {"prior"},
@@ -405,6 +405,13 @@ class Controller:
         rid = msg["request_id"]
         body = {**spec, "request_id": rid, "instance": state["instance"], "expected_epoch": expected,
                 "max_level": cap, "on_busy": on_busy}
+        if "coverage" in msg:
+            from ..live.coverage import MODES, eligible
+            if action != "trial" or msg["coverage"] not in MODES or workload is None:
+                raise Rejected("INVALID_COVERAGE", "coverage requires a trial with a workload")
+            if not eligible(plan.as_dict()["runtime"]) or (source or {}).get("strategy") != "swap_definition":
+                raise Rejected("UNSUPPORTED", "coverage requires an L0 Python definition trial")
+            body["coverage"] = msg["coverage"]
         if benchmark:
             body["benchmark"] = benchmark
         if ref is not None:
@@ -486,6 +493,10 @@ class Controller:
             code = "RECOVERY_REQUIRED"
         if code == "RECOVERY_REQUIRED" and paired:
             await self.companion.isolate(path)
+        if "coverage" in body:
+            from ..live.coverage import checked
+            engine = reply.get("engine", reply)
+            engine["phase_coverage"] = checked(engine, plan.as_dict())
         result = {"code": code, "request_id": rid, "base_revision": expected,
                   "revision": reply.get("epoch"), "evidence": reply}
         if "decision" in intent:

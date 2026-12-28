@@ -42,6 +42,18 @@ class Quick(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     quick.parse(args.split())
 
+    def test_phase_coverage_is_an_explicit_workload_trial_option(self):
+        request = AsyncMock(side_effect=[dict(session="s", workspace="here", auto_resolve=True),
+                                         dict(code="TRIAL_RESTORED")])
+        with patch.object(quick, "read_spec", return_value=dict(prompts=[[1]], max_tokens=1)):
+            self.run_cli("try --target t --coverage phases --workload batch.json", request)
+        self.assertEqual(request.await_args.kwargs["coverage"], "phases")
+        with redirect_stderr(StringIO()):
+            for args in ("try --coverage phases", "reload --coverage phases --workload w",
+                         "try --coverage invalid --workload w"):
+                with self.assertRaises(SystemExit):
+                    quick.parse(args.split())
+
     def test_launch_passes_native_argv_unmodified(self):
         native = ["vllm", "serve", "/model with spaces", "--data-parallel-size", "2",
                   "--some-future-option", "yes", "--"]
