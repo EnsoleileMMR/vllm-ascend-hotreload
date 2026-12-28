@@ -40,13 +40,28 @@ class DependencyIndex:
             self.edges += len(names)
         return names
 
-    def readers(self, mod, items):
+    def readers(self, mod, items, *, method_names=()):
         """Invert global dependencies once per queried module, including nested launch closures."""
         reverse = {}
         for key, value in items:
             if type(key) is not str:
                 continue
-            inner = _inner(value)
+            if method_names and isinstance(value, type) and type.__getattribute__(value, "__module__") == mod.__name__:
+                # Read descriptors directly. The caller can be a method on an
+                # upstream runner whose module global was patched at startup.
+                for attr, raw in tuple(vars(value).items()):
+                    if type(raw) in (staticmethod, classmethod):
+                        raw = raw.__func__
+                    if type(raw) is FunctionType and raw.__globals__ is vars(mod):
+                        if method_names.isdisjoint(_globals(raw.__code__)):
+                            continue
+                        path = type.__getattribute__(value, "__name__") + "." + attr
+                        for symbol in self.names(raw.__code__, "direct", _direct_globals):
+                            reverse.setdefault(symbol, set()).add((path, False))
+                continue
+            if type(value) in (str, int, float, bool, bytes, type(None), dict, tuple, list, ModuleType):
+                continue
+            inner = None if type(value) is FunctionType else _inner(value)
             fn = inner[1] if inner else value
             if type(fn) is FunctionType and fn.__module__ == mod.__name__ and hasattr(fn, "__wrapped__"):
                 from ..managed.source import _definition
@@ -68,7 +83,7 @@ class DependencyIndex:
                 reverse.setdefault(symbol, set()).add((key, bool(inner)))
         return reverse
 
-    def consumers(self, symbols):
+    def consumers(self, symbols, *, aliases_out=None):
         """Walk through JIT inlining and imports to the observable Python launchers.
 
         A cached miss is never proof that a newly imported module has no dependency.
@@ -78,7 +93,7 @@ class DependencyIndex:
         if not frontier:
             return []
         import sys
-        from .discovery import _descriptor, _mapping
+        from .discovery import _descriptor, stored_fields
         modules = [(name, mod) for name, mod in tuple(sys.modules.items())
                    if type(name) is str and name.startswith(("vllm.", "vllm_ascend."))
                    and isinstance(mod, ModuleType)]
@@ -86,21 +101,46 @@ class DependencyIndex:
         while frontier:
             if len(visited) + len(frontier) > 4096:
                 raise ValueError("JIT dependency set exceeds discovery budget")
-            identities, parents = set(), {}
-            for symbol in frontier:
+            identities, parents = {}, {}
+            for symbol in sorted(frontier):
                 namespace, _, key = symbol.rpartition(".")
                 owner = sys.modules.get(namespace)
                 if isinstance(owner, ModuleType) and key in vars(owner):
-                    identities.add(id(vars(owner)[key]))
+                    obj = vars(owner)[key]
+                    if obj is None:
+                        continue
+                    identities[id(obj)] = symbol
                     parents.setdefault(id(owner), set()).add(key)
             if not identities:
                 break
             visited.update(frontier)
             frontier = set()
+            # An override may sit on an upstream module while a different
+            # module reads it as backend.kernel[grid](...). Discover owners
+            # first so the order of sys.modules cannot change the result.
+            if aliases_out is not None:
+                for _, mod in modules:
+                    for key, value in tuple(vars(mod).items()):
+                        if type(key) is str and key.isidentifier() and id(value) in identities:
+                            parents.setdefault(id(mod), set()).add(key)
+
+            def remember(owner, alias, identities=identities):
+                if aliases_out is None or not alias.isidentifier():
+                    return
+                target = vars(owner)["__name__"] + "." + alias
+                origin = identities.get(id(vars(owner).get(alias)))
+                if not origin:
+                    raise ValueError("JIT alias changed during discovery")
+                if target != origin:
+                    aliases_out[target] = origin
+                    if len(aliases_out) > 128:
+                        raise ValueError("too many live JIT aliases")
+
             for name, mod in modules:
                 items = tuple(vars(mod).items())
-                aliases = {k for k, obj in items if id(obj) in identities}
-                qualified = {k: parents[id(obj)] for k, obj in items if id(obj) in parents}
+                aliases = {k for k, obj in items if type(k) is str and id(obj) in identities}
+                qualified = {k: (obj, parents[id(obj)]) for k, obj in items
+                             if type(k) is str and id(obj) in parents}
                 if not aliases and not qualified:
                     continue
                 if aliases:
@@ -114,7 +154,7 @@ class DependencyIndex:
                         package = type.__getattribute__(cls, "__module__")
                         if type(package) is not str or not package.startswith(("vllm.", "vllm_ascend.")):
                             continue
-                        fields = _mapping(obj)
+                        fields = stored_fields(obj)
                         kernel = fields["kernel"] if "kernel" in fields else _descriptor(cls, "kernel")
                         if kernel is not None and id(kernel) in identities:
                             stored.add(id(kernel))
@@ -124,15 +164,22 @@ class DependencyIndex:
                         site = name + "." + alias
                         if id(vars(mod).get(alias)) in stored and site not in visited:
                             result.add(site)
-                if name not in indexed:
-                    indexed[name] = self.readers(mod, items)
-                refs = indexed[name]
+                names = frozenset(aliases | qualified.keys()) if aliases_out is not None else frozenset()
+                if (name, names) not in indexed:
+                    indexed[name, names] = self.readers(mod, items, method_names=names)
+                refs = indexed[name, names]
                 readers = set()
                 for alias in aliases:
                     readers.update(refs.get(alias, ()))
-                for alias, fields in qualified.items():
+                    if refs.get(alias):
+                        remember(mod, alias)
+                for alias, (owner, fields) in qualified.items():
                     for field in fields:
-                        readers.update(refs.get(alias, set()) & refs.get(field, set()))
+                        matches = refs.get(alias, set()) & refs.get(field, set())
+                        matches = matches | refs.get((alias, field), set())
+                        if matches:
+                            remember(owner, field)
+                            readers.update(matches)
                 for key, jit in readers:
                     site = name + "." + key
                     if id(vars(mod).get(key)) in identities or site in visited:
@@ -141,6 +188,21 @@ class DependencyIndex:
                     if jit:
                         frontier.add(site)
         return sorted(result)
+
+
+def _direct_globals(code):
+    import dis
+    parent = None
+    for op in dis.get_instructions(code):
+        if parent is not None and op.opname in ("LOAD_ATTR", "LOAD_METHOD"):
+            yield parent, op.argval
+        parent = None
+        if op.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+            parent = op.argval
+            yield op.argval
+    for item in code.co_consts:
+        if type(item) is CodeType:
+            yield from _direct_globals(item)
 
 
 def _globals(code):

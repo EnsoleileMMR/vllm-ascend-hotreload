@@ -13,10 +13,10 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_restart_equivalence import git
-from vllm_ascend_hotreload.live import joint, packages
+from vllm_ascend_hotreload.live import extensions as live_extensions, joint, packages
 from vllm_ascend_hotreload.live.plan import Plan
 from vllm_ascend_hotreload.live.sites import Target
-from vllm_ascend_hotreload.managed import definition_plan, restart
+from vllm_ascend_hotreload.managed import definition_plan, extensions, restart
 from vllm_ascend_hotreload.managed.source import Workspace, lookup_targets
 
 try:
@@ -73,6 +73,46 @@ class Layer:
         return x[0]
 """
 NAME = "vllm_ascend.test_joint"
+LOCAL_TILE = BASE.replace("import triton", "import triton\n_BLOCK = 128").replace(
+    "first(x):", "first(x, BLOCK):").replace("first[(1,)](x)",
+    "block = _BLOCK\n        first[(triton.cdiv(len(x), block),)](x, BLOCK=block)")
+EXECUTOR = BASE.split("@triton.jit\ndef second")[0] + """
+class Cached:
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self._compiled_cache = {}
+
+    def compile(self, key):
+        compiled = self.kernel.warmup(grid=(1,))
+        self._compiled_cache[key] = compiled, ()
+
+    def _get_or_compile(self, key):
+        if key not in self._compiled_cache:
+            self.compile(key)
+        return self._compiled_cache[key]
+
+    def executor(self, key):
+        return self._get_or_compile(key)
+
+class Layer:
+    def __init__(self):
+        self._kernel = Cached(first)
+
+    def forward(self, x):
+        compiled, constants = self._kernel.executor("known")
+        compiled[(1,)](x, *constants)
+        return x[0]
+"""
+
+
+class Program:
+    hash = "simulated"
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def __getitem__(self, grid):
+        return self.fn
 PATH = "vllm_ascend/test_joint.py"
 
 
@@ -121,7 +161,10 @@ class Revision(unittest.TestCase):
 
         async def lookup(body):
             if body["identity"]["kind"] == "jit_consumers":
-                return {"code": "OK", "matches": joint.consumers(body["identity"]["symbols"])}
+                from vllm_ascend_hotreload.live.dependencies import index
+                aliases = {}
+                return {"code": "OK", "matches": index.consumers(
+                    body["identity"]["symbols"], aliases_out=aliases), "jit_aliases": aliases}
             return {"code": "OK", **lookup_targets(self.sites, **body)}
 
         msg = {"worktree": str(self.repo), "auto_resolve": True}
@@ -139,6 +182,217 @@ class Revision(unittest.TestCase):
                     paths, paths if capture else ())
         self.current = {**proposal, "runtime": plan.to_dict(), "base_revision": 0}
         return packages.build_family(plan, self.sites, standby=standby, prior=prior.joint if prior else None)
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_direct_executor(self):
+        self.install(EXECUTOR)
+        self.assertEqual(self.alias([2]), 3)
+        holder = self.layer._kernel
+        parent = holder._compiled_cache
+        rev = self.build(EXECUTOR.replace("+= 1", "+= 5"))
+        rev.install()
+        self.assertIsNot(holder._compiled_cache["known"][0], parent["known"][0])
+        holder.executor("known")
+        self.assertFalse(sum(rev.joint.launches.values()))
+        self.assertEqual(self.alias([2]), 7)
+        self.assertEqual(sum(rev.joint.launches.values()), 1)
+        self.assertEqual(sum(rev.joint.binaries.values()), 1)
+        rev.seal()
+        self.assertNotIn("executor", vars(holder))
+        self.assertEqual(self.alias([2]), 7)
+        active = holder._compiled_cache["known"]
+        holder._compiled_cache["known"] = parent["known"]
+        self.assertFalse(rev.joint.owned())
+        holder._compiled_cache["known"] = active
+        self.assertTrue(rev.joint.owned())
+        rev.restore()
+        self.assertIs(holder._compiled_cache, parent)
+        self.assertEqual(self.alias([2]), 3)
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_executor_rejects_malformed_cache_before_first_write(self):
+        self.install(EXECUTOR)
+        holder = self.layer._kernel
+        original = holder._compiled_cache
+        for bad in (None, (), (None, ()), (Program(holder.kernel.fn), (object(),))):
+            original["known"] = bad
+            with self.assertRaisesRegex(ValueError, "unsupported compiled executor cache"):
+                self.build(EXECUTOR.replace("+= 1", "+= 2"))
+            self.assertIs(holder._compiled_cache, original)
+            self.assertIs(holder.kernel, self.module.first)
+
+    def test_two_kernels_cannot_claim_the_same_compiled_table(self):
+        layer = EXECUTOR[EXECUTOR.index("class Layer:"):]
+        src = EXECUTOR + "\n@triton.jit\ndef second(x):\n    x[0] *= 2\n\n" + layer.replace(
+            "Layer", "Other").replace("Cached(first)", "Cached(second)")
+        self.install(src)
+        other = self.module.Other()
+        self.sites["model.other.forward"] = Target(other, "forward", True)
+        other._kernel._compiled_cache = self.layer._kernel._compiled_cache
+        with self.assertRaisesRegex(ValueError, "different kernel owners"):
+            self.build(src.replace("+= 1", "+= 4").replace("*= 2", "*= 3"))
+        self.assertIs(other._kernel.kernel, self.module.second)
+        self.assertIs(self.layer._kernel.kernel, self.module.first)
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_slotted_executor_keeps_verified_keys_stable_but_allows_lazy_growth(self):
+        src = EXECUTOR.replace("class Cached:", "class Cached:\n    __slots__ = ('kernel', '_compiled_cache')")
+        self.install(src)
+        holder = self.layer._kernel
+        holder.executor("known")
+        holder.executor("other")
+        original = holder._compiled_cache
+        rev = self.build(src.replace("+= 1", "+= 4"))
+        rev.install()
+        self.assertEqual(self.alias([1]), 5)
+        rev.seal()
+        holder.executor("new")
+        table = holder._compiled_cache
+        self.assertTrue(rev._owned())
+        table["known"], table["other"] = table["other"], table["known"]
+        self.assertFalse(rev._owned())
+        with self.assertRaisesRegex(RuntimeError, "ownership lost"):
+            rev.restore()
+        table["known"], table["other"] = table["other"], table["known"]
+        rev.restore()
+        self.assertIs(holder._compiled_cache, original)
+        self.assertNotIn("new", original)
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_discarded_trial_releases_executor_without_cyclic_gc(self):
+        import gc
+        import weakref
+
+        self.install(EXECUTOR)
+        self.alias([1])
+        holder = self.layer._kernel
+        original = holder._compiled_cache
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        for capture in (False, True):
+            rev = self.build(EXECUTOR.replace("+= 1", "+= 4"), capture=capture)
+            rev.install()
+            self.capture = capture
+            self.assertEqual(self.alias([2]), 6)
+            rev.seal()
+            refs = [weakref.ref(obj) for obj in (
+                rev.joint, holder.kernel, holder.executor("known")[0], holder.executor("lazy")[0])]
+            rev.restore()
+            del rev
+            self.assertIs(holder._compiled_cache, original)
+            self.assertTrue(all(ref() is None for ref in refs))
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_executor_program_aliases_and_late_plan_copy(self):
+        from copy import copy
+        self.install(EXECUTOR)
+        self.alias([1])
+        h = self.layer._kernel
+        pair = h._compiled_cache["known"]
+        self.layer.saved = [pair, pair[0]]
+        mixed = self.layer.mixed = (h.kernel, pair)
+        rev = self.build(EXECUTOR.replace("+= 1", "+= 3"))
+        rev.install()
+        fresh = h._compiled_cache["known"]
+        self.assertIs(self.layer.saved[0], fresh)
+        self.assertIs(self.layer.saved[1], fresh[0])
+        self.assertIs(self.layer.mixed[0], h.kernel)
+        self.assertIs(self.layer.mixed[1], fresh)
+        self.module.new_plan = copy(self.layer)
+        self.assertEqual(self.alias([2]), 5)
+        rev.seal()
+        self.assertIs(self.module.new_plan._kernel, h)
+        self.layer.late = fresh[0]
+        rev.restore()
+        self.assertIs(self.layer.saved[0], pair)
+        self.assertIs(self.layer.saved[1], pair[0])
+        self.assertIs(self.layer.mixed, mixed)
+        self.assertIs(self.layer.late, pair[0])
+        self.assertEqual(self.module.new_plan.forward([2]), 3)
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_executor_constant_mismatch_restores_without_launch(self):
+        self.install(EXECUTOR)
+        self.alias([1])
+        h = self.layer._kernel
+        old = h._compiled_cache
+        old["known"] = old["known"][0], (1,)
+        rev = self.build(EXECUTOR.replace("+= 1", "+= 3"))
+        with self.assertRaisesRegex(ValueError, "constants changed"):
+            rev.install()
+        rev.restore()
+        self.assertIs(h._compiled_cache, old)
+        self.assertIs(h.kernel, self.module.first)
+        self.assertEqual(sum(rev.joint.launches.values()), 0)
+
+    def test_shared_executor_requires_independent_hits_without_recompiling(self):
+        from copy import copy
+        self.install(EXECUTOR)
+        holder = self.layer._kernel
+        other = copy(self.layer)
+        self.sites["model.other.forward"] = Target(other, "forward", True)
+        compiled = []
+
+        def warmup(kernel, grid):
+            compiled.append(kernel)
+            return Program(kernel.fn)
+
+        with patch.object(Kernel, "warmup", warmup, create=True):
+            self.assertEqual(self.alias([2]), 3)
+            rev = self.build(EXECUTOR.replace("+= 1", "+= 5"), capture=True)
+            rev.install()
+            self.assertEqual(len(compiled), 2)
+            self.assertEqual(rev.joint.stats()["compiled_programs"], 1)
+            self.capture = True
+            start = rev.joint.capture_vector()
+            self.assertEqual(self.alias([1]), 6)
+            with self.assertRaisesRegex(ValueError, "missing joint capture"):
+                rev.joint.record(1, start, rev.joint.capture_vector())
+            self.assertEqual(other.forward([2]), 7)
+            rev.joint.record(1, start, rev.joint.capture_vector())
+            rev.seal()
+            self.assertIs(self.layer._kernel, holder)
+            self.assertIs(other._kernel, holder)
+            self.assertEqual(len(compiled), 2)
+            rev.restore()
+            self.assertEqual(other.forward([3]), 4)
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_direct_executor_rejects_old_handle_and_undo_restores_cache(self):
+        self.install(EXECUTOR)
+        self.alias([1])
+        holder = self.layer._kernel
+        cache = holder._compiled_cache
+        old = holder.kernel
+        rev = self.build(EXECUTOR.replace("+= 1", "+= 3"))
+        with (patch.object(Kernel, "warmup", return_value=cache["known"][0]),
+              self.assertRaisesRegex(RuntimeError, "stale")):
+            rev.install()
+        rev.restore()
+        self.assertIs(holder._compiled_cache, cache)
+        self.assertIs(holder.kernel, old)
+        self.assertEqual(self.alias([1]), 2)
+
+    @patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True)
+    def test_direct_executor_failed_compile_and_missing_launch(self):
+        self.install(EXECUTOR)
+        self.alias([2])
+        holder = self.layer._kernel
+        cache = holder._compiled_cache
+        rev = self.build(EXECUTOR.replace("+= 1", "+= 3"))
+        with (patch.object(Kernel, "warmup", side_effect=RuntimeError("compile failed")),
+              self.assertRaisesRegex(RuntimeError, "compile failed")):
+            rev.install()
+        rev.restore()
+        self.assertIs(holder._compiled_cache, cache)
+        self.assertEqual(self.alias([1]), 2)
+
+    def test_direct_executor_must_not_escape(self):
+        before = EXECUTOR.replace("return x[0]", "return compiled")
+        self.install(before)
+        with self.assertRaises(restart.NeedsRebuild):
+            self.plan(before.replace("+= 1", "+= 4"))
 
     def extension(self, *, inputs=None, before=None):
         self.install(before or "class Layer:\n    def forward(self, x):\n        return x[0]\n")
@@ -161,6 +415,127 @@ class Revision(unittest.TestCase):
         self.image.chmod(0o600)
         return ("from rsi_example import op as launch\nclass Layer:\n    def forward(self, x):\n"
                 "        return launch(x[0])\n")
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_real_cpu_extension_reuses_image_and_reverses_two_native_entries(self):
+        import shutil
+        import subprocess
+        import sysconfig
+        include = sysconfig.get_path("include")
+        cc = shutil.which("cc")
+        if not cc or not sys.platform.startswith("linux") or not (Path(include) / "Python.h").exists():
+            self.skipTest("requires Linux, cc and CPython headers")
+        self.extension()
+        source = b"""
+#include <Python.h>
+static PyObject *op(PyObject *m, PyObject *x) { return PyNumber_Absolute(x); }
+static PyObject *other(PyObject *m, PyObject *x) { return PyNumber_Add(x, x); }
+static PyMethodDef methods[] = {{"op",op,METH_O,NULL},{"other",other,METH_O,NULL},{NULL}};
+static struct PyModuleDef module = {PyModuleDef_HEAD_INIT,"rsi_example",NULL,-1,methods};
+PyMODINIT_FUNC PyInit_rsi_example(void) {
+    PyObject *m = PyModule_Create(&module);
+    if (m) {
+        PyModule_AddIntConstant(m,"abi",1);
+        PyModule_AddStringConstant(m,"kind","example");
+    }
+    return m;
+}
+"""
+        def build_image(text):
+            image = self.image.parent / "test.so"
+            subprocess.run([cc, "-shared", "-fPIC", "-I" + include, "-x", "c", "-", "-o", str(image)],
+                           input=text, check=True, timeout=30)
+            data = image.read_bytes()
+            digest = sha256(data).hexdigest()
+            spec = {"module": "rsi_example", "entries": ["op", "other"], "abi": 1,
+                    "kind": "example", "sha256": digest}
+            self.manifest.write_text(json.dumps(spec))
+            binary = self.image.parent / (digest + ".so")
+            binary.write_bytes(data)
+            binary.chmod(0o600)
+            receipt = binary.with_suffix(".json")
+            receipt.write_bytes(self.manifest.read_bytes())
+            receipt.chmod(0o600)
+            return digest
+
+        digest = build_image(source)
+        target = ("from rsi_example import op, other\nclass Layer:\n    def forward(self, x):\n"
+                  "        return other(op(x[0]))\n")
+        pool = live_extensions.ImagePool()
+        with patch.object(live_extensions, "_RESIDENT", pool):
+            for _ in range(2):
+                rev = self.build(target)
+                self.assertEqual(list(pool), [digest])
+                rev.install()
+                self.assertEqual(self.alias([-3]), 6)
+                rev.seal()
+                self.assertEqual(self.alias([-7]), 14)
+                self.assertIs(self.module.op, pool[digest].op)
+                self.assertIs(self.module.other, pool[digest].other)
+                self.assertNotIn("rsi_example", sys.modules)
+                rev.restore()
+                self.assertEqual(self.alias([-3]), -3)
+                self.assertFalse(hasattr(self.module, "op"))
+                self.assertFalse(hasattr(self.module, "other"))
+            rev = self.build(target)
+            rev.install()
+            self.assertEqual(self.alias([-3]), 6)
+            rev.seal()
+            self.layer.saved = self.module.other
+            next_digest = build_image(source.replace(b"PyNumber_Add", b"PyNumber_Multiply"))
+            child = self.build(target, prior=rev)
+            child.install()
+            self.assertEqual(self.alias([-3]), 9)
+            self.assertIs(self.layer.saved, pool[next_digest].other)
+            child.seal()
+            usage = live_extensions.residency(child, rollback=[rev])
+            self.assertEqual(usage["active_extensions"], 1)
+            self.assertEqual(usage["rollback_extensions"], 1)
+            child.restore()
+            self.assertIs(self.layer.saved, pool[digest].other)
+            self.assertEqual(self.alias([-3]), 6)
+            self.assertEqual(len(pool), 2)
+            usage = live_extensions.residency(rev)
+            self.assertEqual(usage["active_extensions"], 1)
+            self.assertEqual(usage["unclaimed_extensions"], 1)
+            del self.layer.saved
+            rev.restore()
+            self.assertEqual(self.alias([-3]), -3)
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_two_native_entries_one_image_two_verified_calls(self):
+        self.extension()
+        spec = json.loads(self.manifest.read_bytes())
+        spec["entries"] = [spec.pop("entry"), "other"]
+        self.manifest.write_text(json.dumps(spec))
+        receipt = self.image.with_suffix(".json")
+        receipt.write_bytes(self.manifest.read_bytes())
+        target = ("from rsi_example import op as launch, other as step\n"
+                  "class Layer:\n    def forward(self, x):\n        return step(launch(x[0]), 3)\n")
+        with patch.object(extensions, "checked_image", wraps=extensions.checked_image) as checked, patch(
+                "vllm_ascend_hotreload.live.extensions.prepare",
+                side_effect=lambda _, row: abs if row["entry"] == "op" else max):
+            rev = self.build(target)
+            checked.assert_called_once()
+        rev.install()
+        self.assertEqual(self.alias([-1]), 3)
+        self.assertEqual(rev.joint.stats()["native"], {NAME + "." + k: self.digest for k in ("launch", "step")})
+        rev.seal()
+        self.assertIs(self.module.step, max)
+        self.assertIs(self.module.launch, abs)
+        rev.restore()
+        self.assertFalse(hasattr(self.module, "step"))
+        self.assertFalse(hasattr(self.module, "launch"))
+        frozen = restart.freeze(self.ws, str(self.repo), complete=True)
+        with patch.object(restart, "_locate", return_value=self.src / "vllm_ascend"):
+            cold = restart.materialize(frozen, self.repo.parent / "cold", workspace=self.ws)
+        self.assertEqual((cold / "rsi_example.so").read_bytes(), self.image.read_bytes())
+        with self.assertRaises(restart.NeedsRebuild):
+            self.plan(target.replace("other as", "unapproved as"))
+        receipt.write_text(json.dumps({**spec, "entries": ["op"]}))
+        with self.assertRaises(extensions.Rejected) as error:
+            self.plan(target)
+        self.assertEqual(error.exception.code, "ARTIFACT_MISMATCH")
 
     @unittest.skipUnless(os.name == "posix", "private build permissions")
     def test_joint_extension_prepared_only_after_plan_and_removed_after_use(self):
@@ -306,6 +681,7 @@ class Revision(unittest.TestCase):
         source, layer = FUSED.split("class Layer:")
         target = "from vllm_ascend.fused_ops import launch\nclass Layer:" + layer
         revisions = []
+        saved = None
         for offset in (2, 3, 5):
             file.write_bytes(source.replace(" + bias", f" + bias + {offset} - {offset}").encode())
             prior = revisions[-1][0] if revisions else None
@@ -369,7 +745,7 @@ class Revision(unittest.TestCase):
         with patch.object(self.module, "first", self.module.second):
             with self.assertRaisesRegex(ValueError, "predecessor changed"):
                 joint.inspect_modules(first.joint.recipe, first.joint)
-        nxt = self.build(before.replace("64", "256"), prior=first)
+        nxt = self.build(before.replace("64", "256").replace("+= 1", "= x[0] + 1"), prior=first)
         self.assertTrue(nxt.covers(first))
         self.assertEqual(self.source["parent_parameters"][NAME + ".first"]["BLOCK"], 128)
         nxt.install()
@@ -444,6 +820,66 @@ class Layer:
         rev.restore()
         self.assertIs(self.module.launch, original)
         self.assertEqual(self.alias([-3]), -2)
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_two_old_kernels_share_native_entry_but_late_alias_is_ambiguous(self):
+        self.extension(before=BASE)
+        first, second = self.module.first, self.module.second
+        self.layer.saved = first, second
+        target = ("import triton\nfrom rsi_example import op as first, op as second\n"
+                  "class Layer:\n    def forward(self, x):\n        return second(first(x[0]))\n")
+        with patch.object(live_extensions, "prepare", return_value=abs):
+            rev = self.build(target)
+        rev.install()
+        self.assertEqual(self.alias([-4]), 4)
+        rev.seal()
+        self.assertEqual(self.layer.saved, (abs, abs))
+        self.layer.late = self.module.first
+        with self.assertRaisesRegex(RuntimeError, "no previous implementation"):
+            rev.restore()
+        self.assertTrue(rev._owned())
+        self.assertEqual(self.alias([-4]), 4)
+        del self.layer.late
+        rev.restore()
+        self.assertEqual(self.layer.saved, (first, second))
+        self.assertEqual(self.alias([-4]), -6)
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_retained_triton_native_triton_chain_reverses_exact_versions(self):
+        startup = BASE.split("@triton.jit\ndef second")[0].replace("first", "launch") + (
+            "class Layer:\n    def forward(self, x):\n        launch[(1,)](x)\n        return x[0]\n")
+        native = "import triton\n" + self.extension(before=startup)
+        manifest = self.manifest.read_bytes()
+        self.manifest.unlink()
+        original = self.layer.saved = self.module.launch
+        changed = startup.replace("+= 1", "+= 2").replace("return x[0]", "return x[0] + 0")
+        first = self.build(changed)
+        first.install()
+        self.assertEqual(self.alias([-5]), -3)
+        first.seal()
+        kernel = self.module.launch
+        self.assertIs(self.layer.saved, kernel)
+        self.manifest.write_bytes(manifest)
+        with patch.object(live_extensions, "prepare", return_value=abs):
+            second = self.build(native, prior=first)
+        second.install()
+        self.assertEqual(self.alias([-5]), 5)
+        second.seal()
+        self.assertIs(self.layer.saved, abs)
+        self.assertTrue(second.covers(first))
+        self.manifest.unlink()
+        third = self.build(changed.replace("+= 2", "+= 4"), prior=second)
+        third.install()
+        self.assertEqual(self.alias([-5]), -1)
+        third.seal()
+        self.assertTrue(third.covers(second))
+        self.assertIsNot(self.module.launch, kernel)
+        self.assertIs(self.layer.saved, self.module.launch)
+        for rev, expected, result in ((third, abs, 5), (second, kernel, -3), (first, original, -4)):
+            rev.restore()
+            self.assertIs(self.layer.saved, expected)
+            self.assertIs(self.module.launch, expected)
+            self.assertEqual(self.alias([-5]), result)
 
     def test_same_name_python_to_triton_and_back(self):
         before = """import triton
@@ -524,6 +960,73 @@ class Layer:
         rev.restore()
         self.assertIs(self.module.fused, old)
         self.assertEqual(self.alias([3]), 8)
+
+    def test_tile_only_change_finds_unchanged_external_caller(self):
+        self.triton.cdiv = lambda n, d: (n + d - 1) // d
+        layer = ("from vllm_ascend.tools_joint import first\n"
+                 "class Layer:\n    def forward(self, x):\n        first[(1,)](x, BLOCK=x[1])\n        return x[0]\n")
+        self.install(layer, {"vllm_ascend/tools_joint.py": LOCAL_TILE})
+        provider = sys.modules["vllm_ascend.tools_joint"]
+        self.sites["model.provider.forward"] = Target(provider.Layer(), "forward", True)
+        old = self.module.first
+        (self.repo / "vllm_ascend/tools_joint.py").write_text(LOCAL_TILE.replace("128", "256"))
+        rev = self.build(layer)
+        self.assertEqual(set(self.current["spec"]["targets"]), set(self.sites))
+        rev.install()
+        self.assertIsNot(self.module.first, old)
+        self.assertEqual(self.alias([5, 256]), 6)
+        self.assertEqual(provider.Layer().forward([5]), 12)
+        self.assertEqual(rev.stats()["joint"]["parameters"], {"vllm_ascend.tools_joint.first": {"BLOCK": 256}})
+        rev.seal()
+        rev.restore()
+        self.assertIs(self.module.first, old)
+
+    def test_local_tile_must_not_escape_or_be_reassigned(self):
+        self.install(LOCAL_TILE)
+        for extra in ("block = 64", "self.saved = block", "consume(block)"):
+            target = LOCAL_TILE.replace("128", "256").replace("block = _BLOCK", "block = _BLOCK\n        " + extra)
+            with self.assertRaises(restart.NeedsRebuild):
+                self.plan(target)
+
+    def test_branch_local_tile_is_verified_only_on_a_real_launch(self):
+        self.triton.cdiv = lambda n, d: (n + d - 1) // d
+        before = LOCAL_TILE.replace("block = _BLOCK\n        first[",
+                                    "if x:\n            block = _BLOCK\n            first[")
+        self.install(before)
+        rev = self.build(before.replace("128", "256"))
+        rev.install()
+        self.assertEqual(rev.stats()["joint"]["parameters"], {})
+        self.assertEqual(self.alias([4]), 10)
+        self.assertEqual(rev.stats()["joint"]["parameters"], {NAME + ".first": {"BLOCK": 256}})
+        rev.seal()
+        rev.restore()
+        self.assertEqual(self.module._BLOCK, 128)
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_graph_observes_native_and_specialized_kernel_in_one_revision(self):
+        self.triton.cdiv = lambda n, d: (n + d - 1) // d
+        native = self.extension(before=LOCAL_TILE)
+        target = native.split("class Layer:")[0] + LOCAL_TILE.replace("128", "256").replace(
+            "return x[0]", "return launch(x[0])")
+        parent = self.module.first
+        with patch.object(live_extensions, "prepare", return_value=abs):
+            rev = self.build(target, capture=True)
+        rev.install()
+        self.capture = True
+        probe = rev.joint
+        start = probe.capture_vector()
+        self.assertEqual(self.alias([-4]), 6)
+        probe.record(1, start, probe.capture_vector())
+        self.assertEqual(probe.recordings["1"], {NAME + ".first": 1, NAME + ".launch": 1})
+        self.assertEqual(probe.parameter_misses, 0)
+        rev.seal()
+        self.assertIs(self.module.launch, abs)
+        self.assertEqual(self.module._BLOCK, 256)
+        rev.restore()
+        self.assertEqual(self.alias([-4]), -6)
+        self.assertIs(self.module.first, parent)
+        self.assertEqual(self.module._BLOCK, 128)
+        self.assertFalse(hasattr(self.module, "launch"))
 
     def test_module_tile_and_kernel_share_launch_evidence_and_rollback(self):
         before = BASE.replace("import triton", "import triton\n_BLOCK = 12944")
@@ -632,6 +1135,98 @@ class Layer:
         rev.restore()
         self.assertEqual(self.alias([1]), 6)
 
+    def test_qualified_override_reads_installed_companion_without_editing_it(self):
+        from vllm_ascend_hotreload.managed import checkout
+
+        package = self.src / "vllm"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        backend = package / "backend.py"
+        data = b"import triton\n@triton.jit\ndef port(x): x[0] += 8\n"
+        backend.write_bytes(data)
+        name = "vllm.backend"
+        parent = ModuleType("vllm")
+        parent.__path__ = [str(package)]
+        sys.modules["vllm"] = parent
+        spec = importlib.util.spec_from_file_location(name, backend)
+        parent.backend = sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parent.backend)
+        source = "import triton\n@triton.jit\ndef native_port(x): x[0] += 3\n"
+        target = ("from vllm import backend\nclass Layer:\n    def forward(self, x):\n"
+                  "        backend.port[(1,)](x)\n        return x[0]\n")
+        provider = "vllm_ascend/platform_impl.py"
+        self.install(target, {provider: source})
+        impl = sys.modules["vllm_ascend.platform_impl"]
+        old = parent.backend.port = impl.native_port
+        (self.repo / provider).write_bytes(source.replace("+= 3", "+= 7").encode())
+        with patch.object(checkout, "_locate", return_value=package):
+            rev = self.build(target)
+        self.assertFalse((self.repo / "vllm").exists())
+        self.assertEqual(backend.read_bytes(), data)
+        rev.install()
+        self.assertIs(parent.backend.port, impl.native_port)
+        self.assertEqual(self.alias([1]), 8)
+        rev.seal()
+        rev.restore()
+        self.assertIs(parent.backend.port, old)
+        self.assertEqual(self.alias([1]), 4)
+        backend.write_bytes(data + b"# drift\n")
+        with self.assertRaisesRegex(ValueError, "installed dependency differs"):
+            joint.inspect_modules(rev.joint.recipe)
+
+    def test_worker_override_uses_live_provider_and_restores_upstream_alias(self):
+        source = "import triton\n@triton.jit\ndef replacement(x): x[0] += 3\n"
+        provider = "vllm_ascend/platform_impl.py"
+        self.install(BASE, {provider: source})
+        backend = sys.modules["vllm_ascend.platform_impl"]
+        old = self.module.first = backend.replacement
+        (self.repo / provider).write_text(source.replace("+= 3", "+= 7"), encoding="utf-8")
+        rev = self.build(BASE)
+        rev.install()
+        self.assertIs(self.module.first, backend.replacement)
+        self.assertIsNot(self.module.first, old)
+        self.assertEqual(self.alias([3]), 20)
+        self.assertEqual(rev.joint.launches["vllm_ascend.platform_impl.replacement"], 1)
+        rev.seal()
+        rev.restore()
+        self.assertIs(self.module.first, old)
+        self.assertEqual(self.alias([3]), 12)
+        self.module.first = self.module.second
+        with self.assertRaisesRegex(ValueError, "platform JIT override changed"):
+            joint.inspect_modules(rev.joint.recipe)
+
+    def test_module_attribute_rebinding_requires_actual_module_storage(self):
+        before = (BASE + "\nfrom vllm_ascend import backend\n"
+                  "backend.first = first\n")
+        self.install(before, {"vllm_ascend/backend.py": "first = None\n"})
+        target = before.replace("+= 1", "+= 7")
+        backend = self.module.backend
+        old = backend.first
+        rev = self.build(target)
+        self.assertTrue(rev.joint.recipe["module_stores"])
+        rev.install()
+        self.assertIs(backend.first, self.module.first)
+        rev.seal()
+        rev.restore()
+        self.assertIs(backend.first, old)
+        self.module.backend = SimpleNamespace(first=old)
+        with self.assertRaisesRegex(ValueError, "framework module binding changed"):
+            joint.inspect_modules(rev.joint.recipe)
+
+    def test_dispatch_table_reloads_without_replaying_module_initialization(self):
+        before = BASE + "\nOVERRIDES = {'vllm.backend.first': first}\n"
+        self.install(before)
+        registry = self.module.OVERRIDES
+        old = registry["vllm.backend.first"]
+        rev = self.build(before.replace("+= 1", "+= 4"))
+        rev.install()
+        self.assertIs(self.module.OVERRIDES, registry)
+        self.assertIs(registry["vllm.backend.first"], self.module.first)
+        self.assertEqual(self.alias([2]), 12)
+        rev.seal()
+        rev.restore()
+        self.assertIs(registry["vllm.backend.first"], old)
+
     def test_registry_warmup_and_late_aliases_follow_the_kernel(self):
         self.install(BASE)
         old = self.module.first
@@ -658,7 +1253,9 @@ class Layer:
         self.assertEqual(self.alias([3]), 20)
         rev.seal()
         self.layer.late = [current]
+        self.layer.late_cache = warm._compiled_cache
         rev.restore()
+        self.assertIs(self.layer.late_cache, cache)
         self.assertIs(warm.kernel, old)
         self.assertIs(warm._compiled_cache, cache)
         self.assertEqual(set(cache), {"specialization"})

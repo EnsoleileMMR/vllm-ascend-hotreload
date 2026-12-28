@@ -102,7 +102,7 @@ class Rank:
             shape = Batch(n)
             manager._capture_stream(shape)
             manager.graphs[shape] = self.model_runner.model.forward()
-        self.participant.graphs.rebuilds += 1
+        self.participant.graphs._finish_capture()
 
     def step(self, index):
         model = self.model_runner.model

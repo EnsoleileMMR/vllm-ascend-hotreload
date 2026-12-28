@@ -216,16 +216,25 @@ class Quick(unittest.TestCase):
 
     def test_compact_counts_distinct_graph_programs_and_rebound_worker_slots(self):
         plan = {"spec": {"kind": "python"}, "modify": ["worker:0", "worker:1"],
-                "runtime": {"kind": "python", "levels": ["L0", "L1", "L2"], "recapture": True}}
+                "source": {"executor_sites": ["model.forward"], "artifacts": {"ops.add": {"sha256": "a" * 64}}},
+                "runtime": {"kind": "python", "levels": ["L0", "L1", "L2", "L3"], "recapture": True,
+                            "capture_owners": ["target"]}}
         workers = [{"graph": {"descriptors": {"4-main": {}, "4-draft": {}},
                               "replays": {"4-main": 8, "4-draft": n, "unexpected": 7}},
+                    "memory": {"extension_slots_free": 6 - n},
                     "active": {"stats": {"calls": 1, "joint": {"rebound_references": 2,
+                                                              "helpers": {"model.forward@executor": n},
+                                                              "compiled_programs": 4,
                                                               "invalidated_caches": n}}}}
                    for n in (0, 1)]
         info = quick.compact({"code": "REJECTED", "plan": plan, "evidence": {"workers": workers}})
         data = info["coverage"]
         self.assertEqual((data["graph_programs"], data["replayed_programs"]), (4, 3))
         self.assertEqual((data["rebound_references"], data["invalidated_caches"]), (4, 1))
+        self.assertEqual(data["min_extension_slots_free"], 5)
+        self.assertEqual(data["capture_owners"], ["target"])
+        self.assertEqual(data["executor_calls"], {"model.forward": [0, 1]})
+        self.assertEqual(data["compiled_programs"], 8)
 
     def test_no_partial_change_or_invalid_arguments(self):
         reply = {"code": "COLD_START_REQUIRED", "source": {

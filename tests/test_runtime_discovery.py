@@ -102,6 +102,29 @@ class Report(unittest.TestCase):
         factory = source.method_factory(self.identity, self.edit.source)
         return Definitions(plan, sites, dict.fromkeys(keys, factory))
 
+    def test_dotted_forward_context_layers_are_model_roots_without_duplicate_sites(self):
+        self.load(BASE, BASE.replace("x + 4", "x + 8"))
+        del self.runner.helper
+        layer = self.module.Model()
+        layer.plan = self.module.Helper()
+        context = {"model.layers.0.attn": layer, "model.layers.1.attn": self.runner.model}
+        config = self.runner.compilation_config = types.SimpleNamespace(static_forward_context=context)
+        self.runner.vllm_config = types.SimpleNamespace(compilation_config=config)
+        sites, report = self.lookup(graphs=True)
+        self.assertEqual(len(sites), 1, report)
+        label, target = next(iter(sites.items()))
+        self.assertTrue(label.startswith("model._ctx_") and label.endswith(".plan.adjust"))
+        self.assertIs(target.owner, layer.plan)
+        self.assertTrue(target.in_model)
+        self.assertEqual(report["process"]["level"], "L2")
+        inventory = discovery.Inventory.worker(self.runner, NAME)
+        self.assertIs(inventory.owners["model"], self.runner.model)
+        member = types.SimpleNamespace(site=label, target=target)
+        discovery.check_owners(self.runner, None, [member])
+        layer.plan = self.module.Helper()
+        with self.assertRaisesRegex(ValueError, "owner replaced"):
+            discovery.check_owners(self.runner, None, [member])
+
     def test_classmethod_updates_cached_class_and_instance_dispatch(self):
         before = BASE.replace("    def adjust(self, x):", "    @classmethod\n    def adjust(cls, x):")
         self.load(before, before.replace("x + 4", "x + 9"))
@@ -334,6 +357,24 @@ class Runner(TemporaryCapture):"""))
         self.assertEqual(change.stats()["member_captures"], [1])
         change.restore()
         self.assertEqual(self.runner.model.forward(3), 6)
+
+    def test_slotted_runner_finds_live_helper_and_bound_callback(self):
+        before = BASE.replace("class Runner:", """class Holder:
+    __slots__ = ('helper', 'callback', 'uninitialized')
+
+class Runner(Holder):
+    __slots__ = ('model', 'loop')""")
+        self.load(before, before.replace("x + 4", "x + 9"))
+        sites, report = self.lookup(graphs=True)
+        self.assertEqual(report["matches"], ["runner.helper.adjust"])
+        change = self.change(sites)
+        change.install()
+        self.assertEqual(self.runner.execute_model(2), 16)
+        change.restore()
+        self.assertEqual(self.runner.execute_model(2), 11)
+        self.load(before)
+        _, report = self.lookup(graphs=True)
+        self.assertIn("runner.callback", report["process"]["references"])
 
     def test_nested_object_and_ambiguous_capture(self):
         self.load(BASE, BASE.replace("x + 4", "x + 9"))

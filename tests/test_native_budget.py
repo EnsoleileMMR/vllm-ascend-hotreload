@@ -30,6 +30,30 @@ class NativeBudgetTest(unittest.TestCase):
         payload = self.data if data is None else data
         return native.materialize(abi, sha256(payload).hexdigest(), payload)
 
+    def test_preflight_checks_all_names_and_poisoned_images_before_loading(self):
+        artifacts = {"one": {"module": "rsi_a"}, "two": {"module": "rsi_b"}}
+        pool = extensions.ImagePool()
+        with patch.object(extensions, "_RESIDENT", pool), patch.object(
+                extensions, "authenticate", return_value=SimpleNamespace(digest=self.key)):
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                extensions.preflight(artifacts)
+            self.loader.assert_not_called()
+            self.assertFalse(pool)
+            self.loader.side_effect = ImportError("broken")
+            with self.assertRaises(ImportError):
+                extensions.load_image("rsi_a", self.key, self.data)
+            with self.assertRaisesRegex(ValueError, "failed"):
+                extensions.preflight({"one": artifacts["one"]})
+            self.loader.assert_called_once()
+
+    def test_shared_digest_cannot_change_module_identity(self):
+        pool = extensions.ImagePool()
+        extensions.load_image("rsi_a", self.key, self.data, cache=pool)
+        with self.assertRaisesRegex(ValueError, "module"):
+            extensions.load_image("rsi_b", self.key, self.data, cache=pool)
+        self.assertIs(extensions.load_image("rsi_a", self.key, self.data, cache=pool), self.module)
+        self.loader.assert_called_once()
+
     def test_unknown_abi_or_bad_bytes_do_not_spend_slots(self):
         with self.assertRaisesRegex(ValueError, "ABI"):
             self.load(abi="unknown")
@@ -56,7 +80,11 @@ class NativeBudgetTest(unittest.TestCase):
             self.assertEqual(extensions.residency(), {
                 "resident_extensions": 2, "resident_image_bytes": len(self.data) + len(bad),
                 "failed_extensions": 1,
+                "active_extensions": 0, "staged_extensions": 0, "rollback_extensions": 0,
+                "unclaimed_extensions": 1, "extension_slots_free": extensions._LIMIT - 1,
             })
+            state = extensions.residency(SimpleNamespace(digest=self.key))
+            self.assertEqual((state["active_extensions"], state["unclaimed_extensions"]), (1, 0))
 
     def test_reserves_before_loading_and_keeps_failed_imports_in_budget(self):
         def fail(name, path):

@@ -10,7 +10,7 @@ import time
 import uuid
 
 from .plan import classify
-from .graph_runtime import Verification, evidence_keys
+from .graph_runtime import Verification, capture_keys
 from . import host, quota_control, schedule_control
 from .reference import approval, limit_difference, reference, valid_prior
 from ..managed import progress
@@ -460,7 +460,7 @@ def _check_execution(initial, built, snapshot, plan, engine, undo):
     if plan.get("targets"):
         plan = {**plan, "targets": local_targets(plan["targets"], engine)}
     for a, b, w in zip(initial, built, snapshot):
-        required = evidence_keys(w["graph"]) if not engine else set()
+        required = capture_keys(w["graph"], plan.get("capture_owners")) if not engine else set()
         if not engine:
             _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
                      "unexpected graph rebuild count")
@@ -690,7 +690,8 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                     graph, records = w["graph"], w["recordings"] or {}
                     if (not stats["sealed"] or not stats["current"] or stats["errors"] or joint.get("probes")
                             or not graph["ready"] or graph["rebuilds"] <= a["graph"]["rebuilds"]
-                            or not records or set(records) != evidence_keys(graph) or min(records.values()) < 1
+                            or not records or set(records) != capture_keys(graph, plan.get("capture_owners"))
+                            or min(records.values()) < 1
                             or sum(records.values()) > min(w["capture_hits"], stats["capture_calls"])):
                         raise Uncertain("cannot verify the recovered graph")
                     out["recovery_capture"].append({

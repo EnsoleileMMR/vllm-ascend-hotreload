@@ -5,7 +5,6 @@ from datetime import timedelta
 from contextlib import contextmanager
 import gc
 import inspect
-import weakref
 
 from .graph_runtime import GraphInventory, lifecycle
 
@@ -39,6 +38,8 @@ class Graphs:
         self.inventory = GraphInventory(runner)
         self.manager = m = self.inventory.owners.get("target")
         self.rebuilds = self.destroyed = 0
+        self._rebuilding = False
+        self._retiring = {}
         self.replays = Counter()
         self.breakable = self.inventory.wrappers.get("target")
         # The framework owns the capture inputs. Keeping live descriptors here
@@ -49,14 +50,20 @@ class Graphs:
 
     def snapshot(self):
         inventory = self.inventory
-        rows = inventory.scan()
+        programs = {}
+        rows = inventory.scan(programs)
         modes = {r["kind"] for r in rows.values()}
         kind = "mixed" if len(modes) > 1 else next(iter(modes), "eager")
         return {"shapes": sorted({r["num_tokens"] for r in rows.values()}),
                 "kind": kind, "descriptors": inventory.descriptors,
                 "owners": sorted(inventory.owners), "unverified_owners": inventory.unverified(),
-                "ready": not self.replays.get("unexpected") and rows == inventory.rows and all(
+                "ready": not self._rebuilding and not self.replays.get("unexpected")
+                and rows == inventory.rows and inventory.pool_tokens() == inventory.pools
+                and inventory.capture_schedule() == inventory.schedule and inventory.same_programs(programs) and all(
                     inventory.owners[name]._graphs_captured for name in inventory.active()),
+                "pending_retirements": sum(ref() is not None for ref in self._retiring.values()),
+                "opaque_graph_handles": sum(type(ref) is int for ref in programs.values()),
+                "segment_graphs": sum(len(k) == 4 and type(k[3]) is int for k in programs),
                 "replays": dict(self.replays),
                 "rebuilds": self.rebuilds, "destroyed_full_graphs": self.destroyed}
 
@@ -78,10 +85,15 @@ class Graphs:
         hooks = Slots()
         for role, kind, obj, attr in paths:
             def label(entry, role=role, kind=kind):
-                if inventory and inventory.rows:
-                    return inventory.key(role, kind, entry)
-                desc = entry.batch_descriptor if kind == "segmented" else entry
-                return str(desc.num_tokens)
+                # Defer reporting local descriptor errors until every rank
+                # has finished its collectives. Keep only the scalar label.
+                try:
+                    if inventory and inventory.rows:
+                        return inventory.key(role, kind, entry)
+                    desc = entry.batch_descriptor if kind == "segmented" else entry
+                    return str(desc.num_tokens)
+                except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                    return "unexpected"
             hooks.add(obj, attr, factory(getattr(obj, attr), label, kind))
         try:
             hooks.write(True)
@@ -97,17 +109,20 @@ class Graphs:
         def probe(original, label, kind):
             def observe(entry, *args, **kwargs):
                 result = original(entry, *args, **kwargs)
-                # Never raise a local observer error in a distributed forward.
-                try:
-                    key = label(entry)
-                except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
-                    key = "unexpected"
-                self.replays[key] += 1
+                self.replays[label(entry)] += 1
                 return result
             return observe
 
         with self._observe(False, probe):
             yield
+
+    def recording_labels(self, candidate):
+        owners = getattr(candidate, "capture_owners", ())
+        if not owners:
+            return self.labels
+        if owners != self.inventory.capture_owners(m.target.owner for m in candidate.capture_members):
+            raise RuntimeError("graph receiver ownership changed")
+        return {k for k, row in self.inventory.descriptors.items() if row["owner"] in owners}
 
     @contextmanager
     def recordings(self, candidate):
@@ -116,6 +131,8 @@ class Graphs:
             yield None
             return
         spans, counts = [], {}
+        required = self.recording_labels(candidate) if getattr(candidate, "capture_owners", ()) else None
+        seen = set()
         joint = getattr(candidate, "joint", None)
 
         def counters():
@@ -124,27 +141,33 @@ class Graphs:
 
         def probe(original, label, kind):
             def observe(entry, *args, **kwargs):
-                # Defer validating the descriptor until all ranks have finished
-                # their collectives. Segments have an explicit end boundary.
+                # A retained exception frame must not pin an entry, capture
+                # or static buffer while the previous version is restored.
                 if kind == "segmented":
                     start = counters()
                     result = original(entry, *args, **kwargs)
-                    spans.append((label, entry, start, counters()))
+                    spans.append((label(entry), start, counters()))
                 else:
                     result = original(entry, *args, **kwargs)
-                    spans.append((label, entry, counters(), None))
+                    spans.append((label(entry), counters(), None))
                 return result
             return observe
 
         with self._observe(True, probe):
             yield counts
-        ends = [s[2] for s in spans[1:]] + [counters()]
-        for (label, desc, (start, first), stop), fallback in zip(spans, ends):
-            size = label(desc)
+        ends = [s[1] for s in spans[1:]] + [counters()]
+        for (size, (start, first), stop), fallback in zip(spans, ends):
+            if size == "unexpected":
+                raise RuntimeError("unexpected graph descriptor during capture")
             end, last = stop or fallback
-            if size in counts:
+            if size in seen:
                 raise RuntimeError("duplicate graph capture descriptor")
+            seen.add(size)
             deltas = [b - a for a, b in zip(start, end)]
+            if required is not None and size not in required:
+                if any(deltas) or first != last:
+                    raise ValueError("candidate reached an unexpected graph owner: " + size)
+                continue
             if joint:
                 joint.record(size, first, last)
             members = getattr(candidate, "capture_members", getattr(candidate, "members", ()))
@@ -156,6 +179,8 @@ class Graphs:
                     raise ValueError(f"missing recording evidence: shape={size}, "
                                      f"missed={len(missed)}, first={missed[0]}")
             counts[size] = sum(deltas) if all(n > 0 for n in deltas) else 0
+        if required is not None and seen != self.labels:
+            raise ValueError("incomplete multi-owner graph recording")
 
     def rendezvous(self):
         import torch.distributed as dist
@@ -178,6 +203,21 @@ class Graphs:
     def prepare_recapture(self):
         """Fail before mutation if the manager set cannot be retired as a unit."""
         inventory = self.inventory
+        # A failed capture can leave a subset of programs. Abort must still be
+        # able to retire those, but only from these same manager instances.
+        programs = {}
+        current = inventory.scan(programs)
+        if inventory.capture_schedule() != inventory.schedule:
+            raise RuntimeError("capture schedule changed before recapture")
+        if current != inventory.rows and not (
+                self._rebuilding and current.keys() <= inventory.rows.keys()):
+            raise RuntimeError("graph descriptors changed before recapture")
+        if not self._rebuilding and not inventory.same_programs(programs):
+            raise RuntimeError("graph program changed before recapture")
+        if not self._rebuilding and inventory.pool_tokens() != inventory.pools:
+            raise RuntimeError("graph pool changed before recapture")
+        if any(type(ref) is int for ref in programs.values()):
+            raise ValueError("cannot verify retirement of opaque graph objects")
         inventory.require_known_scope()
         active = inventory.active()
         if "target" not in active:
@@ -200,7 +240,7 @@ class Graphs:
             releases.append(release)
         elif len(managers) > 1:
             raise ValueError("multiple graph owners require a common release protocol")
-        return managers, releases, renew, capture
+        return managers, releases, inventory.prepare_pool_renewal(renew), capture, programs
 
     def recapture(self):
         if not self.plan:
@@ -210,20 +250,24 @@ class Graphs:
         from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
 
         r = self.runner
-        managers, releases, renew, capture = self.prepare_recapture()
+        managers, releases, renew, capture, old = self.prepare_recapture()
         with set_current_vllm_config(r.vllm_config):
             torch.npu.synchronize()
             self.fence()
             self.replays.clear()
             sleeper = AclGraphSleepWakeupManager(r.vllm_config, lambda: r)
-            old = [weakref.ref(g) for m in managers for g in m.graphs.values()]
+            # Keep only weak handles across a failed release. An empty table on
+            # retry is not proof that a previously detached program has died.
+            for key, ref in old.items():
+                self._retiring[key, id(ref())] = ref
+            self._rebuilding = True
             if releases:
                 for release in releases:
                     release()
             else:
                 for program in self.manager.graphs.values():
                     program.reset()
-                if old:
+                if self.manager.graphs:
                     del program
             sleeper.sleep()
             if self.inventory.scan():
@@ -233,18 +277,27 @@ class Graphs:
                     if hasattr(m, name):
                         setattr(m, name, value)
             gc.collect()
-            if any(ref() is not None for ref in old):
-                raise RuntimeError("retired full graph still referenced")
-            self.destroyed += len(old)
+            for (key, _), ref in self._retiring.items():
+                if ref() is not None:
+                    raise RuntimeError(f"retired {key[1]} graph still referenced by {key[0]} or an alias")
+            self.destroyed += sum(key[1] == "full" for key, _ in self._retiring)
+            self._retiring.clear()
             renew()
-            for m in managers:
-                if m is not self.manager:
-                    m.pool = self.manager.pool
             torch.npu.synchronize()
             self.fence()
             capture()
             torch.npu.synchronize()
             self.fence()
-            self.rebuilds += 1
-            if not self.snapshot()["ready"]:
-                raise RuntimeError("capture plan changed")
+            self._finish_capture()
+
+    def _finish_capture(self):
+        programs = {}
+        if (self._retiring or self.inventory.scan(programs) != self.inventory.rows
+                or any(type(ref) is int for ref in programs.values())
+                or self.inventory.pool_tokens() != self.inventory.pools
+                or self.inventory.capture_schedule() != self.inventory.schedule or not all(
+                self.inventory.owners[name]._graphs_captured for name in self.inventory.active())):
+            raise RuntimeError("capture plan changed")
+        self.inventory.programs = programs
+        self._rebuilding = False
+        self.rebuilds += 1

@@ -44,13 +44,11 @@ def _resources(runner):
 
 def _memory():
     import torch
-    from .extensions import residency
     status = Path("/proc/self/status").read_text()
     rss = int(status.split("VmRSS:")[1].split()[0])
     return {"rss_kb": rss, "fds": len(os.listdir("/proc/self/fd")),
             "rss_anon_kb": int(status.split("RssAnon:")[1].split()[0]) if "RssAnon:" in status else None,
             "resident_sources": len(packages._sources),
-            **residency(),
             "allocated": torch.npu.memory_allocated(), "reserved": torch.npu.memory_reserved(),
             "peak": torch.npu.max_memory_allocated()}
 
@@ -110,11 +108,14 @@ class Participant:
                                                    "digest": a.digest, "stats": a.stats()})
 
     def status(self):
+        from .extensions import residency
+        history = [self.before, *(layer[0] for layer in self.layers)]
+        memory = {**_memory(), **residency(self.active, rollback=history, staged=self.pending)}
         return dict(**self._code_status(), compiled=self.compiled, graph_limit=self.graph_limit,
                     standby_jit=len(self._jit_standby),
                     rss_limit_kb=self.rss_limit_kb,
                     capture_hits=self.capture_hits, recordings=self.recordings, graph=self.graphs.snapshot(),
-                    resources=_resources(self.runner), memory=_memory())
+                    resources=_resources(self.runner), memory=memory)
 
     def describe(self, prefix, after=""):
         from vllm_ascend_hotreload.triton_live import variants, active_variants
@@ -197,6 +198,9 @@ class Participant:
         if targets:
             result = (result.definitions(targets, live, bundle) if site.startswith("definitions.")
                       else replace(result, targets=targets))
+            if result.capture_targets:
+                owners = self.graphs.inventory.capture_owners(live[key].owner for key in result.capture_targets)
+                result = replace(result, capture_owners=owners)
         if self.managed and self.active is not None:
             existing = [self.active_plan, *(plan for _, plan, _, _ in self.layers)]
             occupied = {key for plan in existing for key in (plan.targets or (plan.site,))}
@@ -290,7 +294,7 @@ class Participant:
         self.recordings = counts
         self.capture_hits = candidate.calls - hits if candidate else 0
         if candidate is not None:
-            shapes = self.graphs.labels
+            shapes = self.graphs.recording_labels(candidate)
             if (not counts or set(counts) != shapes or any(v <= 0 for v in counts.values())
                     or sum(counts.values()) > self.capture_hits):
                 raise ValueError("missing on-stream recording evidence after rebuild")
@@ -324,8 +328,10 @@ class Participant:
             return boot_targets(self.runner, self.worker, compiled=self.compiled, graphs=self.graphs.plan)
         if action == "source_targets":
             if data["identity"].get("kind") == "jit_consumers" and self.managed:
-                from .joint import consumers
-                return {"matches": consumers(data["identity"]["symbols"])}
+                from .dependencies import index
+                aliases = {}
+                matches = index.consumers(data["identity"]["symbols"], aliases_out=aliases)
+                return {"matches": matches, "jit_aliases": aliases}
             if data["identity"].get("kind") == "triton":
                 from ..managed.triton_edit import find_kernels
                 return {"matches": find_kernels(data["identity"], data["checkout"])}

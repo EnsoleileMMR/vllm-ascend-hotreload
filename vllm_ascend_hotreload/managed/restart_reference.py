@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import stat
 
-from ..live.graph_runtime import evidence_keys
+from ..live.graph_runtime import capture_keys, evidence_keys
 from .ipc import decode, encode
 from .planner import Rejected, digest
 
@@ -211,6 +211,10 @@ def verified(engine, plan, action, prior=None):
             raise ValueError("incomplete canary")
         return {"output": value, "logits": scores}
 
+    def recording_keys(graph, removed):
+        owners = source.get("parent_capture_owners") if removed else plan["runtime"].get("capture_owners")
+        return capture_keys(graph, owners)
+
     def joint_ok(stats, graph, removed):
         from .changes import _closure
         item = stats["joint"]
@@ -228,6 +232,16 @@ def verified(engine, plan, action, prior=None):
                 or not parent and bool(artifacts) != ("L3" in plan["runtime"]["levels"])):
             return False
         helpers.update(artifacts)
+        sites = source.get("parent_executor_sites" if removed else "executor_sites", ())
+        expected_executors = {path + "@executor" for path in sites}
+        helpers.update(expected_executors)
+        specializations = item.get("executor_specializations", {})
+        compiled = item.get("compiled_programs", 0)
+        if (specializations.keys() != expected_executors
+                or any(type(n) is not int or n < 1 for n in specializations.values())
+                or type(compiled) is not int or not 0 <= compiled <= sum(specializations.values())
+                or bool(compiled) != bool(expected_executors)):
+            return False
         expected_views = [(key.rpartition(".")[0], view["tensor"], view["array"])
                           for method in source.get("private_methods", {}).values()
                           for key in method["receivers"] for view in method["views"]]
@@ -249,9 +263,12 @@ def verified(engine, plan, action, prior=None):
                        if captured.intersection(d["receivers"])}
         expected = (set(parent.get("in_graph", ())) if parent else
                     _closure(source["dependencies"], graph_roots) & (helpers | calls.keys()))
+        if parent:
+            captured = set(source.get("parent_capture_targets", ()))
+        expected.update(path + "@executor" for path in sites if path in captured)
         recordings = item["recordings"]
         return (set(item["in_graph"]) == expected and (not expected or
-                (bool(graph["shapes"]) and set(recordings) == evidence_keys(graph)
+                (bool(graph["shapes"]) and set(recordings) == recording_keys(graph, removed)
                  and all(set(row) == expected and all(type(n) is int and n > 0 for n in row.values())
                          for row in recordings.values()))))
 
@@ -275,7 +292,8 @@ def verified(engine, plan, action, prior=None):
                 if (not shapes or graph["ready"] is not True or graph["kind"] not in ("full", "segmented", "mixed")
                         or not _coverage(graph["replays"], shapes) or graph["replays"] != probes["replay"][i]
                         or not _coverage(result["after"]["replay"][i], shapes)
-                        or (not removed or capture) and not capture_ok(row, targets, shapes, capture)):
+                        or (not removed or capture) and not capture_ok(
+                            row, targets, recording_keys(graph, removed), capture)):
                     return False
         return (result["validation"]["snapshot"] == source["snapshot"] and
                 all(group_ok(result[role], role == "engines", count, size, removed)

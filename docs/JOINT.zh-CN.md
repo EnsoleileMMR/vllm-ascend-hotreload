@@ -43,6 +43,27 @@ hr rollback --target exp
 4. 需要重捕图时检查每个图桶的实际录制和回放。只在图外准备输入时无需重捕。取下探针后重新验证，再决定是否开放接入。
 5. `TRIAL_RESTORED` 表示试跑后已恢复。性能仍看 `performance.verdict`。`INCONCLUSIVE` 不能作为提速证据。`RECOVERY_REQUIRED` 表示无法确认恢复，请先隔离检查。
 
+## 跨层更新时检查什么
+
+比如把一个 Triton 算子换成已审阅的原生入口，且启动时已捕获解码图。先用 `hr reload --dry-run` 核对范围，再用 `hr try --full` 验证。Agent 不需要指定 L1、L2 或 L3。重点检查每个 Worker 的结果。
+
+| 修改与调用链 | 更新时发生什么 | 怎么确认生效 |
+|---|---|---|
+| 分块常量 → 局部变量 → grid 与内核参数 | 追踪直接赋值、`triton.cdiv` 和关键字参数。只改分块也会查找已加载的跨模块调用方 | `coverage.parameters` 记录实际参数。出现 `parameter_misses` 时检查分支和传参 |
+| 共享辅助函数 → 外层 JIT → 平台导入或调度入口 | 追踪内联调用，检查 Worker 上的实际别名。另一个包的调用方可以来自已安装源码，安装文件保持不变 | `coverage.launches` 中各终端内核在每个 Rank 都有命中。平台表里存了函数本身不能证明调用发生 |
+| 层对象 → 执行计划 → `executor(key)` → 调用 `compiled[grid]` | 识别 KDA 式缓存协议。共享执行器只重建一次已有编译键，按层临时观测实际发射 | `coverage.executor_calls` 按接收者列出各 Rank 调用次数。`compiled_programs` 统计各 Worker 去重后的程序数之和。只查表或预热不会增加调用次数 |
+| Python 入口 → 已审阅扩展 → 设备调用 | 每个导入单独核对授权，同一映像按摘要复用 | `coverage.native_calls` 与各 Worker 的 `joint.native` 分别给出成功返回次数和摘要 |
+| 模型入口 → 录制 → 完整图或分段图回放 | 先核对所有者、描述符和旧程序，等待旧图引用释放，再按原池共享关系重建 | `coverage.capture_owners` 存在时表示已缩小录制命中范围。仍需检查 `replayed_programs` 覆盖 `graph_programs`，以及每个 Rank 的逐描述符记录 |
+
+**状态保留与回收**
+
+- 解析器只在管理操作时查找引用。优先采用模型原有层路径，也检查 `static_forward_context` 中未列入模型树的对象。层名含点号时，`model._ctx_…` 是稳定标签，不会被当成 Python 表达式执行。
+- 新旧 Triton 执行器缓存分开。撤销恢复原缓存和已登记的别名。已验证的键不能被换成另一个程序，允许后续按需增加新键。若两个旧实现合并到同一个原生函数，发布后新保存的别名可能无法唯一反推，此时工具会停止撤销，避免错误重绑。
+- 图只保留描述符、标识和弱引用。旧程序仍有外部引用时，`graph.pending_retirements` 会大于零。无法验证句柄寿命时检查 `graph.opaque_graph_handles`。重捕失败后先检查恢复状态，不能依据图表已清空就认定显存已释放。
+- 原生映像可能被设备程序引用，回滚只恢复绑定。管理状态的 `memory` 中，`active_extensions`、`staged_extensions`、`rollback_extensions`、`unclaimed_extensions` 和 `failed_extensions` 分别表示当前使用、准备中、仅供回滚、无版本引用和加载失败的映像数。`resident_image_bytes` 是制品字节数，不能用作 RSS 或显存读数。`coverage.min_extension_slots_free` 表示各 Worker 中最少的剩余扩展槽位。
+
+新路径已用 CPU 回归覆盖调用关系、版本切换、异常恢复和证据缺失。真实设备的编译、回放和内存回收仍需在目标部署验证。
+
 ## 调度器源码
 
 直接修改编辑区里的调度器方法，如一次读取调度配置、把循环不变量移出构造请求数据的循环。运行 `hr try --benchmark 0`。工具按实际对象找到各 EngineCore 中的调度器。派生类通过 `super()` 调用基类时，修改指向基类函数，保留派生类的策略选择。若输入没有走到那条分支，试跑会撤销修改。
@@ -141,6 +162,10 @@ hr try --request-id hc-joint
 ```json
 {"module":"rsi_hc","entry":"apply_into","abi":1,"kind":"hc_combine_final","tile":512,"sha256":"<sha256>"}
 ```
+
+同一份扩展有多个函数时，两份清单都可将 `"entry":"apply_into"` 改成 `"entries":["apply_into","reduce_into"]`，两种字段只能选一种。示例假设制品实际导出这两个函数。使用 `from rsi_hc import apply_into, reduce_into`，在真实路径中分别调用。每个导入都要有授权和命中记录。发布端按绑定分别签发包含制品的授权，合并大小上限为 64 MiB。
+
+若迭代时需要从本地 JIT 切换到原生实现，保留原符号名，将本地定义改为顶层直接导入，并把原有的 `kernel[grid]` 发射方式改成符合扩展 ABI 的直接调用。切回 JIT 时同步恢复发射语法和对应的工作区清单。每版都需覆盖上一版已接管的调用点，且原始定义摘要、当前绑定和回滚目标可核对。
 
 模块应导出 `abi=1`、`kind` 和所声明的原生函数。可选的 `tile` 必须与模块值一致。若本轮在编辑区新增或修改了 C++、Ascend C 文件，构建端还需在两份清单的 `inputs` 对象中记录每个变更文件的仓库相对路径和内容 SHA256。所有实际变更须与该集合吻合。构建端负责确认编译输入、工具链、设备架构、依赖库与输出的关系。摘要验证不替代这一步。工作区里的动态库、删除原生输入、修改全局算子注册或改动未关联的构建文件会阻止热更新。
 

@@ -209,16 +209,25 @@ def compact(reply):
             if stats[0].get("rebuilt_chain"):
                 out["rebuilt_chain"] = stats[0]["rebuilt_chain"]
             if "joint" in stats[0]:
-                for field in ("rebound_references", "invalidated_caches"):
+                for field in ("rebound_references", "invalidated_caches", "compiled_programs"):
                     value = sum(s.get("joint", {}).get(field, 0) for s in stats)
                     if value:
                         coverage[field] = value
+                if source.get("executor_sites"):
+                    coverage["executor_calls"] = {
+                        path: [s.get("joint", {}).get("helpers", {}).get(path + "@executor", 0) for s in stats]
+                        for path in source["executor_sites"]}
+                if runtime.get("capture_owners"):
+                    coverage["capture_owners"] = runtime["capture_owners"]
                 if source.get("parameters"):
                     out["coverage"]["parameters"] = [s["joint"]["parameters"] for s in stats]
                 out["coverage"]["launches"] = {
                     name: [s.get("joint", {}).get("launches", {}).get(name, 0) for s in stats]
                     for name in source.get("launches", [])}
                 if source.get("artifacts"):
+                    memory = [w.get("memory", {}) for w in engine.get(role, [])]
+                    if memory and all("extension_slots_free" in m for m in memory):
+                        coverage["min_extension_slots_free"] = min(m["extension_slots_free"] for m in memory)
                     coverage["native_calls"] = {
                         name: [s.get("joint", {}).get("helpers", {}).get(name, 0) for s in stats]
                         for name in source["artifacts"]}

@@ -1,5 +1,6 @@
 """Exercise independent cold and live Workers with real signed source and receipt handling."""
 import asyncio
+from contextlib import ExitStack
 from copy import deepcopy
 import importlib.util
 import json
@@ -37,6 +38,8 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         fixture.Transactions.setUp(self)
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -67,12 +70,14 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         os.environ.update(env)
         self.create(shapes)
         self.aliases = []
+        self.modules = []
         for rank in self.client.workers:
             path = session / "cold" / PATH if cold else self.installed
             # Model a separate interpreter for each rank. They must not share the function object.
             spec = importlib.util.spec_from_file_location(NAME, path)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
+            self.modules.append(module)
             runner = rank.model_runner
             runner.model = module.Model()
             runner.get_model = lambda r=runner: r.model
@@ -498,6 +503,168 @@ class LiveScheduler(Scheduler):
         changed = deepcopy(trial["evidence"])
         changed["restoration"]["workers"][1]["graph"]["replays"]["2"] = 0
         self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
+
+    async def test_target_only_refresh_replays_both_target_and_draft_on_each_worker(self):
+        from types import SimpleNamespace as NS
+
+        from vllm_ascend_hotreload.live.graph import Graphs
+
+        service = self.deploy("draft", shapes=(1, 2))
+
+        def add_draft(rank):
+            runner = rank.model_runner
+            main = runner.cudagraph_manager
+            draft = NS(graphs=dict(main.graphs), needs_capture=lambda: True, _graphs_captured=True,
+                       _capture_stream=lambda desc: None)
+            draft.run_fullgraph = lambda desc: draft.graphs[desc]
+            runner.speculator = NS(model=fixture.Model(), cudagraph_manager=draft)
+            graph = rank.participant.graphs = Graphs(runner)
+            graph.prepare_recapture = graph.validate_hooks
+            target_step = rank.step
+
+            def step(index):
+                target_step(index)
+                draft.run_fullgraph(fixture.Batch(index + 1))
+
+            def capture():
+                for m, model in ((main, runner.model), (draft, runner.speculator.model)):
+                    for d in m.graphs:
+                        m._capture_stream(d)
+                        m.graphs[d] = model.forward()
+                graph._finish_capture()
+
+            rank.step = step
+            graph.recapture = capture
+
+        for rank in self.client.workers:
+            add_draft(rank)
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        self.file.write_bytes(EQUAL)
+        first = await service.handle({**msg, "action": "apply", "request_id": "first"})
+        self.assertEqual(first["code"], "COMMITTED", str(first)[:740])
+        self.assertEqual(first["plan"]["runtime"]["capture_owners"], ["target"])
+        self.file.write_bytes(EQUAL.replace(b".clone()", b".clone().clone()"))
+        trial = await service.handle({**msg, "action": "trial", "request_id": "second"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:740])
+        for result in (trial["evidence"], trial["evidence"]["restoration"]):
+            for row in result["workers"]:
+                graph = row["graph"]
+                self.assertEqual(len(graph["replays"]), 4)
+                self.assertEqual(set(row["recordings"]), {
+                    k for k, desc in graph["descriptors"].items() if desc["owner"] == "target"})
+        broken = deepcopy(trial["evidence"])
+        graph = broken["workers"][0]["graph"]
+        key = next(k for k, desc in graph["descriptors"].items() if desc["owner"] == "draft")
+        graph["replays"].pop(key)
+        self.assertFalse(ref.verified(broken, trial["plan"], "trial"))
+        undo = await service.handle({"action": "rollback", "request_id": "undo"})
+        self.assertEqual(undo["code"], "ROLLED_BACK", str(undo)[:500])
+        self.assert_clean()
+
+    def deploy_jit(self, startup):
+        from types import ModuleType
+
+        from tests.test_joint_revision import Kernel
+
+        triton = ModuleType("triton")
+        triton.jit = Kernel
+        self.stack.enter_context(patch.dict(sys.modules, triton=triton))
+        self.installed.write_bytes(startup)
+        self.file.write_bytes(startup)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "jit model")
+        service = self.deploy("joint-graphs", shapes=(1, 2))
+        for rank, module in zip(self.client.workers, self.modules):
+            # The CPU fixture has two interpreters' worth of globals but a
+            # single sys.modules. Select each actual namespace for its RPC.
+            def run(action, data, run=rank.participant.run, module=module):
+                sys.modules[NAME] = module
+                return run(action, data)
+            rank.participant.run = run
+        return service
+
+    async def test_cached_executor_rebuilds_and_restores_under_graph_transaction(self):
+        from tests.test_joint_revision import EXECUTOR, Kernel, Program
+        self.stack.enter_context(patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True))
+        startup = EXECUTOR.replace("+= 1", "+= 0").encode() + BEFORE.replace(
+            b"    def forward(self):", b"    def __init__(self):\n        super().__init__()\n"
+            b"        self.plan = Layer()\n    def forward(self):").replace(
+            b"return torch.tensor([1.0, 2.0, 3.0])",
+            b"x = torch.tensor([1.0, 2.0, 3.0])\n        self.plan.forward(x)\n        return x")
+        service = self.deploy_jit(startup)
+        for forward in self.aliases:
+            forward()
+        holders = [f.__self__.plan._kernel for f in self.aliases]
+        parents = [h._compiled_cache for h in holders]
+        self.file.write_bytes(startup.replace(b"+= 0", b"-= 0"))
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        trial = await service.handle({**msg, "action": "trial", "request_id": "direct"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:1200])
+        self.assertEqual(trial["plan"]["source"]["executor_sites"], ["model.plan.forward"])
+        self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
+        for field in ("compiled_programs", "executor_specializations"):
+            bad = deepcopy(trial["evidence"])
+            bad["workers"][1]["active"]["stats"]["joint"].pop(field)
+            self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
+        for h, parent in zip(holders, parents):
+            self.assertIs(h._compiled_cache, parent)
+        keep = await service.handle({"action": "apply", "trial_id": "direct", "request_id": "keep"})
+        self.assertEqual(keep["code"], "COMMITTED", str(keep)[:900])
+        for rank, h, parent in zip(self.client.workers, holders, parents):
+            self.assertIsNot(h._compiled_cache, parent)
+            stats = rank.participant.active.stats()["joint"]
+            self.assertEqual(stats["compiled_programs"], 1)
+            for size in ("1", "2"):
+                self.assertGreater(stats["recordings"][size]["model.plan.forward@executor"], 0)
+        rollback = await service.handle({"action": "rollback", "request_id": "undo-direct"})
+        self.assertEqual(rollback["code"], "ROLLED_BACK", str(rollback)[:900])
+        for h, parent in zip(holders, parents):
+            self.assertIs(h._compiled_cache, parent)
+        self.assert_clean()
+
+    @unittest.skipUnless(sys.platform == "linux", "private native directory")
+    async def test_retained_graph_switches_between_jit_and_native_with_rank_evidence(self):
+        from hashlib import sha256
+        header = b"import triton\n@triton.jit\ndef launch(x):\n    x[0] += 0\n"
+        startup = header + BEFORE.replace(b"return torch.tensor([1.0, 2.0, 3.0])",
+            b"x = torch.tensor([1.0, 2.0, 3.0])\n        launch[(1,)](x)\n        return x")
+        service = self.deploy_jit(startup)
+
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        changed = startup.replace(b"+= 0", b"+= 0.0").replace(b"return x\n", b"return x.clone()\n")
+        self.file.write_bytes(changed)
+        first = await service.handle({**msg, "action": "apply", "request_id": "jit"})
+        self.assertEqual(first["code"], "COMMITTED", str(first)[:900])
+        builds = self.root / "private-images"
+        service.workspace.enroll_native(builds)
+        payload = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00" + bytes(62)
+        digest = sha256(payload).hexdigest()
+        receipt = json.dumps({"module": "rsi_example", "entry": "op", "kind": "example",
+                              "abi": 1, "sha256": digest}).encode()
+        for suffix, content in ((".so", payload), (".json", receipt)):
+            path = builds / (digest + suffix)
+            path.write_bytes(content)
+            path.chmod(0o600)
+        manifest = self.repo / "hr-ops" / "rsi_example.json"
+        manifest.parent.mkdir()
+        manifest.write_bytes(receipt)
+        self.file.write_bytes(startup.replace(header, b"import triton\nfrom rsi_example import op as launch\n")
+                              .replace(b"launch[(1,)](x)\n        return x", b"return launch(x)"))
+        with patch("vllm_ascend_hotreload.live.extensions.prepare", return_value=abs):
+            second = await service.handle({**msg, "action": "apply", "request_id": "native"})
+        self.assertEqual(second["code"], "COMMITTED", str(second)[:900])
+        manifest.unlink()
+        self.file.write_bytes(changed.replace(b"+= 0.0", b"-= 0.0").replace(b"x.clone()", b"x.clone().clone()"))
+        trial = await service.handle({**msg, "action": "trial", "request_id": "jit-again"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:900])
+        self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
+        bad = deepcopy(trial["evidence"])
+        bad["restoration"]["workers"][1]["active"]["stats"]["joint"]["native"].clear()
+        self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
+        for rid in ("undo-native", "undo-jit"):
+            result = await service.handle({"action": "rollback", "request_id": rid})
+            self.assertEqual(result["code"], "ROLLED_BACK", str(result)[:900])
+        self.assert_clean()
 
     async def test_retained_graph_successor_rebuilds_and_verifies_its_actual_parent(self):
         service = self.deploy("graphs-chain", shapes=(1, 2))

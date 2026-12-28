@@ -4,7 +4,7 @@ from functools import cached_property, partial
 from types import CellType, FunctionType, MemberDescriptorType, MethodType, ModuleType, SimpleNamespace
 import sys
 
-from .discovery import _descriptor, _mapping, _MAX_DEPTH, _MAX_ENTRIES, _MAX_OBJECTS
+from .discovery import _descriptor, _mapping, stored_slots, _MAX_DEPTH, _MAX_ENTRIES, _MAX_OBJECTS
 
 _MISSING = object()
 
@@ -83,6 +83,21 @@ class Slots:
             else:
                 self.written.remove(key)
 
+    def refine(self, delta):
+        """Fold a second substitution into the same undo record, even on partial failure."""
+        for slot in self.entries.keys() & delta.entries.keys():
+            if slot not in self.written or self.entries[slot][3] is not delta.entries[slot][2]:
+                raise RuntimeError("binding changed between substitutions")
+        try:
+            delta.write(True)
+        finally:
+            for slot, (owner, key, before, after) in delta.entries.items():
+                if slot in delta.written:
+                    if slot in self.entries:
+                        before = self.entries[slot][2]
+                    self.entries[slot] = owner, key, before, after
+                    self.written.add(slot)
+
     def adopt_undo(self, late):
         """A late importer already holds the candidate. Save the inverse atomically."""
         if self.entries.keys() & late.entries.keys() or not late.owned():
@@ -94,6 +109,7 @@ class Slots:
 
 _PACKAGES = ("vllm", "vllm_ascend")
 _SKIP = {"_parameters", "_buffers", "_live_participant", "_rsi_participant"}
+_LEAVES = (str, int, bytes, float, bool, type(None))
 
 
 def _framework(name):
@@ -113,7 +129,7 @@ def _arguments(kernel):
         return tuple(names)
 
 
-def _warmup(result, instance, fields, kernel, skip):
+def _warmup(result, instance, fields, kernel, skip, caches):
     def storage(key):
         # Inherited member slots are not part of the instance dictionary.
         return instance if type(_descriptor(type(instance), key)) is MemberDescriptorType else fields
@@ -126,7 +142,8 @@ def _warmup(result, instance, fields, kernel, skip):
     if cache is not _MISSING and (id(cache_owner), "_compiled_cache") not in skip:
         if type(cache) is not dict:
             raise ValueError("unknown compiled executor cache")
-        result.add(cache_owner, "_compiled_cache", {})
+        _, fresh, _ = caches.setdefault(id(cache), (cache, {}, "_compiled_cache"))
+        result.add(cache_owner, "_compiled_cache", fresh)
     # vLLM caches the kernel argument order on the instance even when
     # the kernel itself lives in a shared class attribute.
     arg_owner = storage("_kernel_arg_names")
@@ -140,6 +157,14 @@ def _warmup(result, instance, fields, kernel, skip):
     result.add(arg_owner, "_kernel_arg_names", names)
 
 
+def _registry_key(key):
+    # Dispatch by immutable, built-in configuration tuples only. Never run
+    # arbitrary user code via __hash__ or __eq__ while preparing a patch.
+    return type(key) in (str, int) or (
+        type(key) is tuple and len(key) <= 32
+        and all(type(k) in (str, int, bool, type(None)) for k in key))
+
+
 def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
     """Resolve old -> new by identity, without invoking properties or walking the Python heap.
 
@@ -147,11 +172,99 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
     own their slots. Immutable tuples are replaced at *each* parent, preserving sharing.
     The walk is temporary. Only bindings that really need a write survive it.
     """
-    result = Slots()
     if not replacements:
-        return result
-    queue, seen, rebuilt = deque(), set(), {}
-    size = 0
+        return Slots()
+    # A cache can be shared by several launchers or saved before its owner
+    # is visited. Only a newly discovered cache requires a second bounded
+    # walk. Rebuild composite aliases together with their kernel references.
+    roots = tuple(roots)
+    caches = {}
+    if isinstance(skip, dict):
+        for _, key, old, new in skip.values():
+            if key == "_compiled_cache" and type(old) is dict and type(new) is dict:
+                source, target = (new, old) if rollback else (old, new)
+                caches[id(source)] = source, target, key
+    for _ in range(2):
+        known = len(caches)
+        plan = _walk({**replacements, **caches}, roots, skip, excluded, rollback, caches)
+        if len(caches) == known:
+            return plan
+    raise ValueError("compiled cache owners changed during discovery")
+
+
+class _Substitution:
+    """One bounded walk. Avoid recursive closures retaining whole revisions until GC."""
+
+    def __init__(self, replacements, enqueue, rollback):
+        self.replacements = replacements
+        self.enqueue = enqueue
+        self.rollback = rollback
+        self.rebuilt = {}
+        self.size = 0
+
+    def keyed_by_implementation(self, key, depth):
+        # A (kernel, specialization) key can own data derived from the old
+        # executable. Replacing the key alone would reuse that data.
+        self.size += len(key)
+        if self.size > _MAX_ENTRIES or depth > _MAX_DEPTH:
+            raise ValueError("registry key exceeds the discovery budget")
+        return any(id(k) in self.replacements or type(k) is tuple and
+                   self.keyed_by_implementation(k, depth + 1) for k in key)
+
+    def replace(self, value, depth):
+        self.size += 1
+        if self.size > _MAX_ENTRIES:
+            raise ValueError("binding discovery entry budget exceeded")
+        match = self.replacements.get(id(value))
+        if match and match[0] is value:
+            if match[1] is _MISSING:
+                if self.rollback:
+                    raise RuntimeError("new external binding has no previous implementation: " + match[2])
+                raise ValueError("removed definition " + match[2] + " still bound in a registry")
+            return match[1]
+        if type(value) in (tuple, partial, MethodType, staticmethod, classmethod):
+            if depth > _MAX_DEPTH:
+                raise ValueError("nested registry exceeds the discovery budget")
+            if id(value) not in self.rebuilt:
+                self.rebuilt[id(value)] = self.composite(value, depth + 1)
+            return self.rebuilt[id(value)]
+        self.enqueue(value, depth)
+        return value
+
+    def composite(self, value, depth):
+        if type(value) is tuple:
+            updated = tuple(self.replace(item, depth) for item in value)
+            return value if all(a is b for a, b in zip(value, updated)) else updated
+        if type(value) in (staticmethod, classmethod):
+            fn = value.__func__
+            updated = self.replace(fn, depth)
+            if updated is not fn:
+                return type(value)(updated)
+            return value
+        if type(value) is MethodType:
+            fn, receiver = value.__func__, value.__self__
+            updated = self.replace(fn, depth)
+            if id(receiver) in self.replacements:
+                target = self.replace(receiver, depth)
+                if _descriptor(type(target), fn.__name__) is not updated:
+                    raise ValueError("cannot transfer a bound launcher to a different implementation")
+                return MethodType(updated, target)
+            if updated is not fn:
+                return MethodType(updated, receiver)
+        if type(value) is partial:
+            updated = self.replace(value.func, depth)
+            args = self.replace(value.args, depth)
+            keywords = {k: self.replace(v, depth) for k, v in value.keywords.items()}
+            if (updated is not value.func or args is not value.args
+                    or any(v is not value.keywords[k] for k, v in keywords.items())):
+                fresh = partial(updated, *args, **keywords)
+                fresh.__dict__.update(value.__dict__)
+                return fresh
+        return value
+
+def _walk(replacements, roots, skip, excluded, rollback, caches):
+    result = Slots()
+    queue, seen = deque(), set()
     dispatcher = sys.modules.get("vllm.triton_utils.dispatcher")
     override = vars(dispatcher).get("KernelOverride") if type(dispatcher) is ModuleType else None
 
@@ -159,10 +272,11 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
         if id(value) in seen or id(value) in excluded:
             return
         kind = type(value)
-        if kind in (str, int, bytes, float, bool, type(None), tuple):
+        if kind is tuple or kind in _LEAVES:
             return
         if kind is FunctionType:
-            if not _framework(value.__module__) or not (value.__defaults__ or value.__kwdefaults__ or value.__closure__):
+            if not _framework(value.__module__) or not (
+                    value.__defaults__ or value.__kwdefaults__ or value.__closure__):
                 return
         elif kind is ModuleType:
             if not root:
@@ -178,57 +292,8 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
         seen.add(id(value))
         queue.append((value, depth))
 
-    def replace(value, depth):
-        nonlocal size
-        size += 1
-        if size > _MAX_ENTRIES:
-            raise ValueError("binding discovery entry budget exceeded")
-        match = replacements.get(id(value))
-        if match and match[0] is value:
-            if match[1] is _MISSING:
-                if rollback:
-                    raise RuntimeError("new external binding has no previous implementation: " + match[2])
-                raise ValueError("removed definition " + match[2] + " still bound in a registry")
-            return match[1]
-        if type(value) in (tuple, partial, MethodType, staticmethod, classmethod):
-            if depth > _MAX_DEPTH:
-                raise ValueError("nested registry exceeds the discovery budget")
-            if id(value) not in rebuilt:
-                rebuilt[id(value)] = composite(value, depth + 1)
-            return rebuilt[id(value)]
-        enqueue(value, depth)
-        return value
-
-    def composite(value, depth):
-        if type(value) is tuple:
-            updated = tuple(replace(item, depth) for item in value)
-            return value if all(a is b for a, b in zip(value, updated)) else updated
-        if type(value) in (staticmethod, classmethod):
-            fn = value.__func__
-            updated = replace(fn, depth)
-            if updated is not fn:
-                return type(value)(updated)
-            return value
-        if type(value) is MethodType:
-            fn, receiver = value.__func__, value.__self__
-            updated = replace(fn, depth)
-            if id(receiver) in replacements:
-                target = replace(receiver, depth)
-                if _descriptor(type(target), fn.__name__) is not updated:
-                    raise ValueError("cannot transfer a bound launcher to a different implementation")
-                return MethodType(updated, target)
-            if updated is not fn:
-                return MethodType(updated, receiver)
-        if type(value) is partial:
-            updated = replace(value.func, depth)
-            args = replace(value.args, depth)
-            keywords = {k: replace(v, depth) for k, v in value.keywords.items()}
-            if (updated is not value.func or args is not value.args
-                    or any(v is not value.keywords[k] for k, v in keywords.items())):
-                fresh = partial(updated, *args, **keywords)
-                fresh.__dict__.update(value.__dict__)
-                return fresh
-        return value
+    walk = _Substitution(replacements, enqueue, rollback)
+    replace = walk.replace
 
     for name, module in tuple(sys.modules.items()):
         if _framework(name) and type(module) is ModuleType:
@@ -263,48 +328,46 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
         else:
             owner = _mapping(obj)
             fields = owner.items()
-            for cls in type.__getattribute__(type(obj), "__mro__"):
-                if "__slots__" not in vars(cls):
+            for name, value in stored_slots(obj):
+                if name in _SKIP or (id(obj), name) in skip or (id(obj), name) in result.entries:
                     continue
-                for name, slot in vars(cls).items():
-                    if (type(slot) is not MemberDescriptorType or name in _SKIP
-                            or (id(obj), name) in skip or (id(obj), name) in result.entries
-                            or _descriptor(type(obj), name) is not slot):
-                        continue
-                    value = read(obj, name)
-                    if value is not _MISSING:
-                        updated = replace(value, depth + 1)
-                        if updated is value:
-                            continue
-                        result.add(obj, name, updated)
-                        if name == "kernel":
-                            _warmup(result, obj, owner, updated, skip)
+                updated = replace(value, depth + 1)
+                if updated is not value:
+                    result.add(obj, name, updated)
+                    if name == "kernel":
+                        _warmup(result, obj, owner, updated, skip, caches)
             if "kernel" not in owner:
                 original = _descriptor(type(obj), "kernel")
                 if id(original) in replacements:
                     enqueue(type(obj), depth + 1)
                     updated = replace(original, depth + 1)
-                    _warmup(result, obj, owner, updated, skip)
+                    _warmup(result, obj, owner, updated, skip, caches)
+        owner_id = id(owner)
         for key, value in fields:
             if type(key) is str and (key.startswith("__") or key in _SKIP):
                 continue
-            if id(key) in replacements:
+            if id(key) in replacements or type(key) is tuple and walk.keyed_by_implementation(key, depth):
                 raise ValueError("implementation used as a registry key requires a rebuild")
-            if type(key) in (str, int) and (id(owner), key) in skip:
+            if type(value) in _LEAVES and id(value) not in replacements:
+                walk.size += 1
+                if walk.size > _MAX_ENTRIES:
+                    raise ValueError("binding discovery entry budget exceeded")
                 continue
-            if type(key) is str and key == "_compiled_cache" and (id(owner), key) in result.entries:
+            if skip and _registry_key(key) and (owner_id, key) in skip:
+                continue
+            if type(key) is str and key == "_compiled_cache" and (owner_id, key) in result.entries:
                 continue
             updated = replace(value, depth + 1)
             if (type(key) is str and key == "kernel" and type(value) is override
                     and id(_mapping(value).get("_impl")) in replacements and type(owner) is dict):
-                _warmup(result, obj, owner, value, skip)
+                _warmup(result, obj, owner, value, skip, caches)
             if updated is value:
                 continue
-            if type(key) not in (str, int):
+            if not _registry_key(key):
                 raise ValueError("unsupported registry key type")
             result.add(owner, key, updated)
             if key == "kernel" and type(owner) is dict:
-                _warmup(result, obj, owner, updated, skip)
+                _warmup(result, obj, owner, updated, skip, caches)
             elif key == "_impl" and type(obj) is override:
                 if owner.get("func") is not value or type(owner.get("arg_names")) not in (tuple, list):
                     raise ValueError("platform kernel dispatch changed")

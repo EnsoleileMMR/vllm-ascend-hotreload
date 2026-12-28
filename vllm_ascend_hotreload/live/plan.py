@@ -13,6 +13,7 @@ class Plan:
     recapture: bool
     targets: tuple[str, ...] = ()
     capture_targets: tuple[str, ...] = ()
+    capture_owners: tuple[str, ...] = ()
 
     def definitions(self, targets, live, bundle=None, *, engine=False):
         """Compose one ordered revision across Python, JIT, native and graph resources."""
@@ -48,6 +49,10 @@ class Plan:
 
     def to_dict(self):
         result = asdict(self)
+        if self.capture_owners:
+            result["capture_owners"] = list(self.capture_owners)
+        else:
+            result.pop("capture_owners")
         if self.capture_targets:
             result["capture_targets"] = list(self.capture_targets)
         else:

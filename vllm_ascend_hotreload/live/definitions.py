@@ -117,6 +117,7 @@ class Definitions:
         from .packages import _pin
         self.site = plan.site
         self.variant = self.digest = plan.variant
+        self.capture_owners = plan.capture_owners
         self.members = []
         self.bodies = []
         self.changes = {}

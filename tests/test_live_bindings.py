@@ -103,6 +103,35 @@ warm._compiled_cache = {'device': object()}
         self.assertEqual(m.warm._kernel_arg_names, ("x",))
         self.assertEqual(list(original), ["device"])
 
+    def test_tuple_keyed_by_a_kernel_cannot_silently_keep_an_old_executable(self):
+        key = ("npu", (self.before, 0))
+        self.mod.registry = {key: object()}
+        with self.assertRaisesRegex(ValueError, "registry key"):
+            references(self.replacements)
+        self.assertIs(next(iter(self.mod.registry)), key)
+
+    def test_shared_cache_and_registry_aliases_follow_one_generation(self):
+        m = self.mod
+        cache = {"device": object()}
+        m.registry = {("npu", 0): self.before}
+        m.alias = (cache, self.before)
+        m.warm = NS(kernel=self.before, _compiled_cache=cache)
+        m.second = NS(kernel=self.before, _compiled_cache=cache)
+        plan = references(self.replacements)
+        plan.write(True)
+        self.assertIs(m.registry["npu", 0], self.after)
+        self.assertIs(m.alias[0], m.warm._compiled_cache)
+        self.assertIs(m.second._compiled_cache, m.alias[0])
+        self.assertIs(m.alias[1], self.after)
+        self.assertEqual(m.alias[0], {})
+        m.alias[0]["candidate"] = object()
+        plan.write(False)
+        self.assertIs(m.alias[0], cache)
+        self.assertIs(m.warm._compiled_cache, cache)
+        self.assertIs(m.second._compiled_cache, cache)
+        self.assertEqual(list(cache), ["device"])
+        self.assertIs(m.registry["npu", 0], self.before)
+
     def test_stale_owner_blocks_the_entire_write_set(self):
         plan = references(self.replacements)
         self.mod.box.entry = object()

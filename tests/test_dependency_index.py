@@ -37,7 +37,7 @@ def launch(x):
             self.assertEqual(unused["joint_plan"], "NO_LAUNCHER")
             self.assertEqual(source.read_bytes(), text.encode())
 
-    def test_offline_blocker_points_to_the_actual_import_binding(self):
+    def test_offline_passive_registry_does_not_count_as_a_launch(self):
         from tools.triton_coverage import census
 
         with TemporaryDirectory() as tmp:
@@ -49,6 +49,19 @@ def launch(x):
             (root / "platform.py").write_bytes(
                 b"from vllm_ascend.triton_ops import kernel as local\n"
                 b"overrides = {'vllm.example.kernel': local}\n")
+            row, = census(root, check_plans=True)
+            self.assertEqual(row["joint_plan"], "PLANNED")
+            self.assertEqual(row["planned_launchers"], "vllm_ascend.triton_ops.kernel")
+            src = root / "triton_ops.py"
+            original = src.read_bytes()
+            src.write_bytes(original.split(b"def launch")[0])
+            missing, = census(root, check_plans=True)
+            self.assertEqual(missing["joint_plan"], "NO_LAUNCHER")
+            self.assertEqual(missing["next_check"], "LOOKUP_LIVE_CONSUMERS")
+            self.assertIn("registry['vllm.example.kernel']", missing["binding_sites"])
+            src.write_bytes(original)
+            with (root / "platform.py").open("ab") as f:
+                f.write(b"compiled = prepare(overrides)\n")
             row, = census(root, check_plans=True)
             self.assertEqual(row["joint_plan"], "INITIALIZER_DEPENDENCY")
             self.assertEqual(row["next_check"], "CHECK_STARTUP_BINDINGS")
@@ -113,6 +126,14 @@ selected = launcher
             mod.inline.fn.__code__ = old
             other.impl = None
             self.assertEqual(index.consumers(symbol), ["vllm_ascend.kernels.inline"])
+
+    def test_disagreeing_workers_cannot_publish_a_platform_override(self):
+        from vllm_ascend_hotreload.managed.source import joined_targets, worker_targets
+        one = {"matches": ["vllm.runner.Layer.forward"], "jit_aliases": {
+            "vllm.runner.op": "vllm_ascend.device.op"}}
+        self.assertEqual(worker_targets([one, {**one, "jit_aliases": {}}])["code"], "OWNER_MISMATCH")
+        joined = joined_targets({"matches": []}, worker_targets([one, one]))
+        self.assertEqual(joined["jit_aliases"], one["jit_aliases"])
 
     def test_cache_is_bounded_and_never_pins_old_code(self):
         index = DependencyIndex(capacity=2, max_edges=4)
