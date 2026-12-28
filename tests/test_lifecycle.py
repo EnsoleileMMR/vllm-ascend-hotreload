@@ -230,7 +230,8 @@ class Lifecycle(TestCase):
             self.assertIn("LIFECYCLE_EVIDENCE_INCOMPLETE", [d["reason"] for d in self.lookup(w)["diagnostics"]])
         check(Worker(self.module.Runner()))
         with patch.object(lifecycle, "_LIMIT", 1):
-            check(self.boot(init=dynamic, config=lambda obj: self.module.Other().adjust(1)))
+            # On Python 3.10 two classes' adjust methods share one short-name key.
+            check(self.boot(init=dynamic, config=lambda obj: self.module.Runner().get_model()))
         previous = sys.getprofile()
         other = lambda *args: None
         try:
