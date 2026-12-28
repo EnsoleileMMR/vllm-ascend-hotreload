@@ -450,7 +450,7 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
     return sites, {"matches": sorted(sites), "process": info}
 
 
-def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=None):
+def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=None, effects=None):
     """Read inert metadata from an authenticated grant, without executing the candidate."""
     engine = owner_lookup is not None
     local = local_targets(targets, engine)
@@ -462,6 +462,13 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
                and stmt.targets[0].id == "__rsi_bundle__"]
     if changes and engine and local == targets:
         raise ValueError("joint module declarations require Worker ownership")
+    if effects is not None:
+        records = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
+                   and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                   and stmt.targets[0].id == "__rsi_trial_state__"]
+        if records:
+            record, = records
+            effects.extend(ast.literal_eval(record.value))
     active = getattr(participant, "active", None)
     if active is not None:
         from .definitions import Definitions

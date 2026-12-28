@@ -106,6 +106,8 @@ hr rollback --target exp
 
 ## 同时修改 Runner 的私有方法和调用方
 
+托管的单卡 L0 试跑还会把缓冲区保护延长到最后一次验证完成。适用条件、额外的快照预算和拒绝原因见[试跑期间的状态恢复](TRIAL-STATE.zh-CN.md)。
+
 改动图外私有方法的形参时，把所有直接调用方放在同一次编辑里。执行 `hr reload --dry-run` 核对计划，再执行 `hr try`。当前支持同类中的直接位置参数调用，要求运行时能确认同一组 Worker、对象和入口。动态转交给回调、漏改调用方、调用方作用域不一致或已经保留此类版本时，先处理阻塞原因。
 
 对于 [vLLM-Ascend #23492](https://github.com/vllm-project/vllm-ascend/pull/23492) 一类把逐项写入改为 NumPy 批量写入的变更，执行器核对 `input_buffers` 和 `req_states` 的一维、连续、可写 CPU 整数镜像，确认新旧代码写入同一存储。每卡最多备份 4 MiB。计划列出 `checkpoint_cpu_mirrors`，回执在 `coverage.private_calls` 和 `coverage.checkpoint_bytes` 报告私有方法调用及备份大小。恢复时先检查张量、数组和地址仍归本次更新所有，再写回并校验。该机制仅用于可在排空后恢复的暂存数组。

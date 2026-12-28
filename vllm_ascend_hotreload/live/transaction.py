@@ -11,7 +11,7 @@ import uuid
 
 from .plan import classify
 from .graph_runtime import Verification, capture_keys
-from . import host, quota_control, schedule_control
+from . import host, quota_control, schedule_control, trial_state
 from .reference import approval, limit_difference, reference, valid_prior
 from ..managed import progress
 
@@ -580,6 +580,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         out["before_source"] = "trial_unwrapped"
     else:
         try:
+            await trial_state.reset(c, "rollback_canary" if undo else "baseline_canary")
             base = await verify(c, workload)
         except Refused as exc:
             raise Uncertain("baseline probe failed") from exc
@@ -626,6 +627,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             out["timings"][action] = tick()-t
 
     try:
+        await trial_state.reset(c, "before_undo" if undo else "before_install")
         prepared = await phase("prepare")
         plans = {role: rows[0]["plan"] for role, rows in prepared.items()}
         digest = next(iter(prepared.values()))[0]["digest"]
@@ -649,6 +651,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         check(built, "built", digest)
         start = tick()
         progress.mark(c, "verify_candidate")
+        await trial_state.reset(c, "restored_canary" if undo else "candidate_canary")
         got = await verify(c, workload)
         out["after"] = got
         out["timings"]["verify"] = tick()-start
@@ -660,6 +663,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         if work and definitions and not undo:
             # Exercise branches missing from fixed canaries before inspecting
             # counters. The timed run after sealing never includes probes.
+            await trial_state.reset(c, "instrumented")
             await work.sample(c, "instrumented")
         snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
         check(snapshot, "built", digest)
@@ -674,6 +678,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                 _require(all(w["active"]["stats"]["joint"]["probes"] == 0 for w in sealed["worker"]),
                          "a temporary declaration probe remains installed")
             progress.mark(c, "verify_unwrapped")
+            await trial_state.reset(c, "unwrapped")
             out["unwrapped"] = await verify(c, workload)
             _require(_same(got, out["unwrapped"]), "removing receiver probes changed the result")
     except Refused as exc:
@@ -700,6 +705,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                     })
             if c.managed and any(p["lineage"] != program.code_stack for rows in restored.values() for p in rows):
                 raise Uncertain("parent lineage not restored")
+            await trial_state.reset(c, "abort_canary")
             out["restored"] = await verify(c, workload)
             _healthy(c, await ranks(c, "status"))
         except Refused as failure:
@@ -995,6 +1001,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
     paired = getattr(c, "pair_probe", None)
     paired_prior = False
     try:
+        if trial and not undo and getattr(c, "managed", False):
+            await trial_state.begin(c, spec, out)
         if ref is not None:
             from ..managed.reference import probe
             if not undo:
@@ -1004,6 +1012,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
             paired_prior = await paired.probe(out, "before")
             _require(paired_prior, "P/D baseline lacks a verified transfer")
         if work and not undo:
+            if verified_prior:
+                await trial_state.reset(c, "before_workload")
             original = await work.sample(c, "before", benchmark)
             workload_prior = True
         elif benchmark:
@@ -1021,13 +1031,16 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
             raise Uncertain("rollback rejected without verified recovery") from exc
         progress.remember_error(c, exc)
         if verified_prior:
+            await trial_state.reset(c, "abort_reference")
             await probe(c, ref, out, "restored")
         if workload_prior:
+            await trial_state.reset(c, "abort_workload")
             await work.sample(c, "restored")
         if paired_prior:
             await paired.probe(out, "restored")
         _healthy(c, await ranks(c, "status"))
         await _confirm_drain(c)
+        await trial_state.reset(c, "abort_final", finish=True)
         c.journal.record("rejected", out["request_id"], epoch=c.epoch)
         await _release(c)
         reopen()
@@ -1041,6 +1054,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         if undo:
             await probe(c, ref, out, "restored")
         else:
+            await trial_state.reset(c, "candidate_reference")
             rejected = not await probe(c, ref, out, "candidate")
     if paired:
         if undo:
@@ -1052,6 +1066,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
             await work.sample(c, "restored")
         elif not rejected:
             try:
+                await trial_state.reset(c, "candidate_workload")
                 candidate = await work.sample(c, "candidate", benchmark)
             except Refused as exc:
                 progress.remember_error(c, exc)
@@ -1064,7 +1079,10 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         if benchmark and not rejected and not work:
             try:
                 progress.mark(c, "candidate", phase="benchmark")
+                await trial_state.reset(c, "candidate_benchmark")
                 candidate = await measure(c, benchmark)
+            except Uncertain:
+                raise
             except (Exception, asyncio.CancelledError) as exc:
                 # Even if measuring B fails, undo it if the engine is demonstrably
                 # drained. An unconfirmed drain must never reopen admission.
@@ -1082,16 +1100,19 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
             raise Uncertain("cannot prove restoration after trial") from exc
         out["restoration"] = restore
         if ref is not None:
+            await trial_state.reset(c, "restored_reference")
             await probe(c, ref, out, "restored")
         if paired:
             await paired.probe(out, "restored")
         if work:
+            await trial_state.reset(c, "restored_workload")
             reverted = await work.sample(c, "restored", benchmark if not rejected else 0)
             if benchmark and not rejected:
                 from ..managed.evaluator import evaluate
                 out["benchmark"] = evaluate(original, candidate, reverted)
         elif benchmark and not rejected:
             progress.mark(c, "restored", phase="benchmark")
+            await trial_state.reset(c, "restored_benchmark")
             reverted = await measure(c, benchmark)
             if not reverted["stable_output"] or reverted["output_digest"] != original["output_digest"]:
                 raise Uncertain("benchmark output drifted after restoration")
@@ -1100,6 +1121,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
                                     "output_match": False}
             else:
                 out["benchmark"] = evaluate(original, candidate, reverted)
+        await trial_state.reset(c, "final", finish=True)
         out["baseline_restored"] = True
         c.journal.record("gate_restored" if rejected else "trial_restored", rid, epoch=c.epoch)
         await _release(c)

@@ -146,6 +146,12 @@ def compact(reply):
                    invalidate_prefix_cache=plan["invalidate_prefix_cache"])
     evidence = reply.get("evidence") or {}
     engine = evidence.get("engine") or evidence
+    state = engine.get("trial_buffers")
+    if state and state.get("events"):
+        fields = state["events"][0].get("fields", ())
+        out["trial_buffers"] = {"fields": [r["field"] for r in fields],
+                                "bytes": sum(r["bytes"] for r in fields),
+                                "verified": state.get("verified") is True}
     if engine.get("outcome"):
         out["outcome"] = engine["outcome"]
     if engine.get("workload"):
