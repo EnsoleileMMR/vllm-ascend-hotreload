@@ -33,8 +33,9 @@ def _recapture_group(parallel, tp, world, dist):
 
 
 class Graphs:
-    def __init__(self, runner):
+    def __init__(self, runner, worker=None):
         self.runner = runner
+        self.worker = worker
         self.inventory = GraphInventory(runner)
         self.manager = m = self.inventory.owners.get("target")
         self.rebuilds = self.destroyed = 0
@@ -285,7 +286,9 @@ class Graphs:
             renew()
             torch.npu.synchronize()
             self.fence()
-            capture()
+            from .lifecycle import observe
+            with observe(self.worker, "capture_model"):
+                capture()
             torch.npu.synchronize()
             self.fence()
             self._finish_capture()

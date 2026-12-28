@@ -62,7 +62,7 @@ class Participant:
         config = r.vllm_config
         self.compiled = int(config.compilation_config.mode.value) != 0
         self.sites = discover(r)
-        self.graphs = Graphs(r)
+        self.graphs = Graphs(r, worker)
         self._init_code()
         self.graph_limit = int(os.getenv("RSI_LIVE_MAX_REBUILDS", "256"))
         self.rss_limit_kb = int(os.getenv("RSI_LIVE_MAX_RSS_MIB", "0")) * 1024

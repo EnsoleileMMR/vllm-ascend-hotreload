@@ -218,7 +218,7 @@ API Server    输出处理 process_outputs → 返回结果
 | 模型前向或独立 CustomOp | 实际调度实现、注册签名、编译内联、设备图 | 注册边界保持兼容时检查是否联动 L2。已内联的普通函数需要解决编译产物失效，否则阻止发布 |
 | 跨进程逻辑 | 每个 EngineCore、相关 Worker、DP 副本和 API 入口 | 核对修改集、暂停范围和验证范围。检查各角色命中与恢复结果。[单 API 适配器](vllm_ascend_hotreload/live/host.py)目前只覆盖四个输入输出处理入口 |
 
-**如何判断路径**　[调用链分析](vllm_ascend_hotreload/live/reachability.py)结合源码、已加载的类、继承关系和对象字段，从初始化、`forward`、`capture_model`、`execute_model`、`sample_tokens` 等入口追踪依赖。同一函数可能同时被图内外调用。仅凭方法名或文件路径无法确认真实命中。
+**如何判断路径**　[调用链分析](vllm_ascend_hotreload/live/reachability.py)结合源码、已加载的类、继承关系和对象字段，从初始化、`forward`、`capture_model`、`execute_model`、`sample_tokens` 等入口追踪依赖。同一函数可能同时被图内外调用。仅凭方法名或文件路径无法确认真实命中。托管 Worker 还会核对[初始化和捕图期间的实际调用](docs/RESTART_EQUIVALENCE.zh-CN.md#worker-初始化和捕图依据)。若旧结果可能已被对象或设备图使用，仅替换后续调用的 Python 函数可能不够。
 
 **当前限制**　[联合规划](vllm_ascend_hotreload/managed/changes.py)最多接受 8 个 Python 入口和 128 个变更绑定。连续更新最多保留 16 层，后续版本须覆盖前一版目标并保持绑定兼容，必要时先回滚。若在 `__init__` 中新增缓存，已有实例不会自动获得该缓存，单独切换 `execute_model` 可能无法安全执行。
 

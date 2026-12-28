@@ -469,6 +469,9 @@ def register() -> None:
             _install(EngineCoreProc)
             from .managed.worker_rpc import install
             install()
+            from vllm.v1.worker.worker_base import WorkerWrapperBase
+            from .live import lifecycle
+            lifecycle.install(WorkerWrapperBase)
         except Exception:
             os.environ["RSI_LIVE_SCHEDULER"] = "0"
             logging.getLogger(__name__).exception("Unavailable reload adapter, preserving native service")

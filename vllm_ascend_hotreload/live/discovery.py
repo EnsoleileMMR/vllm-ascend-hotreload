@@ -380,6 +380,7 @@ def _dispatcher(module, name):
 
 def discover_definition(runner, identity, checkout=None, *, worker=None, compiled=False, graphs=False, index=None):
     """Return the concrete local targets and a serializable explanation for the controller."""
+    from .lifecycle import check
     from .reachability import dependencies
     module, qualname = identity["module"], identity["qualname"]
     index = index or Inventory.worker(runner, module, worker)
@@ -439,8 +440,11 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
         elif (compiled or graphs) and not graph and "step" not in impact:
             issues.append({"reason": "UNKNOWN_GRAPH_SCOPE"})
         info.update(dependencies=impact, graph_sensitive=graph)
-        if not issues:
-            info.update(level="L2" if graph and graphs else "L0", guard=_evidence(sites, references))
+    # A transient startup receiver may already be gone. Its result still
+    # prevents us from declaring this a scheduler-only change.
+    issues.extend(check(worker, identity, graphs, info, bool(sites)))
+    if not issues:
+        info.update(level="L2" if graph and graphs else "L0", guard=_evidence(sites, references))
     if issues:
         info["receivers"] = sorted(sites)[:128]
         if any(item["reason"] not in ("MODULE_NOT_LOADED", "NO_LIVE_RECEIVER") for item in issues):
