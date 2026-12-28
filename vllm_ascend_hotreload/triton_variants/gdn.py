@@ -64,15 +64,25 @@ def build(variant):
         )
         return _tiles[(triton.cdiv(rows, chunk), triton.cdiv(heads, 8))](
             g, beta_out, exponent, a, b, bias, rows, heads, beta, threshold,
-            meta["OUTPUT_RAW_BETA"], chunk,
+            meta["OUTPUT_RAW_BETA"] if has_raw else False, chunk,
         )
 
+    launch.jit, launch.expected = _tiles, {"ROWS": chunk}
     names = (
         "g beta_output A_log a b dt_bias seq_len NUM_HEADS NUM_BATCHES beta threshold "
         "OUTPUT_RAW_BETA BLK_HEADS BLK_BATCHES ROW_ITER"
     )
+    # A5 v0.34rc1 always applies sigmoid. Keep the explicitly versioned
+    # signature strict and reject any other ABI before a single probe launch.
+    actual_names = tuple(getattr(owner.fused_gdn_gating_kernel, "arg_names", ()))
+    has_raw = "OUTPUT_RAW_BETA" in actual_names
+    if not has_raw:
+        names = names.replace("OUTPUT_RAW_BETA ", "")
+    if actual_names != tuple(names.split()):
+        raise ValueError("unsupported GDN gating ABI")
     target = Launch(
         owner, "fused_gdn_gating_kernel", "fused_gdn_gating_patch", tuple(names.split()), launch, outputs=(0, 1),
+        parent_constants=("BLK_HEADS", "BLK_BATCHES"),
     )
 
     def probe(launchers):
@@ -81,8 +91,9 @@ def build(variant):
         for rows, heads, raw in ((1, 8, False), (17, 16, True), (33, 32, False), (65, 13, True)):
             args = _inputs(rows, heads)
             before = tuple(x.clone() for x in args)
-            expected = owner.fused_gdn_gating_patch(*args, output_raw_beta=raw)
-            actual = caller(*args, output_raw_beta=raw)
+            mode = {"output_raw_beta": raw} if has_raw else {}
+            expected = owner.fused_gdn_gating_patch(*args, **mode)
+            actual = caller(*args, **mode)
             torch.npu.synchronize()
             if any(not x.equal(y) for x, y in zip(args, before)):
                 raise ValueError("GDN input mutation in preflight")

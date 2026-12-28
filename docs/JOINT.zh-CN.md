@@ -28,12 +28,12 @@ def write_padding_mask(mask, valid, total):
 ```bash
 hr reload --target exp --dry-run
 hr try --target exp --request-id mask-1
-# 检查 TRIAL_RESTORED、canary_match、coverage 和性能结论后再决定是否保留
+# 检查 TRIAL_RESTORED、canary_match、coverage 和恢复结论后再决定是否保留
 hr reload --target exp --trial mask-1
 hr rollback --target exp
 ```
 
-日常优化直接运行 `hr try` 即可。输出的 `apply` 和 `undo` 是绑定会话与版本的参数数组。加 `--benchmark 0` 只验证功能。加 `--full` 可取得[离线统计](RSI-COVERAGE.zh-CN.md)所需的完整回执。
+日常优化直接运行 `hr try` 即可。输出的 `apply` 和 `undo` 是绑定会话与版本的参数数组。默认只验证功能并复验恢复结果。加 `--benchmark 3` 开启性能测量。加 `--full` 可取得[离线统计](RSI-COVERAGE.zh-CN.md)所需的完整回执。
 
 ## 如何判断是否生效
 

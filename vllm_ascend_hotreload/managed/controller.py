@@ -2,8 +2,10 @@
 
 import asyncio
 from collections import OrderedDict, deque
+import os
 import re
 
+from ..live import tx_metrics
 from .ipc import MAX_IN, call, encode, private
 from .frontends import FrontendGroup
 from .desired import SettingsBlocked, diff, native_manifest, view
@@ -23,7 +25,8 @@ _ALLOWED = {
     "rollback": _VERSION | _WRITE | {"to"},
     "limits-reference": _WRITE | {"prior"},
     "restart-reference": _WRITE,
-    "boot-check": set(),
+    "boot-check": set(), "verification-state": set(), "verification-explore": {"wave", "sites"},
+    "verification-weights": set(),
 }
 
 
@@ -71,6 +74,7 @@ class Controller:
         self.lock = asyncio.Lock()
         self.uncertain = None
         self.workspace = workspace
+        self.fixtures_only = os.getenv("ASCEND_HOTRELOAD_FULL_FIXTURES") == "1"
         self.restart = restart or {}
         self.companion = None
         if pd_peer:
@@ -91,6 +95,7 @@ class Controller:
             return await path.read(action, body)
         return await call(path, {"action": action, "instance": state["instance"], "body": body}, timeout=1500)
 
+    @tx_metrics.controller
     async def handle(self, msg):
         if "session" in msg:
             if msg["session"] != self.folder.name:
@@ -141,6 +146,7 @@ class Controller:
                       and isinstance(s.get("operation"), dict)
                       and s["operation"].get("request_id") == self.uncertain]
             return {"code": code, "frontends": members, "pending_recovery": self.uncertain,
+                    "fixtures_only": self.fixtures_only,
                     **({"workspace": str(self.workspace.root), "auto_resolve": True}
                        if getattr(self, "workspace", None) else {}),
                     **({"restart": {k: v for k, v in self.restart.items() if not k.startswith("_")}}
@@ -197,6 +203,14 @@ class Controller:
             path, state = members[0]
         if state["code"] != "READY":
             return state
+        if self.fixtures_only and action == "apply":
+            raise Rejected("FIXTURE_ONLY", "this deployment only accepts reversible trials")
+        if action == "verification-explore" and not self.fixtures_only:
+            raise Rejected("FIXTURE_ONLY", "discovery requires a dedicated FULL service")
+        if action in ("verification-state", "verification-explore", "verification-weights"):
+            if isinstance(path, FrontendGroup):
+                return {"code": "UNSUPPORTED", "reason": "this FULL audit requires a single managed API"}
+            return await self.request(path, state, action, {k: v for k, v in msg.items() if k != "action"})
         if action == "boot-check":
             from .boot import report
             if self.restart.get("mode") != "cold_boot":
@@ -419,6 +433,30 @@ class Controller:
         verify = None
         if action in ("trial", "apply", "rollback"):
             publication = published if action == "rollback" else plan.as_dict()
+            contract = publication.get("verification") or {}
+            if contract.get("mode") == "LIGHT":
+                from ..verifier.application import confirm as light_confirm, reverses
+
+                def verify(engine):
+                    if not light_confirm(engine, trial=action == "trial", contract=contract):
+                        return False
+                    proof = engine["verification"]["plan"]
+                    return (proof["spec"] == publication["spec"] and proof["undo"] == (action == "rollback")
+                            and (action != "rollback" or reverses(engine, prior["result"]["evidence"])))
+
+                if isinstance(path, FrontendGroup):
+                    path.verify_publication = verify
+            elif (contract.get("mode") == "FULL" and not paired
+                  and not publication["spec"]["site"].startswith(("api.", "engine.", "scheduler."))
+                  and publication["runtime"].get("scope") != "frontend_group"):
+                from ..verifier.session import publication as full_publication
+                previous = prior["result"]["evidence"] if action == "rollback" else None
+
+                def verify(engine):
+                    return full_publication(engine, publication, action, previous)
+
+                if isinstance(path, FrontendGroup):
+                    path.verify_publication = verify
             if (publication.get("source") or {}).get("scope") == "complete_worktree":
                 from .restart_reference import verified
                 previous = prior["result"]["evidence"] if action == "rollback" else None

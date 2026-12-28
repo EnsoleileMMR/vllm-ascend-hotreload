@@ -13,6 +13,7 @@ class Plan:
     recapture: bool
     targets: tuple[str, ...] = ()
     capture_targets: tuple[str, ...] = ()
+    decode_layers: int = 0
 
     def definitions(self, targets, live, bundle=None, *, engine=False):
         """Compose one ordered revision across Python, JIT, native and graph resources."""
@@ -48,6 +49,8 @@ class Plan:
 
     def to_dict(self):
         result = asdict(self)
+        if not self.decode_layers:
+            result.pop("decode_layers")
         if self.capture_targets:
             result["capture_targets"] = list(self.capture_targets)
         else:

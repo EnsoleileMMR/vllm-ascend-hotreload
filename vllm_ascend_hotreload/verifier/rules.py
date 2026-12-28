@@ -2,7 +2,7 @@
 from .adapters.aclgraph import replay
 from .adapters.python import execution
 from .adapters.triton import launch
-from .model import PASS, FAIL, INCONCLUSIVE, VerificationReport, verdict
+from .model import FAIL, INCONCLUSIVE, VerificationReport, verdict
 
 _RULES = {"python": execution, "helper": execution, "triton": launch, "graph": replay}
 

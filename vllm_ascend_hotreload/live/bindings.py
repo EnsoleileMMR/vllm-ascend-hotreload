@@ -155,8 +155,20 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
     dispatcher = sys.modules.get("vllm.triton_utils.dispatcher")
     override = vars(dispatcher).get("KernelOverride") if type(dispatcher) is ModuleType else None
 
-    def enqueue(value, depth, *, root=False):
-        if id(value) in seen or id(value) in excluded:
+    # id() raises a CPython audit event. On A5 this dwarfs traversal cost.
+    # Reuse an identity only within this bounded walk. Scalar metadata cannot
+    # hide a binding, but keep the exact slow path for scalar replacements.
+    atomic = (str, int, bytes, float, bool, type(None))
+    scalar_targets = any(type(obj) in atomic for obj, _, _ in replacements.values())
+    skipped = {}
+    for owner_id, name in skip:
+        skipped.setdefault(owner_id, set()).add(name)
+    layouts = {}
+
+    def enqueue(value, depth, ident=None, *, root=False):
+        if ident is None:
+            ident = id(value)
+        if ident in seen or ident in excluded:
             return
         kind = type(value)
         if kind in (str, int, bytes, float, bool, type(None), tuple):
@@ -175,28 +187,32 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
                 return
         if depth > _MAX_DEPTH or len(seen) >= _MAX_OBJECTS:
             raise ValueError("binding discovery budget exceeded")
-        seen.add(id(value))
-        queue.append((value, depth))
+        seen.add(ident)
+        queue.append((value, depth, ident))
 
     def replace(value, depth):
         nonlocal size
         size += 1
         if size > _MAX_ENTRIES:
             raise ValueError("binding discovery entry budget exceeded")
-        match = replacements.get(id(value))
+        kind = type(value)
+        if not scalar_targets and kind in atomic:
+            return value
+        ident = id(value)
+        match = replacements.get(ident)
         if match and match[0] is value:
             if match[1] is _MISSING:
                 if rollback:
                     raise RuntimeError("new external binding has no previous implementation: " + match[2])
                 raise ValueError("removed definition " + match[2] + " still bound in a registry")
             return match[1]
-        if type(value) in (tuple, partial, MethodType, staticmethod, classmethod):
+        if kind in (tuple, partial, MethodType, staticmethod, classmethod):
             if depth > _MAX_DEPTH:
                 raise ValueError("nested registry exceeds the discovery budget")
-            if id(value) not in rebuilt:
-                rebuilt[id(value)] = composite(value, depth + 1)
-            return rebuilt[id(value)]
-        enqueue(value, depth)
+            if ident not in rebuilt:
+                rebuilt[ident] = composite(value, depth + 1)
+            return rebuilt[ident]
+        enqueue(value, depth, ident)
         return value
 
     def composite(value, depth):
@@ -237,13 +253,13 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
         enqueue(obj, 0, root=True)
 
     while queue:
-        obj, depth = queue.popleft()
+        obj, depth, obj_id = queue.popleft()
         if type(obj) is FunctionType:
             # Defaults and captured cells may hold the old implementation even
             # when no global LOAD_GLOBAL remains in the caller's bytecode.
-            if obj.__defaults__ and (id(obj), "__defaults__") not in skip:
+            if obj.__defaults__ and (obj_id, "__defaults__") not in skip:
                 result.add(obj, "__defaults__", replace(obj.__defaults__, depth + 1))
-            if obj.__kwdefaults__ and (id(obj), "__kwdefaults__") not in skip:
+            if obj.__kwdefaults__ and (obj_id, "__kwdefaults__") not in skip:
                 enqueue(obj.__kwdefaults__, depth + 1)
             for cell in obj.__closure__ or ():
                 if (id(cell), "cell_contents") in skip:
@@ -263,34 +279,39 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
         else:
             owner = _mapping(obj)
             fields = owner.items()
-            for cls in type.__getattribute__(type(obj), "__mro__"):
-                if "__slots__" not in vars(cls):
+            cls = type(obj)
+            cls_id = id(cls)
+            if cls_id not in layouts:
+                names = tuple(name for base in type.__getattribute__(cls, "__mro__")
+                              if "__slots__" in vars(base)
+                              for name, slot in vars(base).items()
+                              if type(slot) is MemberDescriptorType and name not in _SKIP
+                              and _descriptor(cls, name) is slot)
+                layouts[cls_id] = (cls, names, _descriptor(cls, "kernel"))
+            _, names, original = layouts[cls_id]
+            for name in names:
+                if (obj_id, name) in skip or (obj_id, name) in result.entries:
                     continue
-                for name, slot in vars(cls).items():
-                    if (type(slot) is not MemberDescriptorType or name in _SKIP
-                            or (id(obj), name) in skip or (id(obj), name) in result.entries
-                            or _descriptor(type(obj), name) is not slot):
+                value = read(obj, name)
+                if value is not _MISSING:
+                    updated = replace(value, depth + 1)
+                    if updated is value:
                         continue
-                    value = read(obj, name)
-                    if value is not _MISSING:
-                        updated = replace(value, depth + 1)
-                        if updated is value:
-                            continue
-                        result.add(obj, name, updated)
-                        if name == "kernel":
-                            _warmup(result, obj, owner, updated, skip)
+                    result.add(obj, name, updated)
+                    if name == "kernel":
+                        _warmup(result, obj, owner, updated, skip)
             if "kernel" not in owner:
-                original = _descriptor(type(obj), "kernel")
                 if id(original) in replacements:
                     enqueue(type(obj), depth + 1)
                     updated = replace(original, depth + 1)
                     _warmup(result, obj, owner, updated, skip)
+        ignore = skipped.get(obj_id if owner is obj else id(owner), ())
         for key, value in fields:
             if type(key) is str and (key.startswith("__") or key in _SKIP):
                 continue
-            if id(key) in replacements:
+            if (scalar_targets or type(key) not in (str, int)) and id(key) in replacements:
                 raise ValueError("implementation used as a registry key requires a rebuild")
-            if type(key) in (str, int) and (id(owner), key) in skip:
+            if ignore and type(key) in (str, int) and key in ignore:
                 continue
             if type(key) is str and key == "_compiled_cache" and (id(owner), key) in result.entries:
                 continue

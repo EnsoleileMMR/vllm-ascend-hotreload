@@ -1,4 +1,7 @@
 """Only count real launches in the selected window and stream captures."""
+import hashlib
+import sys
+
 from ..model import FAIL, INCONCLUSIVE, PASS
 from .python import execution
 
@@ -28,3 +31,97 @@ def launch(target, record):
     if seen != (sum(record["recordings"].values()) if target.graphs else record["delta"]):
         return FAIL, "LAUNCH_COUNT_MISMATCH"
     return PASS, "LAUNCHED"
+
+
+class Launches:
+    """Compress identical launches. Retain neither tensors nor compiled objects."""
+
+    def __init__(self):
+        self.events = {}
+        self.overflow = False
+
+    def record(self, symbol, kernel, args, kwargs, compiled, capture, *, caller=None):
+        if kwargs.get("warmup", False):
+            return
+        binary = getattr(compiled, "hash", None)
+        if not isinstance(binary, (str, bytes)) or not binary.strip():
+            return
+        raw = binary.encode() if isinstance(binary, str) else binary
+        key = hashlib.sha256(raw).hexdigest()
+        bound = dict(zip(getattr(kernel, "arg_names", ()), args))
+        bound.update(kwargs)
+        parameters = tuple(sorted((k, v) for k, v in bound.items()
+                                  if type(v) is int and (k.isupper() or k.lower().startswith("block"))))
+        grid = kwargs.get("grid")
+        if isinstance(grid, (tuple, list)) and all(type(v) is int for v in grid):
+            grid = tuple(grid)
+        else:
+            grid = None
+        if not caller:
+            frame = sys._getframe(1)
+            for _ in range(16):
+                if not frame:
+                    break
+                module = frame.f_globals.get("__name__", "")
+                if module.startswith(("vllm.", "vllm_ascend.")):
+                    caller = f"{module}.{frame.f_code.co_name}:{frame.f_lineno}"
+                    break
+                frame = frame.f_back
+            del frame
+        tag = (symbol, caller or symbol, capture, key, parameters, grid)
+        if tag not in self.events and len(self.events) >= 512:
+            self.overflow = True
+            return
+        self.events[tag] = self.events.get(tag, 0) + 1
+
+    def export(self):
+        return [dict(symbol=symbol, site=site, capture=capture, binary=binary, parameters=dict(params),
+                     grid=list(grid) if grid else None, warmup=False, count=n)
+                for (symbol, site, capture, binary, params, grid), n in self.events.items()]
+
+
+def obligations(proposal, stats):
+    joint = stats.get("joint")
+    if not joint:
+        names = [stats["edited_symbol"]] if stats.get("edited_symbol") else stats["required_launches"]
+        if not names:
+            raise ValueError("no declared terminal kernels")
+        for name in names:
+            yield name, "triton", (proposal["recapture"] and not proposal.get("decode_layers")), (
+                stats["expected_parameters"].get(name, {}))
+        return
+    for label, kind in (("helpers", "helper"), ("launches", "triton")):
+        for name in joint[label]:
+            yield name, kind, name in joint["in_graph"], joint["expected_parameters"].get(name, {})
+
+
+def observe(target, proposal, stats, base, row):
+    joint = "joint" in stats
+    current, previous = (stats["joint"], base["joint"]) if joint else (stats, base)
+    name = target.name
+    label = "helpers" if target.kind == "helper" else "launches"
+    observed = {"delta": current[label].get(name, 0) - previous[label].get(name, 0),
+                "retired": current.get("retired_calls")}
+    if target.graphs:
+        if joint:
+            observed["recordings"] = {k: v.get(name, 0) for k, v in current["recordings"].items()}
+        else:
+            observed["recordings"] = {k: v.get(name, 0) for k, v in row["member_recordings"].items()}
+    if target.kind == "helper":
+        return observed
+    observed["unidentified"] = current.get("unidentified", current.get("unidentified_jit_launches"))
+    observed["mismatches"] = current.get("parameter_misses", 0)
+    events = []
+    for event in current["observations"]:
+        if event["symbol"] != name or event["capture"] != bool(target.graphs):
+            continue
+        count = event["count"]
+        if not target.graphs:
+            for old in previous["observations"]:
+                if {**event, "count": old["count"]} == old:
+                    count -= old["count"]
+                    break
+        if count:
+            events.append({**event, "count": count})
+    observed["launches"] = events
+    return observed

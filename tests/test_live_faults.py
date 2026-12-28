@@ -37,6 +37,7 @@ class Faults(unittest.TestCase):
         self.token.write_text(SECRET, encoding="ascii")
         self.token.chmod(0o600)
         self.report = root / "report.json"
+        stack.enter_context(patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full"))
         stack.enter_context(patch.dict(os.environ, RSI_LIVE_TESTING="1", RSI_LIVE_SCHEDULER="1", TASK_QUEUE_ENABLE="0"))
         stack.enter_context(patch.dict(sys.modules, {"vllm": NS(SamplingParams=NS)}))
         stack.enter_context(patch.object(torch, "npu", NS(synchronize=lambda: None, is_current_stream_capturing=lambda: True), create=True))

@@ -99,6 +99,16 @@ class SignedGatingTest(unittest.TestCase):
         arange = torch.arange
         stack.enter_context(patch.object(torch, "arange", lambda *args, device=None, **kw: arange(*args, **kw)))
 
+    def test_a5_signature_is_exact_and_native_constants_are_auditable(self):
+        original = self.owner.fused_gdn_gating_kernel
+        original.arg_names = [s for s in original.arg_names if s != "OUTPUT_RAW_BETA"]
+        (target,), *_ = self.gdn.build("rows32")
+        self.assertIs(target.resolve(), original)
+        self.assertEqual(target.parent_constants, ("BLK_HEADS", "BLK_BATCHES"))
+        original.arg_names[-1] = "other"
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            self.gdn.build("rows32")
+
     def test_signed_versions_validate_install_and_restore(self):
         original = self.owner.fused_gdn_gating_kernel
         store = os.environ.get("RSI_LIVE_STORE")

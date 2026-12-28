@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import time
 
+from . import tx_metrics
 from .graph import Graphs
 from .family import FamilyBinding, validate_family
 from .definitions import Definitions
@@ -16,13 +17,17 @@ from .native import catalog, native_binding
 from .plan import classify
 
 
-def _metadata(items):
+def _metadata(items, *, parameters=False):
     import torch
     rows = []
 
     def collect(obj):
         if torch.is_tensor(obj):
-            rows.append((obj.data_ptr(), tuple(obj.size()), tuple(obj.stride()), str(obj.dtype), str(obj.device)))
+            # A version check detects in-place mutation without reading tensor
+            # contents or synchronizing. Inference tensors have no version.
+            version = obj._version if parameters and not torch.is_inference(obj) else None
+            rows.append((obj.data_ptr(), tuple(obj.size()), tuple(obj.stride()), str(obj.dtype), str(obj.device),
+                         version))
         elif isinstance(obj, (list, tuple, dict)):
             for child in obj.values() if isinstance(obj, dict) else obj:
                 collect(child)
@@ -38,7 +43,7 @@ def _resources(runner):
     group = get_tp_group()
     return {"pid": os.getpid(), "model": id(runner.get_model()), "device": torch.npu.current_device(),
             "group": id(group.device_group), "world": group.world_size,
-            "weights": _metadata(runner.get_model().parameters()),
+            "weights": _metadata(runner.get_model().parameters(), parameters=True),
             "kv": _metadata(runner.kv_caches)}
 
 
@@ -57,6 +62,8 @@ def _memory():
 
 class Participant:
     role = "worker"
+    parent_probe = replay = recovery_tx = None
+    light = collected = False
 
     def __init__(self, worker):
         self.worker = worker
@@ -82,7 +89,8 @@ class Participant:
         self.capture_hits = 0
         self.recordings = None
         self.observer = None
-        self.service_probe = None
+        self.light = self.collected = False
+        self.parent_probe = self.replay = self.recovery_tx = None
         self.testing = os.getenv("RSI_LIVE_TESTING") == "1"
 
     def _code_status(self):
@@ -105,12 +113,14 @@ class Participant:
             if a is not None:
                 lineage.append(a.digest)
         return dict(epoch=self.epoch, stage=self.stage, lineage=lineage, role=self.role, pid=os.getpid(),
-                    receivers=[m.site for m in a.members] if isinstance(a, Definitions) else [],
+                    verification_tx=self.tx, probe_active=bool(self.observer or self.replay or self.parent_probe),
+                    receivers=[m.site for m in getattr(a, "members", ())],
                     active=None if a is None else {"site": a.site, "variant": a.variant,
                                                    "digest": a.digest, "stats": a.stats()})
 
     def status(self):
         return dict(**self._code_status(), compiled=self.compiled, graph_limit=self.graph_limit,
+                    member_recordings=getattr(self.graphs, "members", {}),
                     standby_jit=len(self._jit_standby),
                     rss_limit_kb=self.rss_limit_kb,
                     capture_hits=self.capture_hits, recordings=self.recordings, graph=self.graphs.snapshot(),
@@ -129,7 +139,10 @@ class Participant:
         if isinstance(patch, Binding):
             self._owner(patch.site)
         elif isinstance(patch, Definitions):
-            from .discovery import check_owners
+            if self.light or patch.monitored:
+                from .light_owners import check as check_owners
+            else:
+                from .discovery import check_owners
             check_owners(self.runner, self.worker, patch.members)
         elif isinstance(patch, FamilyBinding):
             live = discover(self.runner)
@@ -213,6 +226,9 @@ class Participant:
                 raise ValueError("per-worker publication budget reached")
         if result.recapture:
             import torch
+            if kind == "triton" and site == "gdn.fused_gating":
+                from . import gdn_route
+                result = replace(result, decode_layers=gdn_route.resolve(self.graphs))
             if self.managed and getattr(self.runner.vllm_config, "parallel_config", None) is not None:
                 self.graphs.rendezvous()
             if not callable(getattr(torch.npu, "is_current_stream_capturing", None)):
@@ -251,12 +267,24 @@ class Participant:
             return native_binding(target, plan.site, plan.variant)
         return python_binding(target, plan.site, plan.variant, testing=self.testing)
 
-    def _start_probe(self):
+    def _start_probe(self, options=None):
         """Temporary logits observation, entirely outside graph capture."""
         import torch
         if self.observer:
             raise RuntimeError("probe already active")
         self.scores = []
+        key = (options or {}).get("numeric")
+        reference = None
+        if key is not None:
+            from ..verifier.numeric import Reference
+            if options.get("compare"):
+                reference = getattr(self, "_numeric_reference", None)
+                from ..verifier.model import digest
+                if reference is None or reference.key != digest(key):
+                    raise RuntimeError("missing numeric reference")
+            else:
+                reference = Reference(key)
+        self._numeric_reference = reference
 
         def record(logits):
             if logits is None:
@@ -265,7 +293,9 @@ class Participant:
             if not torch.isfinite(values).all().item():
                 self.scores.append("nonfinite")
             else:
-                self.scores.append(hashlib.sha256(values.numpy().tobytes()).hexdigest())
+                self.scores.append(hashlib.sha256(values.detach().numpy().tobytes()).hexdigest())
+                if reference is not None:
+                    reference.observe(values)
             return logits
 
         from .sites import Target
@@ -273,19 +303,28 @@ class Participant:
                                 "logits", "probe", record)
         from contextlib import ExitStack
         with ExitStack() as probes:
-            if self.service_probe is None:
-                probes.enter_context(self.graphs.replay_probe())
-            else:
-                self.graphs.replays.clear()
+            probes.enter_context(self.graphs.replay_probe())
             self.observer.install()
             probes.callback(self.observer.restore)
             self.probes = probes.pop_all()
         return {}
 
     def _recapture(self):
-        candidate = self.active
+        candidate = self.parent_probe or self.active
+        if getattr(self.plan, "decode_layers", 0):
+            # The candidate must launch in prefill. Decode has a distinct
+            # positive recording requirement per layer, rank and descriptor.
+            from . import gdn_route
+            start = candidate.capture_calls if candidate else 0
+            with gdn_route.observe(self.runner, self.plan.decode_layers) as witness:
+                with self.graphs.recordings(witness, light=self.light) as counts:
+                    self.graphs.recapture()
+            self.recordings = counts
+            self.capture_hits = candidate.capture_calls - start if candidate else 0
+            gdn_route.verify(self.plan.decode_layers, self.plan.spec(), self.status())
+            return
         hits = candidate.calls if candidate else 0
-        with self.graphs.recordings(candidate) as counts:
+        with self.graphs.recordings(candidate, light=self.light) as counts:
             self.graphs.recapture()
         self.recordings = counts
         self.capture_hits = candidate.calls - hits if candidate else 0
@@ -304,9 +343,63 @@ class Participant:
                 return
             with self.active.observe_recovery():
                 self._recapture()
+        elif getattr(self.active, "sealed", False) and hasattr(self.active, "observe"):
+            try:
+                self.active.observe(True)
+                self._recapture()
+            finally:
+                self.active.seal()
         else:
             self._recapture()
 
+    def _observe_parent(self, patch, *, reverting=True):
+        from .restored import Restored
+        self.parent_probe = Restored(patch, self.plan, reverting=reverting)
+        self.parent_probe.start()
+
+    def _watch_replay(self):
+        if self.plan.recapture:
+            probe = self.graphs.replay_probe()
+            probe.__enter__()
+            self.replay = probe
+
+    def _finish_observation(self):
+        from contextlib import ExitStack
+        with ExitStack() as closing:
+            if self.parent_probe is not None:
+                closing.callback(self.parent_probe.close)
+            if self.replay is not None:
+                closing.callback(self.replay.__exit__, None, None, None)
+        parent = self.parent_probe.snapshot() if self.parent_probe is not None else None
+        self.replay = self.parent_probe = None
+        return parent
+
+    def _collect(self, recovery=False):
+        start = time.perf_counter_ns()
+        recheck = bool(self.parent_probe and self.parent_probe.fallback)
+        parent = self._finish_observation()
+        if not recovery and self.pending is not None:
+            patch = self.pending
+            joint = getattr(patch, "joint", None)
+            aliases = len(joint.slots.written) if joint else 0
+            patch.seal()
+            # The PEP 669 observer never writes business bytecode. A fallback
+            # code swap, wrapped transform or a late alias needs a fresh check.
+            if isinstance(patch, Definitions):
+                recheck = not patch.monitored or bool(joint and (
+                    joint.helpers or joint.entries or aliases != len(joint.slots.written)))
+            else:
+                recheck = not getattr(patch, "fixed_dispatch", False)
+        elapsed = time.perf_counter_ns() - start
+        self.collected = True
+        tx = self.recovery_tx if recovery else self.tx
+        result = {**self.status(), "observation_tx": tx, "synced": True, "recheck": recheck,
+                  "parent_proof": parent, "local_spans": {"probe_clean": elapsed}}
+        if recovery:
+            self.recovery_tx = None
+        return result
+
+    @tx_metrics.compilation
     def run(self, action, data):
         if action in ("rebuild", "abort"):
             return self._run(action, data)
@@ -340,24 +433,52 @@ class Participant:
             return self.describe(data["prefix"], data.get("after", ""))
         if action == "plan":
             return self._classify(data).to_dict()
+        if action == "verification-state" and self.managed:
+            from ..verifier.full.idle import inspect_worker
+            return inspect_worker(self)
         if action == "status":
-            return self.status()
+            if self.stage == "built":
+                torch.npu.synchronize()
+            return {**self.status(), "synced": self.stage == "built"}
         torch.npu.synchronize()
+        if action in ("explore-start", "explore-close"):
+            from ..verifier.full.explore import worker_phase
+            return worker_phase(self, action, data)
         if action == "audit":
             from .audit import weights
             return {"content": weights(self.runner.get_model())}
         if action == "probe":
-            return self._start_probe()
+            t = time.perf_counter_ns()
+            result = self._start_probe(data) if data else self._start_probe()
+            return {**result, "local_spans": {"probe_install": time.perf_counter_ns() - t}}
         if action == "scores":
+            t = time.perf_counter_ns()
             self.probes.close()
             self.observer = None
-            return {"scores": self.scores, "graph": self.graphs.snapshot()}
+            took = time.perf_counter_ns() - t
+            details = {}
+            ref = self._numeric_reference
+            if ref is not None:
+                if ref.reference is None:
+                    details["numeric"] = ref.freeze(self.scores)
+                else:
+                    self._numeric_reference = None
+                    details["numeric"] = ref.compare(self.scores)
+            return {"scores": self.scores, "graph": self.graphs.snapshot(),
+                    "local_spans": {"probe_clean": took}, **details}
+        if action == "discard_numeric":
+            self._numeric_reference = None
+            return {}
+        if action in ("commit", "abort"):
+            self._numeric_reference = None
         return self.transition(action, data)
 
     def transition(self, action, data):
         """Shared staged switch, entered only after the owning process is drained."""
+        if action == "recover_close" and self.recovery_tx and self.recovery_tx == data["tx"]:
+            return self._collect(recovery=True)
         if action == "prepare":
-            if self.tx or self.epoch != data["epoch"]:
+            if self.tx or self.recovery_tx or self.epoch != data["epoch"]:
                 raise RuntimeError("stale or busy participant")
             undo = data["undo"]
             if (undo and self.active is None) or (not undo and self.active is not None and not self.managed):
@@ -370,14 +491,25 @@ class Participant:
                     raise ValueError("wrong rollback target")
             else:
                 plan = self._classify(data["spec"], resolved=resolved)
+            start = time.perf_counter_ns()
             patch = None if undo else self._candidate(plan, resolved)
+            elapsed = time.perf_counter_ns() - start
+            self.light, self.collected = data.get("light") is True, False
             self.plan, self.before, self.pending = plan, self.active, patch
             self.tx, self.stage = data["tx"], "prepared"
             self.old_capture_hits = self.capture_hits
             self.old_recordings = self.recordings
             previous = self.layers[-1][0] if self.layers else None
             next_active = previous if undo else patch
-            return {"digest": next_active.digest if next_active else "base", "plan": plan.to_dict()}
+            recovery = {}
+            if self.light:
+                from .restored import requirements
+                # Never infer the parent obligations from whatever happened
+                # to be reachable after a mutation.
+                recovery["restore_targets"] = requirements(self.before if undo else patch, plan, reverting=not undo)
+            return {"digest": next_active.digest if next_active else "base", "plan": plan.to_dict(), **recovery,
+                    "local_spans": {"prepare_patch": elapsed, "triton_preflight": int(
+                        getattr(patch, "prepare_ms", 0) * 1e6)}}
         if action == "abort" and self.tx is None:
             return self.status()
         if self.tx is None or data["tx"] != self.tx:
@@ -386,32 +518,59 @@ class Participant:
             if self.testing and data.get("reject_rank") == self.worker.rank:
                 raise ValueError("injected rank rejection")
             self.stage = "installing"
+            ti = time.perf_counter_ns()
+            observer_ns = 0
             if self.pending is None:
                 self.before.restore()
                 self.active = self.layers[-1][0] if self.layers else None
+                if self.light:
+                    tw = time.perf_counter_ns()
+                    self._observe_parent(self.before)
+                    observer_ns = time.perf_counter_ns() - tw
             else:
                 if isinstance(self.pending, Definitions):
                     self._check_binding(self.pending)
+                tw = time.perf_counter_ns()
+                if self.light and isinstance(self.pending, Definitions):
+                    self.pending.use_local_events()
+                if self.plan.kind == "triton" and hasattr(self.pending, "watch"):
+                    self.pending.watch()
+                observer_ns = time.perf_counter_ns() - tw
                 self.pending.install()
                 self.active = self.pending
             self.stage = "installed"
-            return {}
+            return {"local_spans": {"bind_including_probe": time.perf_counter_ns() - ti,
+                                    "probe_install": observer_ns}}
         if action == "rebuild" and self.stage == "installed":
             self.stage = "building"
             self.capture_hits, self.recordings = 0, None
+            tr = time.perf_counter_ns()
             if self.plan.recapture:
-                if self.pending is None:
+                if self.pending is None and not self.light:
                     self._restore_graph()
                 else:
                     self._recapture()
+            graph_elapsed = time.perf_counter_ns() - tr if self.plan.recapture else 0
+            tw = time.perf_counter_ns()
+            if self.light:
+                self._watch_replay()
             self.stage = "built"
-            return self.status()
-        if action == "seal" and self.stage == "built" and isinstance(self.pending, Definitions):
+            retirement = getattr(self.graphs, "retirement", {}) if self.plan.recapture else {}
+            return {"local_spans": {"graph": graph_elapsed, "probe_install": time.perf_counter_ns() - tw,
+                                    **retirement},
+                    "parent_proof": self.parent_probe.snapshot() if self.parent_probe else None, **self.status()}
+        if action == "collect" and self.light and self.stage == "built" and not self.collected:
+            return self._collect()
+        if action == "seal" and self.stage == "built" and hasattr(self.pending, "seal"):
+            t = time.perf_counter_ns()
             self.pending.seal()
-            return self.status()
+            return {"local_spans": {"probe_clean": time.perf_counter_ns() - t}, **self.status()}
         if action == "commit" and self.stage == "built":
-            if isinstance(self.pending, Definitions) and not self.pending.sealed:
-                raise RuntimeError("definition probes must be removed before commit")
+            if self.light and not self.collected:
+                raise RuntimeError("missing verified observation window")
+            if (self.pending is not None and self.plan.kind in ("python", "triton")
+                    and hasattr(self.pending, "seal") and not self.pending.sealed):
+                raise RuntimeError("verification probes must be removed before commit")
             if self.pending is None:
                 if (data.get("verified_trial") and isinstance(self.before, Definitions)
                         and self.before.sealed and self.before.joint):
@@ -428,18 +587,9 @@ class Participant:
                 if self.before is not None:
                     self.layers.append((self.before, self.active_plan, self.old_capture_hits, self.old_recordings))
                 self.active_plan = self.plan
-            # The legacy HTTP benchmark checks replay on its *external* request
-            # after publication. Instrument only its active candidate lifetime.
-            # Managed verification instead runs under closed admission.
-            if self.service_probe is not None:
-                self.service_probe.close()
-                self.service_probe = None
-            if self.active_plan and self.active_plan.recapture and not os.getenv("ASCEND_HOTRELOAD_SESSION"):
-                from contextlib import ExitStack
-                self.service_probe = ExitStack()
-                self.service_probe.enter_context(self.graphs.replay_probe())
             self.epoch += 1
         elif action == "abort":
+            self._finish_observation()
             if self.stage != "prepared":
                 if self.pending is not None:
                     self.pending.restore()
@@ -448,14 +598,23 @@ class Participant:
                 self.active = self.before
             self.capture_hits = self.old_capture_hits
             self.recordings = self.old_recordings
-            if data.get("building") and self.plan.recapture:
-                # A restored candidate needs fresh evidence from the new graph.
+            if self.light and data.get("installing"):
+                self._observe_parent(self.pending or self.before, reverting=self.pending is not None)
+                self.recovery_tx = self.tx
+                if data.get("building") and self.plan.recapture:
+                    self._recapture()
+                self._watch_replay()
+            elif data.get("building") and self.plan.recapture:
                 self._restore_graph()
         else:
             raise RuntimeError("action out of order")
         self.tx = self.before = self.pending = self.plan = None
+        self.light = False
         self.stage = "clean"
-        return self.status()
+        result = self.status()
+        if self.parent_probe is not None:
+            result["parent_proof"] = self.parent_probe.snapshot()
+        return result
 
 
 class LiveExtension:

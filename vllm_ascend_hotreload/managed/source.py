@@ -281,6 +281,10 @@ def _definition_edit(path, module, old, new, key, *, complete=False):
         if "." not in key and not complete:
             raise Rejected("UNMAPPED_SOURCE", "use --restart-equivalent to discover module functions")
         _validate_method(node, module, key)
+        if not complete:
+            from .restart import _state_writes
+            if _state_writes(old[key]) != _state_writes(node):
+                raise Rejected("PERSISTENT_WRITE", "cannot reverse persistent writes in " + key)
         if _uses_class(node) != _uses_class(old[key]):
             raise Rejected("UNSUPPORTED_METHOD", "cannot add or remove the class closure of a live method")
     source = ast.unparse(node)

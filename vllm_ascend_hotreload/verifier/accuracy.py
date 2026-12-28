@@ -81,6 +81,11 @@ def compare_sequences(reference, actual, policy, *, require_scores=True):
 
 def compare_sample(expected, actual, policy):
     """Compare transaction canaries. Hash mismatch alone cannot establish an error bound."""
+    if expected.get("basis") == "approved_cold_digest":
+        # The signed v1 reference hashes IDs and logprobs together.
+        if all(actual.get(k) and expected.get(k) == actual[k] for k in ("output", "logits")):
+            return _result(PASS, "COLD_DIGEST_EXACT")
+        return _result(FAIL, "COLD_TARGET_MISMATCH")
     for sample in (expected, actual):
         if not all(sample.get(k) for k in ("tokens", "sample_scores", "output", "logits")):
             return _result(INCONCLUSIVE, "MISSING_ACCURACY")
@@ -88,6 +93,28 @@ def compare_sample(expected, actual, policy):
         return _result(FAIL, "TOKEN_MISMATCH")
     if len(expected["logits"]) != len(actual["logits"]):
         return _result(INCONCLUSIVE, "MISSING_RANK")
+    if policy.mode == "tolerant" and any("numeric_window" in s for s in (expected, actual)):
+        from .numeric import complete
+        window = expected.get("numeric_window")
+        if not window or actual.get("numeric_window") != window:
+            return _result(INCONCLUSIVE, "WINDOW_IDENTITY")
+        for sample in (expected, actual):
+            raw = sample.get("values")
+            if (not raw or digest(raw) != sample.get("values_id") or sample["values_id"] != sample["output"]
+                    or digest([[row[0] for row in wave] for wave in raw]) != sample["tokens"]
+                    or digest([[row[1] for row in wave] for wave in raw]) != sample["sample_scores"]
+                    or len(sample.get("numeric", [])) != len(sample["logits"])):
+                return _result(INCONCLUSIVE, "MISSING_VALUES")
+        for rank, (a, b) in enumerate(zip(expected["numeric"], actual["numeric"])):
+            if a.get("window") != window or b.get("window") != window or a.get("rank") != rank or a.get("status") != PASS:
+                return _result(INCONCLUSIVE, "NUMERIC_IDENTITY", rank=rank)
+            if b.get("status") != PASS:
+                return _result(FAIL if b.get("status") == FAIL else INCONCLUSIVE, b.get("reason", "LOGIT_ERROR"),
+                               rank=rank, step=b.get("step"), index=b.get("index"))
+            if (a.get("reference") != expected["logits"][rank] or a.get("rows") != b.get("rows")
+                    or a.get("bytes") != b.get("elements", 0) * 4
+                    or not complete(b, rank, expected["logits"][rank], actual["logits"][rank], policy)):
+                return _result(INCONCLUSIVE, "NUMERIC_IDENTITY", rank=rank)
     exact = all(expected[k] == actual[k] for k in ("output", "logits", "sample_scores"))
     if exact:
         return _result(PASS, "EXACT")
@@ -103,15 +130,6 @@ def compare_sample(expected, actual, policy):
         result = compare_sequences(*rows, policy)
         if result["status"] != PASS:
             return result
-    if expected["logits"] != actual["logits"]:
-        comparisons = actual.get("numeric", [])
-        if len(comparisons) != len(expected["logits"]):
-            return _result(INCONCLUSIVE, "MISSING_NUMERIC_REFERENCE")
-        for rank, record in enumerate(comparisons):
-            if (record.get("rank") != rank or record.get("reference") != expected["logits"][rank]
-                    or record.get("actual") != actual["logits"][rank] or not record.get("elements")
-                    or record.get("policy") != digest(vars(policy))):
-                return _result(INCONCLUSIVE, "NUMERIC_IDENTITY", rank=rank)
-            if record.get("status") != PASS:
-                return _result(record.get("status", INCONCLUSIVE), "LOGIT_MISMATCH", rank=rank)
+    if expected["logits"] != actual["logits"] and not actual.get("numeric_window"):
+        return _result(INCONCLUSIVE, "MISSING_NUMERIC_REFERENCE")
     return _result(PASS, "WITHIN_TOLERANCE", exact_match=False)

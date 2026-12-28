@@ -16,6 +16,12 @@ CASE = next(c for c in coverage.read(coverage.CASES / "vllm.json") if c["id"] ==
 LIMITS = dict(rss_kb=0, fds=0, allocated=0, reserved=0)
 
 
+def historical(*args):
+    # These fixtures predate Verifier and contain full-logit digests only.
+    payload = Plan.inputs(*args)
+    return {**payload, "plan_id": digest(payload)}
+
+
 def trial(rid="r", count=1, speed=110):
     files = [dict(path=p, base="a"*64, target="b"*64) for p in CASE["files"]]
     snapshot = digest(dict(tree="tree", files=files))
@@ -23,7 +29,7 @@ def trial(rid="r", count=1, speed=110):
                   base_commit=CASE["base"], excluded_files=0, validation="unchanged_baseline")
     spec = dict(kind="python", site="definitions." + snapshot, variant="e"*64, targets=["runner.sample"])
     state = dict(instance="i", topology={"tp": count}, features={}, revision=0)
-    plan = Plan.create(state, spec, dict(**spec, levels=["L0"]), "L4", source).as_dict()
+    plan = historical(state, spec, dict(**spec, levels=["L0"]), "L4", source)
     sample = dict(output="f"*64, logits=["0"*64]*count)
     stats = dict(member_calls=[1], calls=1, definitions=1, strategy="swap_definition",
                  installed=True, sealed=True, current=True, errors=0)
@@ -111,7 +117,7 @@ class Coverage(TestCase):
         plan = item["plan"]
         runtime = dict(plan["runtime"], scope="engine_group", cores=["a"], engine_revision=9)
         state = dict(plan, revision=0, topology={"api": 1, "tp": 2, "dp": 1})
-        item["plan"] = Plan.create(state, plan["spec"], runtime, "L4", plan["source"]).as_dict()
+        item["plan"] = historical(state, plan["spec"], runtime, "L4", plan["source"])
         event = record(item, devices=2, nodes=2, model="model", graph="eager", optimization="fusion")
         result = coverage.report([event])
         self.assertTrue(result["tasks"]["demo"]["validated"])
@@ -178,7 +184,7 @@ class Coverage(TestCase):
         spec = dict(kind="python", site="api.input", variant="observe")
         state = dict(instance="i", topology={"tp": 1, "api": 2}, features={}, revision=0)
         runtime = dict(**spec, scope="frontend_group", levels=["L0"])
-        item["plan"] = Plan.create(state, spec, runtime, "L4").as_dict()
+        item["plan"] = historical(state, spec, runtime, "L4")
         samples = [dict(code="OK", output="result", calls=1) for _ in range(2)]
         item["evidence"] = dict(instance="i", epoch=0, request_id="r", code="TRIAL_RESTORED", baseline_restored=True,
                                 before=samples, after=samples, restoration=samples)
@@ -191,7 +197,7 @@ class Coverage(TestCase):
         spec = dict(kind="scheduler", limits={"max_num_active_reqs": 4})
         state = dict(instance="i", topology={"tp": 2}, features={}, revision=0)
         runtime = dict(kind="scheduler", site="scheduler.limits", levels=["L4"])
-        item["plan"] = Plan.create(state, spec, runtime, "L4").as_dict()
+        item["plan"] = historical(state, spec, runtime, "L4")
         metrics = dict(steps=5, observation_errors=0, limit_violations=0)
         sample = dict(output="a"*64, logits=[])
         before = dict(sample, per_core_metrics=[dict(metrics, peak_active_reqs=8)])
@@ -233,7 +239,7 @@ class Coverage(TestCase):
         source = dict(prior["source"], base_commit=case["base"])
         source["files"] = [dict(path=p, base="a"*64, target="b"*64) for p in case["files"]]
         source["snapshot"] = digest(dict(tree=source["base_tree"], files=source["files"]))
-        item["plan"] = Plan.create({**prior, "revision": 0}, prior["spec"], prior["runtime"], "L4", source).as_dict()
+        item["plan"] = historical({**prior, "revision": 0}, prior["spec"], prior["runtime"], "L4", source)
         for row in (item["evidence"], item["evidence"]["restoration"]):
             row["validation"]["snapshot"] = source["snapshot"]
         row = record(item, case_id=case["id"], scope="full_pr", base=case["base"], target=case["target"],
@@ -255,7 +261,8 @@ class Coverage(TestCase):
         snapshot = digest(dict(tree=source["base_tree"], files=source["files"]))
         source["snapshot"] = snapshot
         site = plan["runtime"]["site"] = plan["spec"]["site"] = "definitions." + snapshot
-        plan["plan_id"] = digest({k: v for k, v in plan.items() if k != "plan_id"})
+        # Regenerate all versioned inputs when constructing an independent snapshot.
+        item["plan"] = historical({**plan, "revision": 0}, plan["spec"], plan["runtime"], "L4", source)
         engine = item["evidence"]
         engine["workers"][0]["active"]["site"] = site
         engine["validation"]["snapshot"] = engine["restoration"]["validation"]["snapshot"] = snapshot

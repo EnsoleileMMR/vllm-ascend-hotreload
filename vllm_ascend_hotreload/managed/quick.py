@@ -22,10 +22,11 @@ def parse(argv):
         return None
     parser = _JsonParser(prog="hr", description=__doc__, allow_abbrev=False)
     subs = parser.add_subparsers(dest="action", required=True)
+    subs.add_parser("verify", help="collect or audit FULL acceptance evidence")
     start = subs.add_parser("serve", allow_abbrev=False, help="start native vLLM with an edit workspace",
                             usage="hr serve [--name NAME] [--workspace DIR] [options] -- vllm serve MODEL ...")
     serve_arguments(start, quick=True)
-    for name, help_text in (("try", "validate edits, measure and restore the baseline"),
+    for name, help_text in (("try", "validate edits and restore the baseline, with optional timing"),
                             ("reload", "keep edits or apply a verified trial"),
                             ("rollback", "undo the last runtime update, leaving source files intact")):
         sub = subs.add_parser(name, allow_abbrev=False, help=help_text)
@@ -44,7 +45,7 @@ def parse(argv):
             sub.add_argument("--logprob-ref", type=Path, help="frozen teacher-forced reference (JSON file or -)")
         if name == "try":
             sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
-                             help="samples per phase (default 3, 0 for validation only or paired/cold trials)")
+                             default=0, help="optional benchmark samples per phase (default 0)")
         if name == "reload":
             inputs.add_argument("--trial", help="apply a verified trial if its inputs still match")
             sub.add_argument("--dry-run", action="store_true", help="plan the diff without changing the service")
@@ -148,7 +149,8 @@ def compact(reply):
     engine = evidence.get("engine") or evidence
     if engine.get("verification"):
         out["verification"] = {k: engine["verification"].get(k) for k in
-                               ("version", "status", "candidate", "recovery", "plan_id", "first_failure", "clean")}
+                               ("version", "mode", "scope", "status", "candidate", "recovery", "plan_id",
+                                "first_failure", "clean", "active_version")}
     elif plan.get("verification") and reply["code"] == "PLANNED":
         out["verification"] = plan["verification"]
     if engine.get("outcome"):
@@ -171,7 +173,7 @@ def compact(reply):
     if engine.get("resource_delta"):
         out["resource_delta"] = engine["resource_delta"]
     if engine.get("timings"):
-        fields = ("prepare", "install", "rebuild", "seal", "commit")
+        fields = ("prepare", "install", "rebuild", "seal", "collect", "commit")
         timings = engine["timings"]
         if any(field in timings for field in fields):
             out["update_s"] = round(sum(timings.get(k, 0) for k in fields), 5)
@@ -180,6 +182,9 @@ def compact(reply):
             if key in record:
                 out.setdefault(key, record[key])
     if reply["code"] == "RECOVERY_REQUIRED":
+        if out.get("verification"):
+            from ..verifier.session import unconfirmed
+            unconfirmed(out["verification"], "controller could not verify publication or recovery")
         out.pop("baseline_restored", None)
         out["next_action"] = ["hr"]
     elif reply["code"] in ("COMMITTED", "ROLLED_BACK"):
@@ -315,12 +320,7 @@ async def execute(args):
             fields["logprob_ref"] = read_spec(args.logprob_ref)
             validate(fields["logprob_ref"])
     if args.action == "try":
-        samples = args.benchmark
-        if samples is None:
-            cold = status.get("restart", {}).get("mode") in ("approved_cold_target", "cold_directory")
-            paired = any(row.get("features", {}).get("kv_transfer") for row in status.get("frontends", []))
-            samples = 0 if cold or paired else 3
-        fields["benchmark"] = samples
+        fields["benchmark"] = args.benchmark
     try:
         reply = await request(target, action, **fields)
     except _TRANSPORT as exc:
@@ -334,7 +334,11 @@ async def execute(args):
 
 
 def main(argv=None):
-    args = parse(sys.argv[1:] if argv is None else argv)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "verify":
+        from ..verifier.full.runner import main as full
+        return full(argv[1:])
+    args = parse(argv)
     start = time.monotonic()
     try:
         if args is None:

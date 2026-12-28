@@ -516,7 +516,7 @@ def _group(snapshot):
         raise Rejected("DISPATCHER_DEPENDENCY", "custom operator registrations changed")
     startup = _closure(before, init_a) | _closure(after, init_b)
     changes, binds, roots, kinds, parameters = {}, {}, set(), {}, {}
-    private, displaced = {}, {}
+    private, displaced, parent_parameters = {}, {}, {}
     for full, (module, key) in sorted(owners.items()):
         a, b = old[module], new[module]
         f, g = a.defs.get(key), b.defs.get(key)
@@ -533,6 +533,10 @@ def _group(snapshot):
                     if arg in expected and expected[arg] != b.constants[key]:
                         raise Rejected("CONSTANT_DEPENDENCY", f"inconsistent values for {kernel}.{arg}")
                     expected[arg] = b.constants[key]
+                    if key in a.constants:
+                        original = parent_parameters.setdefault(kernel, {})
+                        if original.setdefault(arg, a.constants[key]) != a.constants[key]:
+                            raise Rejected("CONSTANT_DEPENDENCY", f"ambiguous old value for {kernel}.{arg}")
                     changes.setdefault(kernel, "rebuild")
             continue
         if key in a.imports or key in b.imports:
@@ -682,6 +686,6 @@ def _group(snapshot):
     return entries, {"modules": modules, "changes": summary, "launches": sorted(terminals),
                      **({"private_methods": private} if private else {}),
                      **({"artifacts": artifacts} if artifacts else {}),
-                     "parameters": parameters,
+                     "parameters": parameters, "original_parameters": parent_parameters,
                      "dependencies": {k: v for k, v in edges.items() if v},
                      "jit": any("triton" in (s["kind"], s.get("previous_kind")) for s in summary)}

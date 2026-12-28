@@ -74,5 +74,5 @@ def run(core, state, payload, drained):
     finally:
         # Keep the scheduler's existing ownership check in sync with our own
         # reversible __code__ write. It still detects any unrelated mutation.
-        if touched and phase in ("install", "seal", "abort"):
+        if touched and phase in ("install", "seal", "collect", "abort"):
             state.original_code = fn.__code__

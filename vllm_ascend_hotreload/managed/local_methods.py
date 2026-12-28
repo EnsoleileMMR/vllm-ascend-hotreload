@@ -27,7 +27,7 @@ def _destinations(fn):
             key = stmt.targets[0].id
             path = _buffer(stmt.value.func.value)
             if path and path.endswith("_cpu") and stores[key] == 1:
-                local[key] = path
+                local[key] = path, ast.dump(stmt)
     direct = Counter(_state_writes(fn))
     writes = {}
     for stmt in ast.walk(fn):
@@ -46,8 +46,14 @@ def _destinations(fn):
         path = _buffer(value)
         if path:
             direct[ast.dump(stmt)] -= 1
-        elif isinstance(value, ast.Name):
-            path = local.get(value.id)
+        elif isinstance(value, ast.Name) and value.id in local:
+            # Account only for the single checked .numpy() alias. All other
+            # storage escapes must still remain in the counter and refuse.
+            path, origin = local[value.id]
+            proof = ("alias", tuple(sorted(("self", origin))), ast.dump(stmt))
+            if direct[proof] != 1:
+                return None
+            direct[proof] -= 1
         if not path:
             return None
         tensor = path.removesuffix("_np") + "_cpu" if path.endswith("_np") else path

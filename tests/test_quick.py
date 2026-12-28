@@ -120,7 +120,7 @@ class Quick(unittest.TestCase):
         request = AsyncMock(side_effect=[status, done])
         reply = self.run_cli("try --target dev --request-id test --expected-revision 4", request)
         request.assert_awaited_with("dev", "trial", session="s", request_id="test", on_busy="refuse",
-                                    restart_equivalent=True, worktree="/real/edit", expected_revision=4, benchmark=3)
+                                    restart_equivalent=True, worktree="/real/edit", expected_revision=4, benchmark=0)
         self.assertEqual(reply["changed"], ["vllm.layer.Helper.method"])
         self.assertEqual(reply["validation"], "unchanged_baseline")
         self.assertEqual(reply["levels"], ["L0"])
@@ -152,6 +152,15 @@ class Quick(unittest.TestCase):
         self.assertNotIn("processes", reply["blockers"][0])
         self.assertTrue(request.await_args.kwargs["auto_resolve"])
         self.assertNotIn("restart_equivalent", request.await_args.kwargs)
+
+    def test_uncertain_commit_cannot_display_a_passing_release(self):
+        original = {"status":"PASS", "clean":True, "active_version":"v2", "recovery":"PASS"}
+        reply = quick.compact({"code":"RECOVERY_REQUIRED", "evidence":{"verification":original}})
+        self.assertEqual(reply["verification"]["status"], "INCONCLUSIVE")
+        self.assertEqual(reply["verification"]["recovery"], "INCONCLUSIVE")
+        self.assertIsNone(reply["verification"]["active_version"])
+        self.assertFalse(reply["verification"]["clean"])
+        self.assertEqual(original["status"], "PASS")
 
     def test_aborted_schedule_is_separate_from_unknown_recovery(self):
         difference = {"code": "TOKENS_CHANGED", "compared_requests": 8, "changed_token_sequences": 1}

@@ -127,6 +127,7 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.enterContext(patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full"))
         self.enterContext(patch.dict(os.environ, ASCEND_HOTRELOAD_SESSION=tmp.name,
                                      RSI_LIVE_SCHEDULER="1", TASK_QUEUE_ENABLE="0"))
         self.enterContext(patch.dict(sys.modules, {"vllm": NS(SamplingParams=NS)}))

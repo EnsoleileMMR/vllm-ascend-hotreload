@@ -1,4 +1,3 @@
-import copy
 from dataclasses import replace
 import os
 import unittest
@@ -6,7 +5,7 @@ from unittest.mock import patch
 
 from vllm_ascend_hotreload.managed.planner import Plan, Rejected
 from vllm_ascend_hotreload.verifier import Budget, EvidenceBundle, Policy, Verifier, VerificationPlan
-from vllm_ascend_hotreload.verifier.model import PASS, FAIL, INCONCLUSIVE
+from vllm_ascend_hotreload.verifier.model import FAIL, INCONCLUSIVE
 from vllm_ascend_hotreload.verifier.report import audit, package, passed
 
 

@@ -24,6 +24,8 @@ class Controller:
         self.tp = client.vllm_config.parallel_config.tensor_parallel_size
         self.lock = asyncio.Lock()
         self.history = []
+        self.light_points = {}
+        self.full_points = {}
         self.host = None
         self.schedule_generation = 0
         self.schedule_binding = None

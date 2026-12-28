@@ -149,6 +149,9 @@ class Definitions:
             self.members.append(member)
         self.written = set()
         self.observed = set()
+        self.entry_window = None
+        self.monitored = False
+        self.monitor_errors = self.retired_calls = 0
         self.joint = None
         if bundle:
             from .joint import Joint
@@ -196,14 +199,36 @@ class Definitions:
                 return False
         return True
 
+    def use_local_events(self):
+        from .entry_window import EntryWindow
+        self.entry_window = window = EntryWindow()
+        self.monitored = window.claim()
+        if self.monitored:
+            for fn, (_, code) in self.changes.items():
+                probe = self.probes[fn]
+                window.add(fn, code, probe.bound, probe)
+                window.add(fn, self.changes[fn][0], probe.bound, self._retired)
+
+    def _retired(self, owner):
+        if not _inspecting.get():
+            self.retired_calls += 1
+
+    def _close_window(self):
+        if self.entry_window is not None:
+            self.entry_window.close()
+            self.monitor_errors += self.entry_window.errors
+            self.entry_window = None
+
     def install(self):
         if self.installed or not self._owned():
             raise RuntimeError("definition changed before install")
         if self.joint:
             self.joint.install(not self.sealed)
+            if self.sealed and not self.joint.sealed:
+                self.joint.seal()
         for fn, (_, updated) in self.changes.items():
             if fn not in self.written:
-                if not self.sealed:
+                if not self.sealed and not self.monitored:
                     self.probes[fn].install()
                     self.observed.add(fn)
                     updated = self.probes[fn].code
@@ -221,10 +246,12 @@ class Definitions:
             raise RuntimeError("definition probe drifted")
         for member in reversed(self.members):
             member.restore()
+        self._close_window()
         for fn, (_, updated) in self.changes.items():
-            fn.__code__ = updated
-            self.probes[fn].remove()
-            self.observed.remove(fn)
+            if fn in self.observed:
+                fn.__code__ = updated
+                self.probes[fn].remove()
+                self.observed.remove(fn)
         if self.joint:
             self.joint.seal()
         self.sealed = True
@@ -268,6 +295,7 @@ class Definitions:
                 raise RuntimeError("definition drift during recovery")
 
     def restore(self):
+        self._close_window()
         if not self._owned():
             raise RuntimeError("definition ownership lost")
         # An escaped declaration without a predecessor must leave the sealed
@@ -295,7 +323,9 @@ class Definitions:
             "strategy": "joint_update" if self.joint else "swap_definition",
             **({"joint": self.joint.stats()} if self.joint else {}),
             "definitions": len(self.changes), "sealed": self.sealed,
-            "calls": self.calls, "errors": sum(m.errors for m in self.members),
+            "calls": self.calls, "errors": sum(m.errors for m in self.members) + self.monitor_errors,
+            "retired_calls": self.retired_calls,
+            "monitor": self.monitored, "probes": len(self.observed) + int(self.entry_window is not None),
             "installed": self.installed, "current": self.installed and self._owned(),
             "capture_calls": self.capture_calls,
             "member_calls": [m.calls for m in self.members],

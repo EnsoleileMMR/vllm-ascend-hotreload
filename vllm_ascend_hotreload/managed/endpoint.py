@@ -137,12 +137,24 @@ class ManagedEndpoint:
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
-                          "limits-reference", "restart-reference", "boot-check"):
+                          "limits-reference", "restart-reference", "boot-check", "verification-state", "verification-explore",
+                          "verification-weights"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}
         if type(msg.get("body")) is not dict:
             return {"code": "INVALID_REQUEST"}
+        if action == "verification-weights":
+            if not c.audit or msg["body"]:
+                return {"code": "UNSUPPORTED", "reason": "full byte audit disabled or invalid request"}
+            _, result = await c.handle("audit", {})
+            return result
+        if action == "verification-explore":
+            from ..verifier.full.explore import run
+            return await run(c, msg["body"])
+        if action == "verification-state":
+            from ..verifier.full.idle import snapshot
+            return await snapshot(c)
         if action == "boot-check":
             from .boot import check
             return await check(c)
