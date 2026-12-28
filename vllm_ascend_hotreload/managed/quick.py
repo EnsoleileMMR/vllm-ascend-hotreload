@@ -146,6 +146,11 @@ def compact(reply):
                    invalidate_prefix_cache=plan["invalidate_prefix_cache"])
     evidence = reply.get("evidence") or {}
     engine = evidence.get("engine") or evidence
+    if engine.get("verification"):
+        out["verification"] = {k: engine["verification"].get(k) for k in
+                               ("version", "status", "candidate", "recovery", "plan_id", "first_failure", "clean")}
+    elif plan.get("verification") and reply["code"] == "PLANNED":
+        out["verification"] = plan["verification"]
     if engine.get("outcome"):
         out["outcome"] = engine["outcome"]
     if engine.get("workload"):
