@@ -17,6 +17,11 @@ def stamp(c, groups, settings, *, public=None):
             owners.append([role, r["rank"], r["pid"], r["epoch"], r["lineage"],
                            (r["active"] or {}).get("digest"), r.get("resources"),
                            [g.get(k) for k in ("kind", "descriptors", "shapes", "owners", "entries", "rebuilds")]])
+    checkpoint = getattr(c, "_trial_buffers", None)
+    if checkpoint is not None:
+        # Requests can change scratch buffers without publishing a revision.
+        # Include only the initial field evidence, not the per-trial nonce.
+        owners.append(["trial_buffers", checkpoint["events"][0]["fields"]])
     return digest([VERSION, model_key(c), c.instance, c.epoch if public is None else public, owners,
                    [settings.get(k) for k in ("epoch", "max_num_active_reqs", "max_num_scheduled_tokens",
                                               "long_prefill_token_threshold")]])

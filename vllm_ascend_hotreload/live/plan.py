@@ -16,12 +16,17 @@ class Plan:
     decode_layers: int = 0
     capture_owners: tuple[str, ...] = ()
 
-    def definitions(self, targets, live, bundle=None, *, engine=False):
+    def definitions(self, targets, live, bundle=None, *, engine=False, effects=()):
         """Compose one ordered revision across Python, JIT, native and graph resources."""
         if engine and (bundle or self.recapture):
             raise ValueError("scheduler cannot own device resources")
         levels = list(self.levels)
         links = []
+        if effects:
+            if any(path.startswith("engine.") or kind in ("container", "unresolved") for path, kind, _ in effects):
+                links.append("unsupported_trial_state")
+            else:
+                links.append("check_trial_state")
         if bundle:
             levels = ["L0"]
             if any(m["views"] for m in bundle.get("private_methods", {}).values()):

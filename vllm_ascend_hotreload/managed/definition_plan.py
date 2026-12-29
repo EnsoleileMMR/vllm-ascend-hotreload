@@ -236,10 +236,13 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         site = definition_site(paths, snapshot.id, pin)
     except ValueError as exc:
         raise NeedsRebuild(snapshot, [{"code": "INVALID_SCOPE", "reason": str(exc)}]) from exc
+    from .trial_effects import trial_effects
+    effects = await asyncio.to_thread(trial_effects, snapshot, members)
     payload = "\n".join([
         "from vllm_ascend_hotreload.managed.source import method_factory",
         f"__rsi_snapshot__ = {snapshot.id!r}",
         f"__rsi_bindings__ = {tuple(bindings)!r}",
+        *([f"__rsi_trial_state__ = {effects!r}"] if effects else []),
         *([f"__rsi_bundle__ = {bundle!r}"] if bundle else []),
         "__rsi_methods__ = (", *methods, ")",
         "def replace(original, *args, **kwargs):",
@@ -256,6 +259,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
               "strategy": "swap_definition", "definitions": members, "excluded_files": 0,
               "validation": "unchanged_baseline"}
+    if effects:
+        source["trial_state"] = [dict(receiver=r, kind=k, field=p) for r, k, p in effects]
     if automatic:
         source["auto_resolve"] = True
     if owner != "worker":

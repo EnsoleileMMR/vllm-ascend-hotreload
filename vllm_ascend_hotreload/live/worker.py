@@ -82,6 +82,7 @@ class Participant:
         self.layers = []
         self.commit_tx = None
         self._jit_standby = {}
+        self.trial_buffers = None
         self.managed = bool(os.getenv("ASCEND_HOTRELOAD_SESSION"))
         self.tx = self.pending = self.before = self.plan = None
         self.stage = "clean"
@@ -161,7 +162,7 @@ class Participant:
             raise ValueError("call owner missing, shared or replaced")
         return expected
 
-    def _classify(self, spec, *, resolved=None):
+    def _classify(self, spec, *, resolved=None, trial=None):
         from vllm_ascend_hotreload.triton_live import active_variants, in_model as model_kernel
         site, kind, variant = spec["site"], spec["kind"], spec["variant"]
         signed = packages.signed(variant)
@@ -174,8 +175,11 @@ class Participant:
             targets = tuple(spec["targets"])
             if site.startswith("definitions."):
                 from .discovery import resolve_signed
-                bundle = {}
-                live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets, bundle=bundle)
+                bundle, effects = {}, []
+                live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets,
+                                      bundle=bundle, effects=effects)
+                if trial is not None:
+                    trial.update(sites=live, recipe=bundle, effects=effects)
                 if resolved is not None:
                     resolved.update(live)
                 scopes = [entry.in_model for entry in live.values()]
@@ -213,7 +217,7 @@ class Participant:
         result = classify(kind, site, variant, in_model=in_model, graphs=self.graphs.plan,
                           compiled=self.compiled, dispatched=dispatched)
         if targets:
-            result = (result.definitions(targets, live, bundle) if site.startswith("definitions.")
+            result = (result.definitions(targets, live, bundle, effects=effects) if site.startswith("definitions.")
                       else replace(result, targets=targets))
             if result.capture_targets:
                 owners = self.graphs.inventory.capture_owners(live[key].owner for key in result.capture_targets)
@@ -474,6 +478,9 @@ class Participant:
                 torch.npu.synchronize()
             return {**self.status(), "synced": self.stage == "built"}
         torch.npu.synchronize()
+        if action == "trial_buffers" and self.managed:
+            from .trial_buffers import handle
+            return handle(self, data)
         if action in ("explore-start", "explore-close"):
             from ..verifier.full.explore import worker_phase
             return worker_phase(self, action, data)

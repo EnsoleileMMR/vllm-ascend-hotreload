@@ -39,11 +39,12 @@ class SchedulerOwner(Participant):
 
         targets = tuple(spec["targets"])
         grant = packages.approved.resolve("python", spec["site"], spec["variant"])
-        live = resolve_signed(grant, self, targets, owner_lookup=lookup)
+        effects = []
+        live = resolve_signed(grant, self, targets, owner_lookup=lookup, effects=effects)
         if resolved is not None:
             resolved.update(live)
         plan = classify("python", spec["site"], spec["variant"], in_model=False, graphs=False)
-        return plan.definitions(targets, live, engine=True)
+        return plan.definitions(targets, live, engine=True, effects=effects)
 
 
 def run(core, state, payload, drained):

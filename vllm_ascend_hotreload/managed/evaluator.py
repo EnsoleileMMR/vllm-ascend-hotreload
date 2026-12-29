@@ -117,6 +117,16 @@ async def measure(c, repeats, *, tokens=16, workload=None):
     replicas = {}
     try:
         for i in range(repeats + 1):
+            if i and getattr(c, "_trial_buffers", None) is not None:
+                # Restore between complete requests, outside the timed stream.
+                from ..live import trial_state
+                from ..live.transaction import Uncertain
+                try:
+                    await pause(c)
+                    await trial_state.reset(c, "benchmark_sample")
+                    await resume(c)
+                except Exception as exc:
+                    raise Uncertain("benchmark state reset failed") from exc
             if workload:
                 task = _group_stream(c, tokens, workload)
             else:

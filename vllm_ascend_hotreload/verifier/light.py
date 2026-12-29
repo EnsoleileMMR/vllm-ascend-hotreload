@@ -109,6 +109,17 @@ class Run:
             raise ValueError("LIGHT verification budget exceeded")
 
     async def infer(self, waves, phase):
+        if getattr(self.c, "_trial_buffers", None) is None:
+            return await self._infer(waves, phase)
+        # A wave can run alone on a partial cache hit, or be replayed with
+        # other waves after rollback. Always start it from the same bytes.
+        result = []
+        for wave in waves:
+            await tx.trial_state.reset(self.c, "light_" + phase)
+            result.extend(await self._infer((wave,), phase))
+        return tuple(result)
+
+    async def _infer(self, waves, phase):
         tick = time.perf_counter_ns()
         progress.mark(self.c, "verify_" + phase)
         recovery_side = self.undo or phase == "recovery"
