@@ -302,6 +302,142 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("by_phase", quick.compact(default)["coverage"])
             self.aliases_are(3)
 
+    async def test_diff_trial_binds_original_lines_and_retires_before_unwrapped_measurements(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        from vllm_ascend_hotreload.managed.planner import digest
+        service = self.deploy("diff")
+        # The empty line and comment disappear in the signed ast.unparse source.
+        self.file.write_bytes(BEFORE.replace(
+            b"        return torch", b"\n        # short circuit\n        if self.training and self.training:\n"
+            b"            return torch.tensor([1.0, 2.0, 3.0]).clone()\n        return torch"))
+        batch = dict(prompts=[[1]], max_tokens=1)
+        plan = await service.handle(dict(action="plan", worktree=str(self.repo), auto_resolve=True, workload=batch))
+        self.assertEqual(plan["code"], "PLANNED", str(plan)[:500])
+        request = dict(action="trial", request_id="coverage", coverage="diff", plan_id=plan["plan_id"])
+        observed = []
+
+        async def stream(c, tokens, workload):
+            for f in self.aliases:
+                observed.append(any(k.startswith("_ascend_hr_hit_") for k in f.__globals__))
+                with patch.object(f.__self__, "training", False):
+                    f()
+            return [[[1]]], {}
+
+        with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+            result = await service.handle(request)
+        self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:700])
+        report = quick.compact(result)["coverage"]["diff"]
+        self.assertEqual(report["status"], "COMPLETE", report)
+        rhs = next(p for p in report["points"] if p["path"].endswith(".values[1]"))
+        self.assertEqual((rhs["span"][0], rhs["canary"]["start"], rhs["workload"]["start"]), (6, 2, 0))
+        self.assertEqual(rhs["status"], "MISS")
+        self.assertEqual(observed, [False] * 2 + [True] * 2 + [False] * 4)
+        self.assertEqual(quick.compact(await service.handle(request))["coverage"]["diff"], report)
+        for module in self.modules:
+            self.assertFalse(any(k.startswith("_ascend_hr_hit_") for k in vars(module)))
+        for key, value in (("variant", "wrong"), ("rows", []), ("maps", {})):
+            damaged = deepcopy(result)
+            damaged["evidence"]["diff_coverage"][key] = value
+            self.assertEqual(quick.compact(damaged)["coverage"]["diff"], {"status": "UNKNOWN"})
+        for kind in ("reordered", "decreasing", "different_schema", "missing_rank", "lost_edit", "duplicate_edit"):
+            damaged = deepcopy(result)
+            raw = damaged["evidence"]["diff_coverage"]
+            symbol = next(iter(raw["maps"]))
+            if kind == "reordered":
+                raw["rows"].reverse()
+            elif kind == "decreasing":
+                raw["rows"][0]["counts"][symbol][1][0] += 100
+            elif kind == "different_schema":
+                raw["maps"][symbol]["points"][0]["span"][0] += 1
+            elif kind in ("lost_edit", "duplicate_edit"):
+                # An internally consistent transport digest cannot replace the independent inventory.
+                point = next(p for p in raw["maps"][symbol]["points"] if p["role"] == "change")
+                if kind == "lost_edit":
+                    point.pop("edits")
+                    point["role"] = "context"
+                else:
+                    point["edits"].append(point["edits"][0])
+                raw["map_id"] = digest(raw["maps"])
+            else:
+                raw["rows"].pop()
+            self.assertEqual(quick.compact(damaged)["coverage"]["diff"], {"status": "UNKNOWN"})
+        self.aliases_are(3)
+
+    async def test_diff_successor_compares_with_active_parent_instead_of_launch_tree(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        service = self.deploy("successor")
+        msg = dict(auto_resolve=True, worktree=str(self.repo))
+        body = BEFORE.replace(b"return torch", b"x = 0\n        return torch")
+        self.file.write_bytes(body)
+        first = await service.handle(dict(msg, action="trial", request_id="initial"))
+        self.assertEqual(first["code"], "TRIAL_RESTORED", str(first)[:600])
+        keep = await service.handle(dict(action="apply", trial_id="initial", request_id="keep"))
+        self.assertEqual(keep["code"], "COMMITTED")
+        self.file.write_bytes(body.replace(b"3.0])", b"3.0]).clone()"))
+
+        async def stream(c, tokens, workload):
+            for alias in self.aliases:
+                alias()
+            return [[[1]]], {}
+
+        with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+            res = await service.handle(dict(msg, action="trial", request_id="next", coverage="diff",
+                                            workload=dict(prompts=[[1, 2]], max_tokens=1)))
+        self.assertEqual(res["code"], "TRIAL_RESTORED", str(res)[:600])
+        report = quick.compact(res)["coverage"]["diff"]
+        self.assertEqual(report["status"], "COMPLETE", report)
+        self.assertEqual([(p["path"], p["status"]) for p in report["points"]], [("body[1]", "HIT")])
+        undo = await service.handle(dict(action="rollback", request_id="undo"))
+        self.assertEqual(undo["code"], "ROLLED_BACK")
+        self.aliases_are(3)
+
+    async def test_diff_trial_reconciles_each_region_against_the_installed_parent(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        service = self.deploy("regions")
+        msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo))
+        parent = BEFORE.replace(
+            b"        return torch", b"        if self.training and (self.training or bool(self.training)):\n"
+            b"            return torch.tensor([1.0, 2.0, 3.0])\n        return torch")
+        self.file.write_bytes(parent)
+        trial = await service.handle(dict(msg, request_id="parent"))
+        self.assertEqual(trial["code"], "TRIAL_RESTORED")
+        keep = await service.handle(dict(action="apply", trial_id="parent", request_id="keep"))
+        self.assertEqual(keep["code"], "COMMITTED")
+        base = parent.replace(b"3.0])\n    def", b"3.0]).clone()\n    def")
+
+        async def stream(c, tokens, workload):
+            for alias in self.aliases:
+                with patch.object(alias.__self__, "training", training):
+                    alias()
+            return [[[1]]], {}
+
+        async def run(name, source):
+            self.file.write_bytes(source)
+            with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+                result = await service.handle(dict(msg, request_id=name, coverage="diff",
+                                                   workload=dict(prompts=[[1]], max_tokens=1)))
+            self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:500])
+            return quick.compact(result)["coverage"]["diff"]
+
+        for training in (True, False):
+            report = await run("combined-" + str(int(training)), base.replace(b" or bool", b" and bool"))
+            self.assertEqual(report["status"], "COMPLETE", report)
+            inner, ret = [p for p in report["points"] if p["role"] == "change"]
+            self.assertEqual(inner["edits"], ["body[0].test.values[1].op"])
+            self.assertEqual(inner["precision"], "condition")
+            self.assertEqual(inner["canary"]["start"], 2)
+            self.assertEqual(inner["workload"]["start"], 2 if training else 0)
+            self.assertEqual(inner["status"], "HIT" if training else "MISS")
+            self.assertEqual(ret["precision"], "statement")
+            self.assertEqual(ret["status"], "MISS" if training else "HIT")
+        report = await run("ambiguous", base.replace(b"self.training and", b"self.training and self.training and"))
+        self.assertEqual(report["status"], "PARTIAL", report)
+        self.assertIn("AMBIGUOUS_MOVE_OR_REPEAT", [o["reason"] for o in report["omitted"]])
+        self.assertEqual([p["path"] for p in report["points"] if p["role"] == "change"], ["body[1]"])
+        undo = await service.handle(dict(action="rollback", request_id="undo"))
+        self.assertEqual(undo["code"], "ROLLED_BACK")
+        self.aliases_are(3)
+
     async def test_coverage_requires_a_frozen_workload_and_supported_mode(self):
         service = self.deploy("invalid")
         self.file.write_bytes(EQUAL)

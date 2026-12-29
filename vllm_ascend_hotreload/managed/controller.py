@@ -225,6 +225,7 @@ class Controller:
             raise Rejected("INVALID_BENCHMARK", "use between 3 and 15 samples per trial phase")
         plan = None
         source = None
+        frozen, parent = None, {}
         policy = getattr(self, "restart", {})
         approved = policy.get("mode") in ("approved_cold_target", "cold_directory")
         ref = msg.get("logprob_ref")
@@ -300,6 +301,11 @@ class Controller:
                     raise Rejected("INVALID_SCOPE", "a cold target requires a complete worktree")
                 if approved or msg.get("restart_equivalent") or msg.get("auto_resolve"):
                     from .definition_plan import resolve
+                    if msg.get("coverage") == "diff" and self.workspace is not None:
+                        from .restart import freeze
+                        frozen = await asyncio.to_thread(freeze, self.workspace, msg["worktree"],
+                                                         complete=bool(msg.get("auto_resolve")))
+                        options["frozen"] = frozen
                     if approved:
                         options["approval"] = policy
                     if state.get("rollback_target"):
@@ -497,6 +503,9 @@ class Controller:
             from ..live.coverage import checked
             engine = reply.get("engine", reply)
             engine["phase_coverage"] = checked(engine, plan.as_dict())
+            if body["coverage"] == "diff":
+                from ..live.diff_coverage import locate
+                engine["diff_coverage"] = await asyncio.to_thread(locate, engine, source, frozen, parent.get("source"))
         result = {"code": code, "request_id": rid, "base_revision": expected,
                   "revision": reply.get("epoch"), "evidence": reply}
         if "decision" in intent:

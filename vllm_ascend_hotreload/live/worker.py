@@ -102,7 +102,10 @@ class Participant:
                 lineage.append(patch.digest)
             if a is not None:
                 lineage.append(a.digest)
-        return dict(epoch=self.epoch, stage=self.stage, lineage=lineage, role=self.role, pid=os.getpid(),
+        extra = {}
+        if isinstance(a, Definitions) and a.diff:
+            extra["point_counts"] = {k: p.counts[:] for k, p in a.diff.items()}
+        return dict(**extra, epoch=self.epoch, stage=self.stage, lineage=lineage, role=self.role, pid=os.getpid(),
                     receivers=[m.site for m in a.members] if isinstance(a, Definitions) else [],
                     active=None if a is None else {"site": a.site, "variant": a.variant,
                                                    "digest": a.digest, "stats": a.stats()})
@@ -234,9 +237,9 @@ class Participant:
             raise ValueError("Worker RSS too high for a new trial")
         return result
 
-    def _candidate(self, plan, resolved=None):
+    def _candidate(self, plan, resolved=None, *, diff_coverage=False):
         if plan.targets:
-            patch = packages.build_family(plan, resolved or discover(self.runner),
+            patch = packages.build_family(plan, resolved or discover(self.runner), diff_coverage=diff_coverage,
                                           prior=self.active.joint if isinstance(self.active, Definitions) else None,
                                           standby=self._jit_standby if self.managed else None,
                                           roots=(self.worker, self.runner) if self.role == "worker" else ())
@@ -376,14 +379,17 @@ class Participant:
                     raise ValueError("wrong rollback target")
             else:
                 plan = self._classify(data["spec"], resolved=resolved)
-            patch = None if undo else self._candidate(plan, resolved)
+            patch = None if undo else self._candidate(plan, resolved, diff_coverage=data.get("diff_coverage", False))
             self.plan, self.before, self.pending = plan, self.active, patch
             self.tx, self.stage = data["tx"], "prepared"
             self.old_capture_hits = self.capture_hits
             self.old_recordings = self.recordings
             previous = self.layers[-1][0] if self.layers else None
             next_active = previous if undo else patch
-            return {"digest": next_active.digest if next_active else "base", "plan": plan.to_dict()}
+            response = {"digest": next_active.digest if next_active else "base", "plan": plan.to_dict()}
+            if isinstance(patch, Definitions) and patch.diff:
+                response["point_maps"] = {k: p.schema for k, p in patch.diff.items()}
+            return response
         if action == "abort" and self.tx is None:
             return self.status()
         if self.tx is None or data["tx"] != self.tx:

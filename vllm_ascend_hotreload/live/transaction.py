@@ -558,6 +558,8 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         if any(row["lineage"] != program.code_stack for row in initial["engine"]):
             raise Uncertain("scheduler publication lineage mismatch")
     definitions = spec["site"].startswith("definitions.")
+    if work and work.coverage == "diff" and definitions and not undo:
+        data["diff_coverage"] = True
     approval = None
     if definitions and not undo and owner == "worker":
         from ..managed.restart_reference import expected as cold_target
@@ -673,6 +675,9 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         if mid is not None:
             from .coverage import collect
             out["phase_coverage"] = collect(out, spec, built, mid, snapshot)
+            if work.coverage == "diff":
+                from .diff_coverage import collect_points
+                out["diff_coverage"] = collect_points(out["phase_coverage"], prepared, built, mid, snapshot)
         for role in dispatch:
             _check_execution(initial[role], built[role], snapshot[role], plans[role], role == "engine", undo)
         if not undo and definitions:

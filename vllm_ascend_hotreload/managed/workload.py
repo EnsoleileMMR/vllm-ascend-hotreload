@@ -105,6 +105,8 @@ class Probe:
         self.coverage = coverage
         if coverage:
             out["phase_coverage"] = {"status": "NOT_RUN"}
+            if coverage == "diff":
+                out["diff_coverage"] = {"status": "NOT_RUN"}
         self.spec = spec
         self.expected = expected
         self.checks = out["workload"] = {"id": digest(spec)}
