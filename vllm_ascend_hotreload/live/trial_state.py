@@ -41,7 +41,7 @@ async def begin(c, spec, out):
     if spec.get("kind") != "python" or not spec.get("site", "").startswith("definitions."):
         return
     if "unsupported_trial_state" in actions:
-        raise Refused("no trial checkpoint for scheduler state or mutable containers")
+        raise Refused("no trial checkpoint for scheduler state, mutable containers or unresolved writes")
     if not {"checkpoint_cpu_mirrors", "check_trial_state"}.intersection(actions):
         return
     if (c.tp != 1 or getattr(c, "group", None) or getattr(c, "pair_probe", None)

@@ -75,6 +75,8 @@ def _resolve(root, path, kind):
 
 def _targets(root, sites, recipe, effects):
     from .mirrors import inspect
+    require(not any(kind == "process_rng" for _, kind, _ in effects), "changed process-wide random draw")
+    covered = set()
     for path, owner, spec, _, _ in inspect(recipe, sites):
         require(path == "runner" and owner is root, "private CPU mirror belongs to another runner")
         tensor = Slot.bind(root, spec["tensor"])
@@ -85,10 +87,14 @@ def _targets(root, sites, recipe, effects):
             other = tensor.name[:-4] + "_np"
             if other.split(".")[-1] in fields(tensor.owners[-1]):
                 name = other
+        # The same signed slot can also be reached by a changed local input
+        # in the caller. Keep the private row and its double budget charge.
+        covered.add(("array", tensor.name))
+        if name:
+            covered.add(("array", name))
         yield Buffer(Slot.bind(root, name) if name else None, tensor, private=True)
 
     for receiver, kind, field in effects:
-        require(kind != "process_rng", "changed process-wide random draw")
         site = sites[receiver]
         path = receiver.rpartition(".")[0]
         require(not site.in_model and (path == "runner" or path.startswith("runner.")),
@@ -96,33 +102,64 @@ def _targets(root, sites, recipe, effects):
         prefix = path.partition(".")[2]
         owner = Slot.bind(root, prefix).value if prefix else root
         require(owner is site.owner, "changed state owner")
-        yield _resolve(root, prefix + "." + field if prefix else field, kind)
+        name = prefix + "." + field if prefix else field
+        if (kind, name) not in covered:
+            covered.add((kind, name))
+            yield _resolve(root, name, kind)
 
 
-def _aliases(buffers):
+def _visible(items):
+    """Follow only ordinary built-in containers. Never run a custom iterator."""
+    stack, seen, budget = [iter(items)], set(), 16384
+    while stack:
+        try:
+            item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        budget -= 1
+        require(budget >= 0, "trial alias scan exceeded its budget")
+        if type(item) in (dict, list, tuple, set, frozenset, memoryview):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            if type(item) is dict:
+                stack.append(iter(item.values()))
+                stack.append(iter(item.keys()))
+            elif type(item) is memoryview:
+                stack.append(iter((item.obj,)))
+            else:
+                stack.append(iter(item))
+        else:
+            yield item
+
+
+def _aliases(rows, buffers):
     """Reject extra aliases in the trusted owner chain. This is not a heap scan."""
     import numpy as np
     import torch
 
-    known, owners = set(), {}
-    for row in buffers:
-        for slot in (row.tensor, row.array):
+    known, owners, empty = set(), {}, set()
+    for row in rows:
+        if isinstance(row, _Empty):
+            empty.update((id(row.original), id(row.shadow)))
+        for slot in ((row.slot,) if isinstance(row, _Empty) else (row.tensor, row.array)):
             if not slot:
                 continue
             known.add((id(slot.owners[-1]), slot.name.split(".")[-1]))
             owners.update((id(o), o) for o in slot.owners)
-    for identity, owner in owners.items():
-        for name, item in fields(owner).items():
-            if (identity, name) in known:
-                continue
-            if type(item) is np.ndarray:
-                require(not any(np.may_share_memory(item, r.data) for r in buffers), "unexpected array alias")
-            elif (type(item) is torch.Tensor and item.device.type == "cpu" and item.layout == torch.strided
-                  and item.numel()):
-                storage = item.untyped_storage()
-                p, n = storage.data_ptr(), storage.nbytes()
-                require(not any(r.identity[0] < p + n and p < r.identity[0] + r.data.nbytes for r in buffers),
-                        "unexpected tensor alias")
+    extra = (item for identity, owner in owners.items() for name, item in fields(owner).items()
+             if (identity, name) not in known)
+    for item in _visible(extra):
+        require(id(item) not in empty, "unexpected empty tensor alias")
+        if type(item) is np.ndarray:
+            require(not any(np.may_share_memory(item, r.data) for r in buffers), "unexpected array alias")
+        elif (type(item) is torch.Tensor and item.device.type == "cpu" and item.layout == torch.strided
+              and item.numel()):
+            storage = item.untyped_storage()
+            p, n = storage.data_ptr(), storage.nbytes()
+            require(not any(r.identity[0] < p + n and p < r.identity[0] + r.data.nbytes for r in buffers),
+                    "unexpected tensor alias")
 
 
 class Checkpoint:
@@ -152,7 +189,7 @@ class Checkpoint:
         _profile(self.root)
         for row in self.rows:
             row.check()
-        _aliases(self.buffers)
+        _aliases(self.rows, self.buffers)
 
 
 def handle(participant, data):

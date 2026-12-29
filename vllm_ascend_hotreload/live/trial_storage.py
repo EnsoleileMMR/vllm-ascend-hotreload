@@ -1,4 +1,4 @@
-"""Trial-local storage for CPU integer scratch space on an isolated eager worker."""
+"""Trial-local storage for CPU integer vectors and NumPy flags on an isolated eager worker."""
 from dataclasses import dataclass
 import hashlib
 
@@ -52,9 +52,9 @@ def metadata(tensor):
 def _array(a):
     import numpy as np
 
-    require(type(a) is np.ndarray and a.ndim == 1 and a.dtype in (np.dtype(np.int32), np.dtype(np.int64))
+    require(type(a) is np.ndarray and a.ndim == 1 and a.dtype in (np.dtype(np.int32), np.dtype(np.int64), np.dtype(bool))
             and a.flags.writeable and a.flags.c_contiguous and a.flags.aligned and 0 < a.nbytes <= LIMIT,
-            "trial state requires a writable contiguous CPU integer vector")
+            "trial state requires a writable contiguous CPU integer or boolean vector")
     return a.ctypes.data, a.nbytes, a.dtype, a.strides
 
 
@@ -121,12 +121,16 @@ class Buffer:
         import numpy as np
 
         self.check()
-        changed = not np.array_equal(self.saved, self.data)
-        np.copyto(self.data, self.saved, casting="no")
+        # Compare bytes: e.g. two different nonzero bytes are both True in NumPy.
+        current, prior = self.data.view(np.uint8), self.saved.view(np.uint8)
+        changed = not np.array_equal(prior, current)
+        if changed:
+            np.copyto(current, prior, casting="no")
         if finish and self.shadow is not None:
             self.tensor.replace(self.original)
         self.check()
         require(not finish or not self.tensor or self.tensor.value is self.original, "original owner not restored")
-        require(np.array_equal(self.saved, self.data), "trial state restore failed")
-        return {"field": self.name, "changed": changed, "post": _hash(self.data),
+        post = _hash(self.data)
+        require(post == self.digest, "trial state restore failed")
+        return {"field": self.name, "changed": changed, "post": post,
                 "version": metadata(self.original)[-1] if self.tensor else None}

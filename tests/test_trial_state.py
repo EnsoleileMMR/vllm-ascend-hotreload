@@ -77,6 +77,46 @@ class Effects(unittest.TestCase):
         code = "self.x[i] = 1\ny = np.random.randint(0, 10)\n"
         self.assertEqual(self.effects(code + "return 2 * y", code + "return y + y"), [])
 
+    def test_upstream_value_selects_only_affected_fields(self):
+        code = ("n = params.logprobs\nif n is None:\n    n = 0\nelif n == -1:\n    n = self.vocab_size\n"
+                "k = self.vocab_size\nself.num_logprobs[i] = n\nself.top_k.np[i] = k")
+        value = code.replace("n = self.vocab_size", "n = self.vocab_size - 1")
+        both = value.replace("k = self.vocab_size", "k = self.vocab_size - 1")
+        self.assertEqual(self.effects(code, value), [("runner.step", "array", "num_logprobs")])
+        self.assertEqual(self.effects(code, both), [("runner.step", "array", name)
+                                                   for name in ("num_logprobs", "top_k.np")])
+
+    def test_inputs_reach_indices_guards_and_early_exits(self):
+        for write in ("self.x[j] = 0", "if j:\n    self.x[i] = 0",
+                      "if j:\n    return\nself.x[i] = 0", "np.add(j, 1, out=self.x)",
+                      "self.x[i] = j", "np.copyto(self.x, j)"):
+            with self.subTest(write=write):
+                code = "n: int = i\nj = 1\nif flag:\n    j += n\n" + write
+                self.assertEqual(self.effects(code, code.replace("int = i", "int = i + 1")),
+                                 [("runner.step", "array", "x")])
+
+    def test_literal_guards_dead_values_and_unrelated_edits(self):
+        write = "self.x[i] = n"
+        self.assertEqual(self.effects(write, "if True:\n    " + write), [])
+        self.assertEqual(self.effects(write, "if False:\n    self.y[i] = 9\nelse:\n    " + write), [])
+        for code in ("n = unused\nn = i\n", "unused = 0\n", "n = unused\nif i:\n    n = 0\nelse:\n    n = 1\n"):
+            self.assertEqual(self.effects(code + write, code.replace("unused", "other") + write), [])
+        self.assertEqual(self.effects(write + "\nn = 2", write + "\nn = 3"), [])
+
+    def test_dynamic_and_indirect_mutations_require_a_known_target(self):
+        for stmt in ("getattr(self, key)[i] = 0", "write(self.ids, i, 0)", "self.ids = other",
+                     "self.ids.resize_(n)", "setattr(self, key, value)"):
+            with self.subTest(stmt=stmt):
+                effects = self.effects(stmt, "if i:\n    " + stmt)
+                self.assertEqual([kind for _, kind, _ in effects], ["unresolved"])
+                self.assertEqual(self.effects(stmt, stmt), [])
+        for expr in ("getattr(self, 'ids')", "buf"):
+            initial = "view = self.ids\nbuf = view\n"
+            stmt = expr + "[i] = 0"
+            self.assertEqual(self.effects(initial + stmt, initial + "if i:\n    " + stmt),
+                             [("runner.step", "array", "ids")])
+        self.assertEqual(self.effects("n = 1\nhelper(self.x, n)", "n = 2\nhelper(self.x, n)"), [])
+
 
 class Storage(unittest.TestCase):
     def setUp(self):
@@ -121,6 +161,28 @@ class Storage(unittest.TestCase):
         self.owner.inner.ids = self.owner.inner.ids.copy()
         with self.assertRaisesRegex(ValueError, "disagree"):
             self.buffer()
+
+    def test_unchanged_bytes_skip_copy_but_still_verify(self):
+        buf = self.buffer()
+        saved = buf.capture()
+        buf.begin()
+        with patch.object(np, "copyto") as copy:
+            self.assertEqual(buf.restore(False)["post"], saved["saved"])
+            copy.assert_not_called()
+            self.owner.inner.ids[0] += 1
+            with self.assertRaisesRegex(ValueError, "restore failed"):
+                buf.restore(False)
+            copy.assert_called_once()
+        buf.restore(True)
+
+    def test_numpy_flags_are_restored_byte_for_byte(self):
+        owner = NS(flags=np.array([False, True], dtype=bool))
+        buf = Buffer(Slot.bind(owner, "flags"), None)
+        before = buf.capture()
+        self.assertEqual(before["bytes"], 2)
+        owner.flags.view(np.uint8)[1] = 3
+        self.assertTrue(buf.restore(True)["changed"])
+        self.assertEqual(owner.flags.view(np.uint8).tolist(), [0, 1])
 
 
 def make_worker(*effects):
@@ -169,15 +231,68 @@ class Receiver(unittest.TestCase):
             method = dict(callers=["State.step"], receivers=["runner._inside"],
                           views=[dict(tensor="req_states.ids_cpu", array=None)])
             trial.update(sites={"runner.step": NS(owner=worker.runner, in_model=False)},
-                         recipe=dict(private_methods={"State._inside": method}), effects=[])
+                         recipe=dict(private_methods={"State._inside": method}),
+                         effects=[("runner.step", "array", "req_states.ids_np")])
             return NS(recapture=False, levels=("L0",))
 
         worker._classify = classify
-        self.assertEqual(capture(worker)["fields"][0]["bytes"], 12)
+        # The mirror and the direct write cover the same two slots. Charge
+        # exactly 12 trial bytes and 12 prepare bytes, not 12 or 36.
+        with patch.object(trial_buffers, "LIMIT", 23):
+            self.assertIn("oversized", capture(worker)["refused"])
+        self.assertIsNone(worker.trial_buffers)
+        self.assertIs(worker.runner.req_states.ids_cpu, t)
+        with patch.object(trial_buffers, "LIMIT", 24):
+            fields = capture(worker)["fields"]
+        self.assertEqual(len(fields), 1)
+        self.assertEqual(fields[0]["bytes"], 12)
+        self.assertTrue(fields[0]["also_captured_at_prepare"])
         worker.runner.req_states.ids_np[1] = 42
         self.assertTrue(finish(worker)["fields"][0]["changed"])
         self.assertIs(worker.runner.req_states.ids_cpu, t)
         self.assertEqual(t.tolist(), [0, 1, 2])
+
+    def test_mixed_unsafe_field_refuses_before_activation(self):
+        w = make_worker(("array", "ids"), ("array", "top_k.np"))
+        t = w.runner.ids = torch.arange(3, dtype=torch.int32)
+        w.runner.top_k = NS(np=np.ones(3, np.int32))
+        self.assertIn("staging", capture(w)["refused"])
+        self.assertIs(w.runner.ids, t)
+        self.assertIsNone(w.trial_buffers)
+        w = make_worker(("array", "seeds.np"), ("process_rng", "np.random.randint"))
+        self.assertIn("random", capture(w)["refused"])
+
+    def test_distinct_paths_cannot_claim_the_same_storage(self):
+        w = make_worker(("array", "ids"), ("array", "other"))
+        t = w.runner.ids = torch.arange(4, dtype=torch.int32)
+        w.runner.other = t.detach()
+        self.assertIn("overlapping", capture(w)["refused"])
+        self.assertIs(w.runner.ids, t)
+        self.assertIsNone(w.trial_buffers)
+
+    def test_alias_through_containers_and_cycles(self):
+        w = make_worker(("array", "ids"))
+        extra = w.runner.extra = []
+        extra.append(extra)
+        extra.append({"refs": (memoryview(w.runner.ids),)})
+        self.assertIn("alias", capture(w)["refused"])
+        extra.pop()
+        self.assertIn("fields", capture(w))
+        extra.append([w.runner.ids[1:]])
+        with self.assertRaisesRegex(ValueError, "alias"):
+            finish(w)
+        self.assertIsNotNone(w.trial_buffers)
+        w = make_worker(("zero", "tokens"))
+        t = w.runner.tokens = torch.empty(0, dtype=torch.int32)
+        w.runner.extra = [t]
+        self.assertIn("alias", capture(w)["refused"])
+        self.assertIs(w.runner.tokens, t)
+
+    def test_alias_budget_is_a_refusal_not_an_incomplete_check(self):
+        w = make_worker(("array", "ids"))
+        w.runner.extra = [None] * 20000
+        self.assertIn("budget", capture(w)["refused"])
+        self.assertIsNone(w.trial_buffers)
 
     def test_stale_and_duplicate_messages(self):
         w = make_worker(("array", "ids"))
@@ -252,7 +367,9 @@ class Controller(unittest.IsolatedAsyncioTestCase):
         self.rpc.side_effect = None
         previous = self.out["trial_buffers"]["events"][0]
         for fault in [dict(token="old"), dict(seq=0), dict(pid=previous["pid"] + 1),
-                      dict(fields=[]), dict(released=False)]:
+                      dict(fields=[]), dict(released=False), dict(stage="abort_final"),
+                      dict(fields=[dict(field="ids", post="bad", version=None)]),
+                      dict(fields=[dict(field="ids", post=previous["fields"][0]["saved"], version=1)])]:
             reply = dict(previous, fields=[dict(field="ids", post=previous["fields"][0]["saved"], version=None)],
                          stage="final", seq=len(self.out["trial_buffers"]["events"]), released=True)
             reply.update(fault)

@@ -23,7 +23,7 @@ class Plan:
         levels = list(self.levels)
         links = []
         if effects:
-            if any(path.startswith("engine.") or kind == "container" for path, kind, _ in effects):
+            if any(path.startswith("engine.") or kind in ("container", "unresolved") for path, kind, _ in effects):
                 links.append("unsupported_trial_state")
             else:
                 links.append("check_trial_state")
