@@ -15,6 +15,8 @@ from tests import test_live_transaction as fixture
 from tests.test_restart_equivalence import git, NAME, PATH
 from tests.test_restart_reference import NATIVE, PROFILE
 from vllm_ascend_hotreload.live import sites
+# Import before the fixture patches sys.modules so mock targets survive test teardown.
+from vllm_ascend_hotreload.managed import evaluator, quick, workload
 from vllm_ascend_hotreload.managed import restart_reference as ref
 from vllm_ascend_hotreload.managed.controller import Controller
 from vllm_ascend_hotreload.managed.endpoint import ManagedEndpoint
@@ -262,7 +264,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ref.verified(damaged, kept["plan"], "apply"))
 
     async def test_trial_coverage_splits_real_signed_entry_counters(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         service = self.deploy("phases")
         self.file.write_bytes(EQUAL)
         msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo),
@@ -303,7 +304,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             self.aliases_are(3)
 
     async def test_diff_trial_binds_original_lines_and_retires_before_unwrapped_measurements(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         from vllm_ascend_hotreload.managed.planner import digest
         service = self.deploy("diff")
         # The empty line and comment disappear in the signed ast.unparse source.
@@ -364,7 +364,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         self.aliases_are(3)
 
     async def test_diff_successor_compares_with_active_parent_instead_of_launch_tree(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         service = self.deploy("successor")
         msg = dict(auto_resolve=True, worktree=str(self.repo))
         body = BEFORE.replace(b"return torch", b"x = 0\n        return torch")
@@ -392,7 +391,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         self.aliases_are(3)
 
     async def test_diff_trial_reconciles_each_region_against_the_installed_parent(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         service = self.deploy("regions")
         msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo))
         parent = BEFORE.replace(
