@@ -13,7 +13,7 @@ from ..live.transaction import Refused, Uncertain
 
 _READS = frozenset(("status", "sites", "source_targets", "plan", "kv_format", "boot_status"))
 _WORKER_ACTIONS = _READS | {"trial_buffers", "probe", "scores", "boot_targets", "prepare", "install", "rebuild",
-                           "seal", "commit", "abort"}
+                            "seal", "collect", "recover_close", "commit", "abort", "retire"}
 _SCHEDULER_ACTIONS = frozenset(("status", "end_verification", "plan", "reset_metrics", "source_inventory",
                                 "source_phase"))
 

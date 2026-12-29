@@ -13,6 +13,7 @@ class Plan:
     recapture: bool
     targets: tuple[str, ...] = ()
     capture_targets: tuple[str, ...] = ()
+    decode_layers: int = 0
     capture_owners: tuple[str, ...] = ()
 
     def definitions(self, targets, live, bundle=None, *, engine=False, effects=()):
@@ -54,6 +55,8 @@ class Plan:
 
     def to_dict(self):
         result = asdict(self)
+        if not self.decode_layers:
+            result.pop("decode_layers")
         if self.capture_owners:
             result["capture_owners"] = list(self.capture_owners)
         else:

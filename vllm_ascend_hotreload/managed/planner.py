@@ -31,7 +31,7 @@ class Plan:
     id: str
 
     @classmethod
-    def create(cls, frontend, spec, runtime, cap, source=None, logprob_ref=None, workload=None):
+    def inputs(cls, frontend, spec, runtime, cap, source=None, logprob_ref=None, workload=None):
         limit = level(cap)
         if not runtime.get("levels"):
             raise Rejected("UNKNOWN_DEPENDENCIES", "no verified execution levels")
@@ -84,6 +84,22 @@ class Plan:
             if runtime.get("scope") == "frontend_group" or runtime.get("pair"):
                 raise Rejected("UNSUPPORTED", "a custom batch requires a local engine verification endpoint")
             value["workload"] = workload
+        return value
+
+    @classmethod
+    def create(cls, frontend, spec, runtime, cap, source=None, logprob_ref=None, workload=None):
+        value = cls.inputs(frontend, spec, runtime, cap, source, logprob_ref, workload)
+        from ..verifier.planning import contract
+        try:
+            requirements = contract(value)
+            if requirements and requirements["mode"] == "LIGHT":
+                from ..verifier.planning import actions
+                value["runtime"] = actions(runtime)
+                requirements = contract(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise Rejected("INVALID_POLICY", str(exc)) from exc
+        if requirements:
+            value["verification"] = requirements
         return cls(encode(value), digest(value))
 
     def as_dict(self):
@@ -91,6 +107,9 @@ class Plan:
 
     def check(self, frontend, cap):
         value = self.as_dict()
+        from ..verifier.planning import contract
+        if value.get("verification") != contract(value) or digest(json.loads(self.snapshot)) != self.id:
+            raise Rejected("STALE_PLAN", "verification policy or plan changed")
         if (value["base_revision"] != frontend["revision"]
                 or any(value[k] != frontend[k] for k in ("instance", "topology", "features"))):
             raise Rejected("STALE_PLAN", "engine, revision or deployment changed")

@@ -4,7 +4,7 @@ from functools import cached_property, partial
 from types import CellType, FunctionType, MemberDescriptorType, MethodType, ModuleType, SimpleNamespace
 import sys
 
-from .discovery import _descriptor, _mapping, stored_slots, _MAX_DEPTH, _MAX_ENTRIES, _MAX_OBJECTS
+from .discovery import _descriptor, _mapping, _MAX_DEPTH, _MAX_ENTRIES, _MAX_OBJECTS
 
 _MISSING = object()
 
@@ -215,7 +215,8 @@ class _Substitution:
         self.size += 1
         if self.size > _MAX_ENTRIES:
             raise ValueError("binding discovery entry budget exceeded")
-        match = self.replacements.get(id(value))
+        ident = id(value)
+        match = self.replacements.get(ident)
         if match and match[0] is value:
             if match[1] is _MISSING:
                 if self.rollback:
@@ -225,10 +226,10 @@ class _Substitution:
         if type(value) in (tuple, partial, MethodType, staticmethod, classmethod):
             if depth > _MAX_DEPTH:
                 raise ValueError("nested registry exceeds the discovery budget")
-            if id(value) not in self.rebuilt:
-                self.rebuilt[id(value)] = self.composite(value, depth + 1)
-            return self.rebuilt[id(value)]
-        self.enqueue(value, depth)
+            if ident not in self.rebuilt:
+                self.rebuilt[ident] = self.composite(value, depth + 1)
+            return self.rebuilt[ident]
+        self.enqueue(value, depth, ident)
         return value
 
     def composite(self, value, depth):
@@ -268,8 +269,17 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
     dispatcher = sys.modules.get("vllm.triton_utils.dispatcher")
     override = vars(dispatcher).get("KernelOverride") if type(dispatcher) is ModuleType else None
 
-    def enqueue(value, depth, *, root=False):
-        if id(value) in seen or id(value) in excluded:
+    # id() raises a CPython audit event. On A5 this dwarfs traversal cost.
+    # Reuse an identity only within this bounded walk. Scalar metadata cannot
+    # hide a binding, but keep the exact slow path for scalar replacements.
+    atomic = (str, int, bytes, float, bool, type(None))
+    scalar_targets = any(type(obj) in atomic for obj, _, _ in replacements.values())
+    layouts = {}
+
+    def enqueue(value, depth, ident=None, *, root=False):
+        if ident is None:
+            ident = id(value)
+        if ident in seen or ident in excluded:
             return
         kind = type(value)
         if kind is tuple or kind in _LEAVES:
@@ -289,8 +299,8 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
                 return
         if depth > _MAX_DEPTH or len(seen) >= _MAX_OBJECTS:
             raise ValueError("binding discovery budget exceeded")
-        seen.add(id(value))
-        queue.append((value, depth))
+        seen.add(ident)
+        queue.append((value, depth, ident))
 
     walk = _Substitution(replacements, enqueue, rollback)
     replace = walk.replace
@@ -302,13 +312,13 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
         enqueue(obj, 0, root=True)
 
     while queue:
-        obj, depth = queue.popleft()
+        obj, depth, obj_id = queue.popleft()
         if type(obj) is FunctionType:
             # Defaults and captured cells may hold the old implementation even
             # when no global LOAD_GLOBAL remains in the caller's bytecode.
-            if obj.__defaults__ and (id(obj), "__defaults__") not in skip:
+            if obj.__defaults__ and (obj_id, "__defaults__") not in skip:
                 result.add(obj, "__defaults__", replace(obj.__defaults__, depth + 1))
-            if obj.__kwdefaults__ and (id(obj), "__kwdefaults__") not in skip:
+            if obj.__kwdefaults__ and (obj_id, "__kwdefaults__") not in skip:
                 enqueue(obj.__kwdefaults__, depth + 1)
             for cell in obj.__closure__ or ():
                 if (id(cell), "cell_contents") in skip:
@@ -328,27 +338,40 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
         else:
             owner = _mapping(obj)
             fields = owner.items()
-            for name, value in stored_slots(obj):
-                if name in _SKIP or (id(obj), name) in skip or (id(obj), name) in result.entries:
+            cls = type(obj)
+            cls_id = id(cls)
+            if cls_id not in layouts:
+                names = tuple(name for base in type.__getattribute__(cls, "__mro__")
+                              if "__slots__" in vars(base)
+                              for name, slot in vars(base).items()
+                              if type(slot) is MemberDescriptorType and name not in _SKIP
+                              and _descriptor(cls, name) is slot)
+                layouts[cls_id] = (cls, names, _descriptor(cls, "kernel"))
+            _, names, original = layouts[cls_id]
+            for name in names:
+                if (obj_id, name) in skip or (obj_id, name) in result.entries:
                     continue
-                updated = replace(value, depth + 1)
-                if updated is not value:
+                value = read(obj, name)
+                if value is not _MISSING:
+                    updated = replace(value, depth + 1)
+                    if updated is value:
+                        continue
                     result.add(obj, name, updated)
                     if name == "kernel":
                         _warmup(result, obj, owner, updated, skip, caches)
             if "kernel" not in owner:
-                original = _descriptor(type(obj), "kernel")
                 if id(original) in replacements:
                     enqueue(type(obj), depth + 1)
                     updated = replace(original, depth + 1)
                     _warmup(result, obj, owner, updated, skip, caches)
-        owner_id = id(owner)
+        owner_id = obj_id if owner is obj else id(owner)
         for key, value in fields:
             if type(key) is str and (key.startswith("__") or key in _SKIP):
                 continue
-            if id(key) in replacements or type(key) is tuple and walk.keyed_by_implementation(key, depth):
+            if ((scalar_targets or type(key) not in (str, int)) and id(key) in replacements
+                    or type(key) is tuple and walk.keyed_by_implementation(key, depth)):
                 raise ValueError("implementation used as a registry key requires a rebuild")
-            if type(value) in _LEAVES and id(value) not in replacements:
+            if type(value) in _LEAVES and (not scalar_targets or id(value) not in replacements):
                 walk.size += 1
                 if walk.size > _MAX_ENTRIES:
                     raise ValueError("binding discovery entry budget exceeded")

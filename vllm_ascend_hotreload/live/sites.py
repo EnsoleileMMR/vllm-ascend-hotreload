@@ -131,7 +131,34 @@ class Binding:
                 self.errors += 1
                 return out
 
-        self.fn = replacement
+        self.fn = self.instrumented = replacement
+        self.sealed = False
+        # Keep instrumentation out of the published call path. A replacement
+        # may still need to delegate to the previous method, e.g. for clone.
+        old = self.old
+        if replace:
+            @wraps(old)
+            def published(*args, **kwargs):
+                return replace(old, *args, **kwargs)
+        elif transform:
+            @wraps(old)
+            def published(*args, **kwargs):
+                return transform(old(*args, **kwargs))
+        else:
+            published = old
+        self.published = published
+
+    def observe(self, enable):
+        if not self.installed or self.target.method is not self.fn:
+            raise RuntimeError("cannot change observation of a displaced binding")
+        fn = self.instrumented if enable else self.published
+        setattr(self.target.owner, self.target.name, fn)
+        self.fn, self.sealed = fn, not enable
+        if self.target.method is not self.fn:
+            raise RuntimeError("unable to release method observer")
+
+    def seal(self):
+        self.observe(False)
 
     def install(self):
         t = self.target
@@ -160,7 +187,7 @@ class Binding:
         self.installed = False
 
     def stats(self):
-        return {"calls": self.calls, "installed": self.installed, "errors": self.errors,
+        return {"calls": self.calls, "installed": self.installed, "errors": self.errors, "sealed": self.sealed,
                 "capture_calls": self.capture_calls if self.capture_supported else None,
                 "current": self.installed and self.target.method is self.fn}
 

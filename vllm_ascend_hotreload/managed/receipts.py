@@ -1,9 +1,11 @@
 """Session-local durable operations and an explicitly offline receipt reader."""
+from collections.abc import MutableMapping
 import os
 from pathlib import Path
 import re
 import stat
 import uuid
+import zlib
 
 from .ipc import MAX_OUT, decode, directory, encode, private
 from .planner import digest
@@ -11,6 +13,62 @@ from .planner import digest
 
 def valid_id(rid):
     return isinstance(rid, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,72}", rid) is not None
+
+
+class ReplyWindow(MutableMapping):
+    """Bound the in-process replay index without retaining old Python object graphs.
+
+    The active publication and in-flight reply stay as the original objects.
+    Once a LIGHT response is no longer active, keep its exact private IPC
+    representation. The session's durable idempotency records are independent.
+    """
+
+    def __init__(self):
+        self._items = {}
+        self._recent = set()
+
+    def __getitem__(self, rid):
+        fingerprint, status, reply = self._items[rid]
+        if isinstance(reply, bytes):
+            reply = decode(zlib.decompress(reply))
+        return fingerprint, status, reply
+
+    def __setitem__(self, rid, value):
+        self._items[rid] = value
+        self._recent.add(rid)
+
+    def __delitem__(self, rid):
+        del self._items[rid]
+        self._recent.discard(rid)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __contains__(self, rid):
+        return rid in self._items
+
+    def __len__(self):
+        return len(self._items)
+
+    def archive(self, newest, protected):
+        # At most the previous reply and a just-displaced owner in the
+        # ordinary case. Never traverse the contents of the durable log.
+        for rid in self._recent - protected - {newest}:
+            fingerprint, status, reply = self._items[rid]
+            self._recent.discard(rid)
+            if not isinstance(reply.get("verification"), dict) or reply["verification"].get("mode") != "LIGHT":
+                continue
+            try:
+                raw = encode(reply)
+                if 4096 <= len(raw) <= MAX_OUT:
+                    self._items[rid] = fingerprint, status, zlib.compress(raw, 1)
+            except (ValueError, TypeError, OverflowError, RecursionError, zlib.error):
+                # Compaction must not replace the outcome of a completed write.
+                continue
+
+    def inventory(self):
+        sizes = [len(v) for _, _, v in self._items.values() if isinstance(v, bytes)]
+        return {"entries": len(self), "packed": len(sizes), "packed_bytes": sum(sizes)}
 
 
 class Records:

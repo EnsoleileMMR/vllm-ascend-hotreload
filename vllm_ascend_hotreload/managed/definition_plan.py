@@ -27,7 +27,39 @@ def _foreign_dependency(processes, role):
     return False
 
 
-async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None):
+class Delivery:
+    """One controller-owned, single-use signed transfer for an automatic edit.
+
+    Reload by plan/trial must freeze and resolve again. Undo uses the already
+    installed immutable programs. External, shared or pre-existing grants and
+    revocation records never enter this scope.
+    """
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.path = None
+
+    def created(self, path, raw):
+        if (self.path is not None or path.parent != self.workspace.store or path.suffix != ".grant"):
+            raise ValueError("unexpected local transfer")
+        self.path, self.stat, self.raw = path, path.lstat(), raw
+
+    def close(self):
+        if self.path is None:
+            return
+        from ..live import approved
+        import os
+        path = self.path
+        if (approved._private(self.workspace.store) != path.parent or
+                not os.path.samestat(path.lstat(), self.stat) or
+                approved._read(path, len(self.raw), secret=True) != self.raw or
+                not os.path.samestat(path.lstat(), self.stat)):
+            raise ValueError("changed local transfer")
+        path.unlink()
+        self.path = self.raw = None
+
+
+async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None, delivery=None):
     from ..live.family import definition_site
     if workspace is None:
         raise Rejected("WORKSPACE_NOT_ENROLLED", "start the service with --workspace DIR")
@@ -131,7 +163,13 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             if edit.before != parent["before"]:
                 raise error
             identity.update(before=parent["after"], parent=current["spec"]["variant"])
-        row = await lookup({"identity": identity, "checkout": str(workspace.root)})
+        # A dispatch-only import in an API or scheduler never receives the
+        # Worker's code swap. Resolve it against the original frozen file and
+        # body, without changing the signed identity used to prepare Workers.
+        query = identity
+        if parent and parent.get("role") == "worker" and "." not in edit.qualname:
+            query = {**identity, "dispatch_base": edit.before}
+        row = await lookup({"identity": query, "checkout": str(workspace.root)})
         if row["code"] != "OK":
             return {**row, "source": edit.summary()}
         paths = tuple(sorted(row["matches"]))
@@ -215,7 +253,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     if bundle and bundle.get("artifacts"):
         from .extensions import publish
         await asyncio.to_thread(publish, workspace, bundle["artifacts"])
-    spec = {"kind": "python", "site": site, "variant": workspace.publish(_ForwardGroup(payload), site),
+    opts = {"on_create": delivery.created} if delivery is not None and automatic and not approval else {}
+    spec = {"kind": "python", "site": site, "variant": workspace.publish(_ForwardGroup(payload), site, **opts),
             "targets": paths}
     source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
               "strategy": "swap_definition", "definitions": members, "excluded_files": 0,
@@ -243,6 +282,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),
                       parent_definitions=len(parents), parent_strategy=previous["strategy"])
+        if "_live_lineage" in current:
+            source.update(parent_lineage=current["_live_lineage"], history_policy="single")
         captured = set(current["runtime"].get("capture_targets", ()))
         if current["runtime"].get("recapture"):
             if not captured:

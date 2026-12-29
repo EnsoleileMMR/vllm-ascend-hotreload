@@ -95,6 +95,14 @@ class Trial:
                         observed = time.monotonic()
                         check(observed <= deadline, f"{path} expected HTTP {expected}, got HTTP {status} after deadline")
                         return observed, early_ok
+            except TimeoutError as exc:
+                if not probing:
+                    raise
+                # A final GET can exhaust a fraction of a millisecond left
+                # after earlier responses. Retain the last observed status,
+                # without claiming the fence was seen or extending the budget.
+                actual = "HTTP 200" if early_ok else "no response"
+                raise Failed(f"{path} expected HTTP {expected}, got {actual} before socket timeout") from exc
             finally:
                 conn.close()
             early_ok += 1

@@ -143,10 +143,22 @@ class FamilyBinding:
         for member in reversed(self.members):
             member.restore()
 
+    @property
+    def sealed(self):
+        return all(m.sealed for m in self.members)
+
+    def observe(self, enable):
+        for member in self.members:
+            member.observe(enable)
+
+    def seal(self):
+        self.observe(False)
+
     def stats(self):
         rows = [member.stats() for member in self.members]
         return {
             "calls": self.calls, "installed": self.installed, "errors": sum(r["errors"] for r in rows),
+            "sealed": self.sealed,
             "capture_calls": self.capture_calls if all(r["capture_calls"] is not None for r in rows) else None,
             "current": all(r["current"] for r in rows),
             "member_calls": [r["calls"] for r in rows],

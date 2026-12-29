@@ -16,6 +16,10 @@ class Recipe:
     kernels: tuple[str, ...] = ()
     in_model: bool = True
 
+    def contract(self):
+        """Build the reference ABI and preflight, including source-only sites."""
+        return self.build(self.variants[0] if self.variants else None)
+
 
 def _combine(variant):
     from .qwen4 import combine
@@ -42,6 +46,11 @@ def _gdn_exercise(site):
     return exercise()
 
 
+def _softmax(variant):
+    from .sampling import log_softmax
+    return log_softmax(variant)
+
+
 def _ranks(variant):
     from .sampling import build
     return build(variant)
@@ -66,6 +75,11 @@ def catalog() -> dict[str, Recipe]:
         "gdn.fused_gating": Recipe(
             ("rows32", "rows16"), _gdn, _gdn_exercise,
             "vllm_ascend.ops.triton.fused_gdn_gating", ("fused_gdn_gating_kernel",),
+        ),
+        # Only a reviewed, ABI-identical workspace JIT edit can select this site.
+        "sample.log_softmax": Recipe(
+            (), _softmax, None, "vllm_ascend.worker.v2.sample.logprob",
+            ("_topk_log_softmax_kernel",), in_model=False,
         ),
         "sample.token_ranks": Recipe(
             ("tile4096", "tile2048"), _ranks, _ranks_exercise,

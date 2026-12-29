@@ -217,7 +217,8 @@ class Receiver(unittest.TestCase):
 class Controller(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.worker = make_worker(("array", "ids"))
-        self.c = NS(gate=NS(open=False), history=[], tp=1, code_epoch=0)
+        self.c = NS(gate=NS(open=False), gate_closed_ns=transaction.tx_metrics.clock(),
+                    history=[], tp=1, code_epoch=0)
         self.out = dict(plan=dict(levels=["L0"], actions=["check_trial_state"]))
         self.spec = dict(kind="python", site="definitions.x")
 
@@ -259,6 +260,53 @@ class Controller(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(transaction.Uncertain):
                 await trial_state.reset(self.c, "final", finish=True)
             self.assertFalse(self.out["trial_buffers"]["verified"])
+
+    async def test_light_restarts_each_wave_from_the_same_bytes(self):
+        import time
+        from vllm_ascend_hotreload.verifier import light
+        from vllm_ascend_hotreload.verifier.workloads import Wave
+
+        await trial_state.begin(self.c, self.spec, self.out)
+        run = light.Run.__new__(light.Run)
+        run.c, run.dp, run.undo = self.c, 1, False
+        run.budget = NS(seconds=60, recovery_seconds=60)
+        run.started = run.recovery_started = time.monotonic()
+        run.detail = {"waves": []}
+        waves = [Wave(((n,),), 1) for n in (10, 20)]
+        ids = self.worker.runner.ids
+
+        async def batch(c, prompts, count, **kwargs):
+            self.assertEqual(ids.tolist(), [0, 1, 2])
+            ids[:] = prompts[0][0]
+            return [tuple(prompts[0])]
+
+        with patch.object(transaction, "resume", AsyncMock()), patch.object(transaction, "pause", AsyncMock()), \
+             patch.object(transaction, "_batch", batch), patch.object(light.progress, "mark"):
+            for phase in ("baseline", "candidate", "supplementary", "unwrapped", "parent", "recovery"):
+                self.assertEqual(await run.infer(waves, phase), (((10,),), ((20,),)))
+                events = self.out["trial_buffers"]["events"]
+                self.assertEqual([item["stage"] for item in events[-2:]], ["light_" + phase] * 2)
+        await trial_state.reset(self.c, "final", finish=True)
+        self.assertEqual(ids.tolist(), [0, 1, 2])
+
+    async def test_light_parent_cache_follows_initial_bytes_not_trial_id(self):
+        from vllm_ascend_hotreload.verifier import baseline
+
+        self.c.instance, self.c.epoch = "test", 0
+        cache = baseline.References()
+        with patch.object(baseline, "model_key", return_value="model"):
+            unprotected = baseline.stamp(self.c, {}, {})
+            await trial_state.begin(self.c, self.spec, self.out)
+            key = baseline.stamp(self.c, {}, {})
+            self.assertNotEqual(key, unprotected)
+            cache.verified("wave", key, (7,))
+            await trial_state.reset(self.c, "final", finish=True)
+            for value, expected in [(0, "hit"), (1, "state_changed")]:
+                self.worker.runner.ids[0] = value
+                await trial_state.begin(self.c, self.spec, self.out)
+                self.assertEqual(cache.lookup("wave", baseline.stamp(self.c, {}, {}))[1], expected)
+                await trial_state.reset(self.c, "final", finish=True)
+            self.assertEqual(baseline.stamp(self.c, {}, {}), unprotected)
 
     async def test_no_fence_or_unsupported_effect(self):
         self.c.gate.open = True

@@ -227,6 +227,8 @@ class Joint:
         self.native = {}
         self.entries = {}
         self.binaries = Counter()
+        from ..verifier.adapters.triton import Launches
+        self.observations = Launches()
         self.parameters = {}
         self.parameter_misses = 0
         self.unidentified = self.retired_calls = 0
@@ -554,6 +556,7 @@ class Joint:
         def record(program):
             active = capture and capture()
             self._record_program(row.symbol, program, active)
+            self.observations.record(row.symbol, row.fresh, (), {}, program, bool(active), caller=label)
             self.helpers[label] += 1
             if active:
                 self.captures[label] += 1
@@ -577,9 +580,13 @@ class Joint:
                 if retired:
                     self.retired_calls += 1
                 else:
-                    self._record_program(symbol, compiled, capture and capture())
+                    recording = bool(self.recording_specs is not None and capture and capture())
+                    self._record_program(symbol, compiled, recording)
+                    self.observations.record(symbol, kernel, args, kwargs, compiled, recording)
                     if parameters:
-                        actual = {key: kwargs.get(key) for key in parameters}
+                        values = dict(zip(getattr(kernel, "arg_names", ()), args))
+                        values.update(kwargs)
+                        actual = {key: values.get(key) for key in parameters}
                         if all(type(v) is int for v in actual.values()) and actual == parameters:
                             self.parameters[symbol] = actual
                         else:
@@ -730,7 +737,9 @@ class Joint:
                 "parameters": self.parameters.copy(), "parameter_misses": self.parameter_misses,
                 "captures": dict(self.captures), "binaries": dict(self.binaries),
                 "in_graph": self.in_graph, "recordings": self.recordings,
-                "unidentified": self.unidentified, "retired_calls": self.retired_calls,
+                "unidentified": self.unidentified + int(self.observations.overflow), "retired_calls": self.retired_calls,
+                "observations": self.observations.export(),
+                "expected_parameters": self.recipe.get("parameters", {}),
                 "rebound_references": self.rebound, "live_bindings": len(self.slots.written),
                 "invalidated_caches": sum(key == "_compiled_cache" for _, key in self.slots.written),
                 "probes": len(self.probes.written)}

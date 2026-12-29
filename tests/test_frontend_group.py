@@ -48,6 +48,7 @@ class Client:
 @unittest.skipUnless(os.name == "posix", "Unix socket integration")
 class Group(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full"))
         self.enterContext(patch.dict(sys.modules, {"vllm": NS(SamplingParams=NS)}))
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
