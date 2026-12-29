@@ -64,6 +64,7 @@ class Store:
                     CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, id TEXT REFERENCES copies, mac TEXT);
                     CREATE TABLE IF NOT EXISTS links (id TEXT REFERENCES copies ON DELETE CASCADE,
                         oid TEXT REFERENCES objects, PRIMARY KEY(id,oid));
+                    CREATE INDEX IF NOT EXISTS links_by_object ON links(oid);
                 """)
             fd = os.open(self.path, os.O_DIRECTORY | os.O_RDONLY)
             try:
@@ -110,7 +111,8 @@ class Store:
         row = db.execute("SELECT id,mac FROM refs WHERE name=?", (name,)).fetchone()
         if row is None:
             return None
-        require(hmac.compare_digest(self.sign(b"name", encode([name, row[0]])), row[1]),
+        require(isinstance(row[0], str) and isinstance(row[1], str) and row[1].isascii()
+                and hmac.compare_digest(self.sign(b"name", encode([name, row[0]])), row[1]),
                 "untrusted name binding", "UNTRUSTED_SOURCE")
         return row[0]
 
@@ -130,16 +132,23 @@ class Store:
         row = db.execute("SELECT doc,mac FROM copies WHERE id=?", (key,)).fetchone()
         require(row, "unknown checkpoint", "CHECKPOINT_NOT_FOUND")
         raw, signature = row
-        require(len(raw) <= MAX_DOCUMENT and checksum(raw) == key, "document digest mismatch", "CHECKPOINT_CORRUPT")
-        require(hmac.compare_digest(signature, self.sign(b"manifest", raw)), "untrusted checkpoint", "UNTRUSTED_SOURCE")
+        require(isinstance(raw, bytes) and len(raw) <= MAX_DOCUMENT and checksum(raw) == key,
+                "document digest mismatch", "CHECKPOINT_CORRUPT")
+        require(isinstance(signature, str) and signature.isascii()
+                and hmac.compare_digest(signature, self.sign(b"manifest", raw)),
+                "untrusted checkpoint", "UNTRUSTED_SOURCE")
         info = decode(raw)
         require(info.get("schema") == SCHEMA, "incompatible checkpoint", "UNTRUSTED_SOURCE")
+        inventory = set(info["base"].values()) | set(info["effective"].values())
+        linked = {oid for oid, in db.execute("SELECT oid FROM links WHERE id=?", (key,))}
+        require(linked == inventory, "source reference index mismatch", "CHECKPOINT_CORRUPT")
         return info
 
     @staticmethod
     def blob(db, oid):
         row = db.execute("SELECT data FROM objects WHERE oid=?", (oid,)).fetchone()
-        require(row and checksum(row[0]) == oid, "missing or modified source", "CHECKPOINT_CORRUPT")
+        require(row and isinstance(row[0], bytes) and checksum(row[0]) == oid,
+                "missing or modified source", "CHECKPOINT_CORRUPT")
         return row[0]
 
     @staticmethod
@@ -155,7 +164,7 @@ class Store:
             ("schema", "content_id", "created_ns", "origin", "reference_id", "files", "logical_bytes")})
 
     def listing(self):
-        with self.connect() as db:
+        with self.pin(), self.connect() as db:
             rows = [self.summary(db, k, self.doc(db, k)) for k, in db.execute("SELECT id FROM copies ORDER BY id")]
             return dict(code="CHECKPOINT_LIST", checkpoints=rows, storage=self.measure(db))
 
@@ -197,10 +206,19 @@ class Store:
             return dict(code="CHECKPOINT_UPDATED" if old else "CHECKPOINT_CREATED", previous=old,
                         storage=size, **self.summary(db, key, doc))
 
+    def _check_others(self, db, key):
+        # The index is not signed. A missing edge on a *different* manifest
+        # can turn a shared object into an apparently unreferenced one.
+        for other, in db.execute("SELECT id FROM copies WHERE id<>?", (key,)):
+            self.doc(db, other)
+
     def _drop(self, db, key):
         require(not self.names(db, key), "name still references this ID", "CHECKPOINT_IN_USE")
+        self._check_others(db, key)
+        members = db.execute("SELECT oid FROM links WHERE id=?", (key,)).fetchall()
         db.execute("DELETE FROM copies WHERE id=?", (key,))
-        db.execute("DELETE FROM objects WHERE NOT EXISTS (SELECT 1 FROM links WHERE links.oid=objects.oid)")
+        db.executemany("DELETE FROM objects WHERE oid=? AND NOT EXISTS "
+                       "(SELECT 1 FROM links WHERE links.oid=objects.oid)", members)
 
     def release(self, data):
         with self.pin(write=True), self.connect(write=True) as db:
@@ -211,6 +229,8 @@ class Store:
             retained = [n for n in names if n != data.get("name")]
             before = self.measure(db)
             if data.get("dry_run"):
+                if not retained:
+                    self._check_others(db, key)
                 return dict(code="PREFLIGHT", checkpoint_id=key, retained_by=retained, storage=before)
             if "name" in data:
                 db.execute("DELETE FROM refs WHERE name=? AND id=?", (data["name"], key))

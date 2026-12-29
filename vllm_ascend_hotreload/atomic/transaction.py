@@ -6,6 +6,7 @@ from uuid import uuid4
 from ..live import definition_history as history, transaction as tx, trial_state, tx_metrics
 from ..live.tool_service import isolate
 from ..managed.planner import digest
+from . import recovery
 from .protocol import require, result
 
 
@@ -322,7 +323,7 @@ class Candidate:
         self.out["workers"] = rows
         if op in ("commit", "rollback.execute"):
             return self.hold(op, code, after, reason)
-        trial_state.attestation(self.out)
+        verified = recovery.proof(self.out, "abort_final", after)
         c.journal.record("aborted", self.tx_id, protocol=3, code=code)
         await tx._release(c)
         c._atomic.facts = after
@@ -335,7 +336,7 @@ class Candidate:
                       published=self.parent, resident=self.parent, gate_open=True,
                       cleanup={"confirmed": True}, integrity=self.integrity(after),
                       verification=self.verification(), timings_ns=self.timings,
-                      admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns)
+                      admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns, **verified)
 
     def integrity(self, rows):
         return dict(participants=rows, managed_state_restored=True, restored=True, cleanup_confirmed=True,
@@ -379,7 +380,8 @@ class Candidate:
             keep.add(c.snapshot_parent[0])
         c.receipts[self.tx_id] = (digest(self.receipt), 200, dict(code=self.receipt["code"],
                 request_id=self.tx_id, point_digest=digest(self.new_point),
-                **({"trial_buffers": self.out["trial_buffers"]} if "trial_buffers" in self.out else {})))
+                **({"trial_buffers": self.out["trial_buffers"]}
+                   if not self.undo and "trial_buffers" in self.out else {})))
         for key in c._atomic.local_replies - keep:
             c.receipts.pop(key, None)
         c._atomic.local_replies = keep

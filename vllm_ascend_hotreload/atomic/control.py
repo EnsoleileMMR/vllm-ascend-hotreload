@@ -3,12 +3,11 @@ import asyncio
 import logging
 from uuid import uuid4
 
-from ..live import trial_state
 from ..managed.definition_plan import Delivery
 from ..managed.ipc import private
 from ..managed.planner import digest, Rejected
 from ..managed.receipts import Records
-from . import planning
+from . import planning, recovery
 from .protocol import READ, Invalid, owned, require, result, validate
 
 
@@ -61,13 +60,14 @@ def _check_decision(state, pending, reply, *, undo):
                 raise RuntimeError("invalid graph generation")
         elif change or a["graph"] != b["graph"]:
             raise RuntimeError("unexpected graph mutation")
-    proof = reply.pop("scratch", None)
-    attestation = trial_state.attestation({"trial_buffers": proof} if proof else {})
-    if (proof and (len(start) != 1 or proof["events"][0]["pid"] != start[0]["pid"])) or (
-            d.get("checkpoint_id") != attestation.get("checkpoint_id")) or (
-            set(pending["plan"]["runtime"]["actions"]) & {"check_trial_state", "checkpoint_cpu_mirrors"}
-            and not proof):
+    scratch = reply.pop("scratch", None)
+    required = bool(set(pending["plan"]["runtime"]["actions"]) & {"check_trial_state", "checkpoint_cpu_mirrors"})
+    stage = "abort_final" if recovered else "rollback_final" if undo else "candidate_final"
+    verified = recovery.proof({"trial_buffers": scratch} if scratch else {}, stage, start)
+    if ("data_recovery" in reply or required != bool(verified)
+            or d.get("checkpoint_id") != verified.get("data_recovery", {}).get("checkpoint_id")):
         raise RuntimeError("incomplete data recovery evidence")
+    reply.update(verified)
 
 
 async def install(ctl, path, state, data, plan, snapshot):

@@ -6,7 +6,7 @@ from ..live import transaction as tx, trial_state
 from ..managed.ipc import encode, MAX_OUT
 from ..verifier import active, archive, tools
 from ..verifier.model import digest
-from . import evidence, samples, numeric
+from . import evidence, samples, numeric, recovery
 from .protocol import KERNEL, Invalid, require, result
 from .transaction import inspect, guard, confirmed, stamp
 
@@ -167,19 +167,25 @@ async def observe(c, op, data, *, slot=None):
             raise
         raise Invalid(str(exc), exc.outcome or "OBSERVATION_INTERRUPTED") from exc
     if dynamic:
-        await finish(c, slot, scratch)
+        report.update(await finish(c, slot, scratch, report["facts"]))
     report["gate_open"] = c.gate.open
     report["cost"].update(elapsed_ns=perf_counter_ns()-start,
                           admission_closed_ns=perf_counter_ns()-c.gate_closed_ns if fenced else 0)
-    report["cleanup"]["data_restored"] = bool(scratch.get("trial_buffers") or getattr(c, "_trial_buffers", None))
+    report["cleanup"]["data_restored"] = bool(dynamic and (
+        "data_recovery" in report or getattr(c, "_trial_buffers", None)))
     return book.save(c, report)
 
 
-async def finish(c, slot, scratch):
+async def finish(c, slot, scratch, facts=None):
+    verified = {}
     await tx._confirm_drain(c)
     await trial_state.reset(c, "observation" if slot else "baseline_final", finish=not slot)
     if not slot:
         if scratch.get("trial_buffers", {}).get("verified"):
-            trial_state.attestation(scratch)
+            if facts is None:
+                trial_state.attestation(scratch)
+            else:
+                verified = recovery.proof(scratch, "baseline_final", facts)
         await tx._release(c)
         c.gate.open = True
+    return verified

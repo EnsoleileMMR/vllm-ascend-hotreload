@@ -590,11 +590,11 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         original = runner.ids
         await self.stage()
         original[:] = 9
-        await self.call("abort", "ABORTED", tx_id=self.tx)
+        abort = await self.call("abort", "ABORTED", tx_id=self.tx)
         self.assertEqual(original.tolist(), [7, 11, 13])
         await self.stage()
         original[:] = 55
-        await self.call("commit", "COMMITTED", tx_id=self.tx)
+        commit = await self.call("commit", "COMMITTED", tx_id=self.tx)
         self.assertEqual(original.tolist(), [7, 11, 13])
         original[:] = [1, 3, 5]
         await self.call("rollback.preflight", "PREFLIGHT")
@@ -605,6 +605,24 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self.client.inject = changed
         row = await self.call("rollback.execute", "ROLLED_BACK")
         self.assertTrue(row["integrity"]["checkpoint"])
+        import hashlib
+        import numpy as np
+        for reply, stage, data in ((abort, "abort_final", [7, 11, 13]), (commit, "candidate_final", [7, 11, 13]),
+                                   (row, "rollback_final", [1, 3, 5])):
+            proof = reply["data_recovery"]
+            self.assertTrue(proof["confirmed"] and proof["released"])
+            self.assertEqual((proof["stage"], proof["restores"]), (stage, 1))
+            field, = proof["fields"]
+            self.assertEqual(field["field"], "ids")
+            self.assertEqual((field["bytes"], field["changed_restores"], field["binding_only"]), (12, 1, False))
+            self.assertEqual(field["saved"], hashlib.sha256(np.asarray(data, dtype=np.int32)).hexdigest())
+            self.assertEqual(field["saved"], field["post"])
+            self.assertFalse({"events", "token", "resident"} & proof.keys())
+            self.assertNotIn("scratch", reply)
+            if "transaction" in reply:
+                self.assertEqual(reply["transaction"]["checkpoint_id"], proof["checkpoint_id"])
+        self.assertNotIn("trial_buffers", self.control.receipts[row["tx_id"]][2])
+        self.assertNotIn(commit["tx_id"], self.control.receipts)
         self.assertIs(original, runner.ids)
         self.assertEqual(original.tolist(), [1, 3, 5])
         self.assertEqual(self.client.calls["generate"], 0)
@@ -761,4 +779,91 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         await self.call("rollback.execute", "ROLLED_BACK")
         self.assertLessEqual(len(self.control.receipts), 2)
         await self.call("rollback.execute", "NO_HISTORY")
+        self.assertTrue(self.gate.open)
+
+    async def test_shared_checkpoint_gc_validates_other_manifests_atomically(self):
+        self.serve()
+        self.portable()
+        a = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="a")
+        b = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="b")
+        self.assertEqual(a["storage"]["unique_source_bytes"], b["storage"]["unique_source_bytes"])
+        store = self.svc.atomic.library
+        with store.connect(write=True) as db:
+            shared, = db.execute("SELECT oid FROM links WHERE id=? LIMIT 1", (b["checkpoint_id"],)).fetchone()
+            db.execute("DELETE FROM links WHERE id=? AND oid=?", (b["checkpoint_id"], shared))
+        match = dict(name="a", if_current=a["checkpoint_id"])
+        await self.call("checkpoint.info", "CHECKPOINT_CORRUPT", name="b")
+        await self.call("checkpoint.release", "CHECKPOINT_CORRUPT", dry_run=True, **match)
+        await self.call("checkpoint.release", "CHECKPOINT_CORRUPT", **match)
+        await self.call("checkpoint.update", "CHECKPOINT_CORRUPT", **match)
+        intact = await self.call("checkpoint.info", "CHECKPOINT_INFO", name="a")
+        self.assertEqual(intact["checkpoint_id"], a["checkpoint_id"])
+        with store.connect(write=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM copies").fetchone(), (2,))
+            self.assertTrue(store.blob(db, shared))
+            db.execute("INSERT INTO links VALUES (?,?)", (b["checkpoint_id"], shared))
+        await self.call("checkpoint.release", "PREFLIGHT", dry_run=True, **match)
+        row = await self.call("checkpoint.release", "CHECKPOINT_RELEASED", **match)
+        self.assertEqual(row["reclaimed_source_bytes"], 0)
+        await self.call("checkpoint.restore", "NO_CHANGE", checkpoint_id=b["checkpoint_id"])
+        row = await self.call("checkpoint.release", "CHECKPOINT_RELEASED", name="b", if_current=b["checkpoint_id"])
+        self.assertEqual(row["reclaimed_source_bytes"], b["storage"]["unique_source_bytes"])
+        self.assertEqual(row["storage"]["objects"], 0)
+        self.assertTrue(self.gate.open)
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_bad_name_mac_refuses_mutation(self):
+        self.serve()
+        self.portable()
+        saved = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="pinned")
+        with self.svc.atomic.library.connect(write=True) as db:
+            db.execute("UPDATE refs SET mac=NULL WHERE name='pinned'")
+        await self.call("checkpoint.release", "UNTRUSTED_SOURCE", name="pinned", if_current=saved["checkpoint_id"])
+        self.assertTrue(self.gate.open)
+        self.assertFalse(self.control.quarantined)
+
+    async def test_corrupt_scratch_ack_does_not_release_gate(self):
+        self.protect()
+        await self.stage()
+        sent = self.svc.request
+
+        async def corrupt(path, state, action, body):
+            answer = await sent(path, state, action, body)
+            if action == "v3.commit":
+                self.assertFalse(self.gate.open)
+                answer["scratch"]["events"][-1]["fields"][0]["post"] = "0"*64
+            return answer
+
+        with patch.object(self.svc, "request", corrupt):
+            row = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx)
+        self.assertNotIn("data_recovery", row)
+        self.assertTrue(row["isolated"])
+        self.assertFalse(self.gate.open)
+        self.assertTrue(self.control.quarantined)
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_protected_observations_only_report_real_restores(self):
+        runner = self.protect()
+        await self.plan(1)
+        baseline = await self.call("baseline", "BASELINE_RECORDED", plan_id=self.plan_id, inputs=self.inputs)
+        self.assertTrue(baseline["cleanup"]["data_restored"])
+        self.assertEqual(baseline["data_recovery"]["stage"], "baseline_final")
+        await self.stage(None)
+        runner.ids[:] = 8
+        unused = await self.call("collect", "OBSERVED", checks=["ranks"], tx_id=self.tx)
+        self.assertNotIn("data_recovery", unused)
+        self.assertFalse(unused["cleanup"]["data_restored"])
+        self.assertEqual(runner.ids.tolist(), [8, 8, 8])
+        for i in (17, 18):
+            runner.ids[:] = i
+            report = await self.call("collect", "OBSERVED", checks=["output.tokens"], inputs=self.inputs,
+                                     baseline_id=baseline["baseline_id"], tx_id=self.tx)
+            self.assertTrue(report["cleanup"]["data_restored"])
+            self.assertNotIn("data_recovery", report)
+            self.assertEqual(runner.ids.tolist(), [7, 11, 13])
+        commit = await self.call("commit", "COMMITTED", tx_id=self.tx)
+        detail = commit["data_recovery"]
+        self.assertEqual((detail["before_waves"], detail["restores"]), (2, 5))
+        self.assertEqual(detail["fields"][0]["changed_restores"], 2)
+        self.assertEqual(detail["fields"][0]["saved"], baseline["data_recovery"]["fields"][0]["saved"])
         self.assertTrue(self.gate.open)
