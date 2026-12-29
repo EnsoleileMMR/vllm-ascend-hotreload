@@ -37,6 +37,7 @@ class Faults(unittest.TestCase):
         self.token.write_text(SECRET, encoding="ascii")
         self.token.chmod(0o600)
         self.report = root / "report.json"
+        stack.enter_context(patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full"))
         stack.enter_context(patch.dict(os.environ, RSI_LIVE_TESTING="1", RSI_LIVE_SCHEDULER="1", TASK_QUEUE_ENABLE="0"))
         stack.enter_context(patch.dict(sys.modules, {"vllm": NS(SamplingParams=NS)}))
         stack.enter_context(patch.object(torch, "npu", NS(synchronize=lambda: None, is_current_stream_capturing=lambda: True), create=True))
@@ -170,6 +171,19 @@ class Faults(unittest.TestCase):
             report = self.run_trial(expected=1)
         self.assertIn("/health expected HTTP 503, got HTTP 200", report["error"])
         self.assertEqual(report["cleanup"], "own_change_reverted")
+
+    def test_health_timeout_preserves_last_observation_and_never_proves_a_fence(self):
+        trial = object.__new__(live_faults.Trial)
+        trial.client = NS(host="127.0.0.1", port=1, timeout=5)
+        with patch.object(live_faults, "HTTPConnection") as client:
+            connection = client.return_value
+            connection.getresponse.return_value.__enter__.return_value.status = 200
+            connection.request.side_effect = [None, TimeoutError(), TimeoutError()]
+            with self.assertRaisesRegex(live_faults.Failed, "/health expected HTTP 503, got HTTP 200 before socket timeout"):
+                trial.auth_and_admission("/health", {}, 503)
+            with self.assertRaisesRegex(live_faults.Failed, "got no response before socket timeout"):
+                trial.auth_and_admission("/health", {}, 503)
+            self.assertEqual(connection.close.call_count, 3)
 
     def test_unexpected_health_status_cannot_be_retried(self):
         self.health_prefix = [502, 200]

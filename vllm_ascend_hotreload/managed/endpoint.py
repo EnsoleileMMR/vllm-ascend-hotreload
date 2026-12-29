@@ -125,6 +125,7 @@ class ManagedEndpoint:
             return await self.api_member.handle(action, msg["body"])
         c = self.control
         if action == "snapshot":
+            from ..live.definition_history import snapshot
             return {**self.info, "instance": self.instance, "pid": os.getpid(),
                     "operation": progress_snapshot(c),
                     "code": ("READ_ONLY" if not c else "RECOVERY_REQUIRED" if c.quarantined
@@ -133,16 +134,28 @@ class ManagedEndpoint:
                     "requests": c.gate.requests if c else None,
                     "admission": c.gate.snapshot() if c else None,
                     "publications": [{"request_id": rid, "spec": spec} for rid, spec in c.history] if c else [],
-                    "rollback_target": c.history[-1][0] if c and c.history else None}
+                    **snapshot(c)}
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
-                          "limits-reference", "restart-reference", "boot-check"):
+                          "limits-reference", "restart-reference", "boot-check", "verification-state", "verification-explore",
+                          "verification-weights"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}
         if type(msg.get("body")) is not dict:
             return {"code": "INVALID_REQUEST"}
+        if action == "verification-weights":
+            if not c.audit or msg["body"]:
+                return {"code": "UNSUPPORTED", "reason": "full byte audit disabled or invalid request"}
+            _, result = await c.handle("audit", {})
+            return result
+        if action == "verification-explore":
+            from ..verifier.full.explore import run
+            return await run(c, msg["body"])
+        if action == "verification-state":
+            from ..verifier.full.idle import snapshot
+            return await snapshot(c)
         if action == "boot-check":
             from .boot import check
             return await check(c)

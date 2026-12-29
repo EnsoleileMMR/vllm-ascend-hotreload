@@ -80,7 +80,9 @@ def _drained(core) -> bool:
     return not (
         core.has_work()
         or core.batch_queue
-        or core.deferred_step is not None
+        # vLLM 0.34 drains its local deferred scheduler output inside
+        # step_with_batch_queue. Later versions retain a separate field.
+        or getattr(core, "deferred_step", None) is not None
         or scheduler.requests
         or scheduler.num_waiting_for_streaming_input
         or any(scheduler.get_request_counts())

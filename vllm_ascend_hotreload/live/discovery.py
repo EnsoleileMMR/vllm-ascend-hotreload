@@ -150,6 +150,12 @@ class Inventory:
         self.shared = shared
         self.aliases = []
         self.truncated = False
+        self.limit = None
+        depth_limit = int(os.getenv("ASCEND_HOTRELOAD_DISCOVERY_DEPTH", str(_MAX_DEPTH)))
+        object_limit = int(os.getenv("ASCEND_HOTRELOAD_DISCOVERY_OBJECTS", str(_MAX_OBJECTS)))
+        entry_limit = int(os.getenv("ASCEND_HOTRELOAD_DISCOVERY_ENTRIES", str(_MAX_ENTRIES)))
+        if not (1 <= depth_limit <= 64 and 1 <= object_limit <= 1_000_000 and 1 <= entry_limit <= 10_000_000):
+            raise ValueError("invalid discovery budget")
         queue = deque()
         seen = set()
         size = 0
@@ -157,8 +163,9 @@ class Inventory:
         def visit(path, obj, depth):
             if id(obj) in seen or obj is None:
                 return
-            if depth > _MAX_DEPTH or len(seen) >= _MAX_OBJECTS:
+            if depth > depth_limit or len(seen) >= object_limit:
                 self.truncated = True
+                self.limit = self.limit or ("depth" if depth > depth_limit else "objects")
                 return
             seen.add(id(obj))
             if type(obj) not in (tuple, list, dict):
@@ -173,8 +180,9 @@ class Inventory:
             path, obj, depth = queue.popleft()
             for key, value in _fields(obj):
                 size += 1
-                if size > _MAX_ENTRIES:
+                if size > entry_limit:
                     self.truncated = True
+                    self.limit = "entries"
                     return
                 field = _name(key)
                 if field is None or (path.startswith("model") and field in ("_parameters", "_buffers", "_modules")):
@@ -319,14 +327,22 @@ def process(role, identity, roots, *, resolved=None):
     info.update(receivers=sorted(sites)[:128], references=refs[:64])
     if "." not in name and _function(vars(mod).get(name)) is not None:
         info["module_function"] = True
+        # A non-executing host still imports the original registration.
+        # Only the dispatch check uses this identity. Live receivers, aliases,
+        # device users and the Workers retain the normal parent guards.
+        registration = identity
+        if identity.get("parent") and identity.get("dispatch_base") and identity.get("file_hash"):
+            registration = dict(identity, before=identity["dispatch_base"])
+            registration.pop("parent")
         if (role in ("api", "engine") and not sites and not refs
-                and matches(vars(mod)[name], identity)):
+                and matches(vars(mod)[name], registration)):
             dispatch = _dispatcher(mod, name)
             if dispatch:
                 info.update(dispatcher=dispatch, **_host_dispatch_state(index, dispatch))
     if index.truncated or issues or len(sites) > 128 or len(refs) > 64:
         info["incomplete"] = True
-        info["diagnostics"] = (issues + ([{"reason": "DISCOVERY_LIMIT"}] if index.truncated else []))[:4]
+        info["diagnostics"] = (issues + ([{"reason": "DISCOVERY_LIMIT", "limit": index.limit}]
+                                        if index.truncated else []))[:4]
     if role == "engine" and sites and not info.get("incomplete"):
         from .reachability import dependencies
         impact = dependencies(index, identity, sites, refs)
@@ -389,7 +405,7 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
     info = {"role": "worker", "pid": os.getpid(), "loaded": bool(sites) or mod is not None,
             "compiled": bool(compiled), "graphs": bool(graphs), "references": references[:64]}
     if index.truncated:
-        issues.append({"reason": "DISCOVERY_LIMIT"})
+        issues.append({"reason": "DISCOVERY_LIMIT", "limit": index.limit})
     if len(references) > 64:
         issues.append({"reason": "REFERENCE_LIMIT"})
     if "." not in qualname and mod is not None:

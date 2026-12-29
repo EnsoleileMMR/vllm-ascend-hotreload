@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "reference": "9b231f89b1f27e05727900d163d6ec8569eafe1d",
+  "policy_sha256": "93287933d2a0e6d278e9388b4bcc46c490898b1e9964f9b96d1232d5600aaa69",
+  "model": "Qwen4-35B-A3B-FP8",
+  "modes": [
+    "eager",
+    "graph"
+  ],
+  "cases": [
+    "sample",
+    "rank",
+    "model",
+    "hc"
+  ],
+  "arms": [
+    "A0",
+    "A1",
+    "B0",
+    "B1"
+  ],
+  "primary": [
+    "A1",
+    "B1"
+  ],
+  "blocks": 5,
+  "measured_per_block": 20,
+  "warmups": 1,
+  "metrics": [
+    "gate_ms",
+    "loop_ms"
+  ],
+  "quantile": "nearest-rank",
+  "mean_saving_ms_gt": 0,
+  "p95_saving_ms_gt": 0,
+  "paired_block_bootstrap": {
+    "seed": 20261228,
+    "replicates": 5000,
+    "lower_95_ms_gt": 0
+  },
+  "safety": {
+    "missing_or_failed": 0,
+    "unrestored": 0,
+    "quarantined_successes": 0,
+    "invalid_receipts": 0,
+    "late_acks": 0
+  },
+  "policy": "qwen",
+  "note": "Each primary case in each mode must independently meet both metrics. A0/B0 are diagnostic comparisons. Retain all attempts separately including warmups, failed blocks, and fault injections."
+}

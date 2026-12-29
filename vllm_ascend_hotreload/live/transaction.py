@@ -3,12 +3,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
 import time
 import uuid
 
+from . import tx_metrics
 from .plan import classify
 from .graph_runtime import Verification, capture_keys
 from . import host, quota_control, schedule_control
@@ -57,6 +59,7 @@ def _digest(value):
     return hashlib.sha256(_canonical(value).encode()).hexdigest()
 
 
+@tx_metrics.event("rpc")
 async def ranks(c, action, data=None):
     group = getattr(c, "group", None)
     if group:
@@ -85,7 +88,7 @@ def _results(reply, expected, action):
         raise Uncertain("incomplete rank set")
     failed = [f'rank {r["rank"]} {r["error"]}' for r in results if not r["ok"]]
     if failed:
-        if action in ("prepare", "install", "rebuild", "plan", "seal", "boot_targets"):
+        if action in ("prepare", "install", "rebuild", "plan", "seal", "collect", "boot_targets"):
             raise Refused("; ".join(failed))
         raise Uncertain("; ".join(failed))
     return results
@@ -200,11 +203,17 @@ def _answer(result, count):
     if result is None or not result.finished or len(result.outputs[0].token_ids) != count:
         raise Uncertain("incomplete internal probe")
     out = result.outputs[0]
+    if (any(type(t) is not int or t < 0 for t in out.token_ids)
+            or not out.logprobs or len(out.logprobs) != count or any(
+                not group or any(type(k) is not int or k < 0 or not math.isfinite(v.logprob)
+                                 for k, v in group.items()) for group in out.logprobs)):
+        raise Refused("missing tokens or nonfinite sample scores", outcome="ACCURACY_FAILED")
     return [list(out.token_ids), [sorted((k, v.logprob, v.rank) for k, v in group.items())
                                  for group in out.logprobs]]
 
 
-async def _batch(c, prompts, count, *, prompt_scores=False):
+@tx_metrics.event("wave")
+async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=False):
     """Queue an entire wave under KEEP, then release it together.
 
     Concurrent generate calls alone race against the scheduler: a nominal
@@ -212,18 +221,24 @@ async def _batch(c, prompts, count, *, prompt_scores=False):
     """
     from vllm import SamplingParams
     def params():
+        if light:
+            return SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=1 if scores else None)
         if prompt_scores:
             return SamplingParams(temperature=0, max_tokens=1, ignore_eos=True, prompt_logprobs=1)
         return SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=3)
 
     def answer(item):
+        if light:
+            from ..verifier.light import answer as short_answer
+            return short_answer(item, count, scores)
         if prompt_scores:
             if item is None or not item.finished:
                 raise Refused("incomplete teacher-forced probe")
             return item
         return _answer(item, count)
 
-    if not hasattr(c.client, "add_request"):
+    if not hasattr(c.client, "add_request") or (
+            light and len(prompts) == 1 and not getattr(c, "group", None) and hasattr(c.client, "generate")):
         # Minimal adapters with only generate may verify serial requests.
         answers = []
         for prompt in prompts:
@@ -326,22 +341,33 @@ def _prompts(c, n, prefill=0):
     return [base + [195 + i] for i in range(n)]
 
 
-async def verify(c, workload, *, long_prefill=False):
-    await ranks(c, "probe")
-    await resume(c)
+@tx_metrics.event("verify")
+async def verify(c, workload, *, long_prefill=False, graph_evidence=None, numeric=None):
+    await ranks(c, "probe", numeric)
     answers = []
-    for n, prefill in workload.waves:
-        # Single-sequence Eager also needs to exercise a larger prefill.
-        # A tiny prompt + decode alone can miss the large-row kernel path.
-        prompts = _prompts(c, n, prefill)
-        answers.append(await asyncio.wait_for(_batch(c, prompts, 3), timeout=180))
-    if long_prefill:
-        rng = random.Random(1729)
-        size = min(1377, c.client.vllm_config.model_config.max_model_len-6)
-        prompts = [[rng.randrange(101, 20000) for _ in range(n)] for n in (size, 61)]
-        answers.append(await asyncio.wait_for(_batch(c, prompts, 6), timeout=180))
-    await pause(c)
-    seen = await ranks(c, "scores")
+    try:
+        await resume(c)
+        for n, prefill in workload.waves:
+            # Full canaries exercise larger prefills and at least two decode steps.
+            prompts = _prompts(c, n, prefill)
+            answers.append(await asyncio.wait_for(_batch(c, prompts, 3), timeout=180))
+        if long_prefill:
+            rng = random.Random(1729)
+            size = min(1377, c.client.vllm_config.model_config.max_model_len-6)
+            prompts = [[rng.randrange(101, 20000) for _ in range(n)] for n in (size, 61)]
+            answers.append(await asyncio.wait_for(_batch(c, prompts, 6), timeout=180))
+    finally:
+        await pause(c)
+        seen = await ranks(c, "scores")
+    details = {}
+    if numeric:
+        window = _digest(numeric["numeric"])
+        details.update(values=answers, values_id=_digest(answers), numeric_window=window)
+        details["numeric"] = [{**row["numeric"], "rank": row["rank"]} for row in seen]
+        if (any(row["window"] != window for row in details["numeric"]) or
+                not numeric.get("compare") and any(row["status"] != "PASS" for row in details["numeric"])):
+            await ranks(c, "discard_numeric")
+            raise Refused("missing ranked FP32 reference or insufficient reference budget", outcome="NOT_APPLIED")
     for w in seen:
         if not w["scores"] or "nonfinite" in w["scores"]:
             raise Refused("empty or nonfinite logits")
@@ -349,11 +375,14 @@ async def verify(c, workload, *, long_prefill=False):
         _require(graph["ready"] and workload.check(graph), "graph plans changed during verification")
         missing = sorted(n for n in workload.expected if not graph["replays"].get(n))
         _require(not missing, f"rank {w['rank']} did not replay shapes {missing}")
+    if graph_evidence is not None:
+        graph_evidence.update(graph_generations=[w["graph"]["rebuilds"] for w in seen],
+                              graph_entries=[w["graph"].get("entries") for w in seen])
     return {"output": _digest(answers), "logits": [_digest(w["scores"]) for w in seen],
             "tokens": _digest([[answer[0] for answer in wave] for wave in answers]),
             "sample_scores": _digest([[answer[1] for answer in wave] for wave in answers]),
             "waves": [_digest(a) for a in answers], "steps": [w["scores"] for w in seen],
-            "replay": [w["graph"]["replays"] for w in seen]}
+            "replay": [w["graph"]["replays"] for w in seen], **details}
 
 
 def _graph_scope(c, workers, *, spec=None, plan=None):
@@ -464,6 +493,9 @@ def _check_execution(initial, built, snapshot, plan, engine, undo):
         if not engine:
             _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
                      "unexpected graph rebuild count")
+        if plan.get("decode_layers"):
+            from . import gdn_route
+            gdn_route.verify(plan["decode_layers"], plan, w)
         if not undo:
             if w.get("rss_limit_kb"):
                 _require(w["memory"]["rss_kb"] < w["rss_limit_kb"], "Worker RSS limit reached")
@@ -507,7 +539,10 @@ def _check_execution(initial, built, snapshot, plan, engine, undo):
             if plan["kind"] == "triton":
                 _require(stats.get("jit") and not stats.get("unidentified_jit_launches"),
                          "cannot identify the running JIT specialization")
-            if plan["recapture"]:
+            if plan.get("decode_layers"):
+                _require(stats["capture_calls"] == 0 and stats["calls"] > b["active"]["stats"]["calls"],
+                         "expected standalone GDN launch in prefill and fused gating in decode")
+            elif plan["recapture"]:
                 _require(w["capture_hits"] > 0, "no candidate calls during capture")
                 captures = stats.get("capture_calls")
                 _require(type(captures) is int and len(required) <= captures <= stats["calls"],
@@ -522,13 +557,16 @@ def _check_execution(initial, built, snapshot, plan, engine, undo):
                 _require(stats["calls"] > b["active"]["stats"]["calls"], "candidate not reached")
 
 
-async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=None):
+async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=None, settings=None):
     from .family import source_owner
+    from ..verifier import session as verification
+    from ..verifier.planning import mode, actions
     owner = source_owner(spec)
     dispatch = _participants(owner)
     programs = {role: c.engine_code if role == "engine" else c for role in dispatch}
     program = next(iter(programs.values()))
     tick = time.perf_counter
+    started = time.monotonic()
     data = dict(tx=uuid.uuid4().hex, spec=spec, undo=undo)
     if reject_rank is not None:
         data["reject_rank"] = reject_rank
@@ -558,46 +596,109 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         if any(row["lineage"] != program.code_stack for row in initial["engine"]):
             raise Uncertain("scheduler publication lineage mismatch")
     definitions = spec["site"].startswith("definitions.")
+    if work and work.coverage == "diff" and definitions and not undo:
+        data["diff_coverage"] = True
     approval = None
     if definitions and not undo and owner == "worker":
         from ..managed.restart_reference import expected as cold_target
         approval = cold_target(c, before, spec)
-    graph = before[0]["graph"]
-    workload = verification_plan(c, graph, await sched(c) if graph["shapes"] else {})
-    start = tick()
-    progress.mark(c, "verify_baseline")
-    # Immediate trial reversal is still inside the original closed gate.
-    # With no intervening inference the sealed, uninstrumented sample is
-    # already the before-undo sample. Still check the committed participants
-    # above and always measure the actual restored version below.
-    if immediate is not None:
-        if (not undo or not definitions or c.gate.open or old != spec["variant"]
-                or immediate["request_id"] != out["request_id"]
-                or not _same(immediate["after"], immediate["unwrapped"])):
-            raise Uncertain("trial version changed before immediate undo")
-        base = immediate["unwrapped"]
-        data["verified_trial"] = True
-        out["before_source"] = "trial_unwrapped"
-    else:
+    # A trial is one fenced A -> B -> A transaction. The protected parent
+    # point survives LRU eviction and is the sole oracle for explicit rollback.
+    from ..verifier import light
+    from ..verifier.model import digest as _digest_for_pin
+    key = _digest_for_pin(spec)
+    pinned = key in getattr(c, "light_points", {})
+    recorded = key in getattr(getattr(c, "light_references", None), "pins", {})
+    if pinned != recorded:
+        raise Uncertain("incomplete LIGHT rollback point")
+    if undo:
+        # The active receipt is independently protected against eviction. A lost
+        # pair of caches must never downgrade an applied LIGHT change to FULL,
+        # where the currently installed candidate might become the oracle.
+        published_receipt = prior = immediate
+        target = out.get("target_request_id")
+        if target:
+            entry = c.receipts.get(target)
+            if entry is None:
+                raise Uncertain("the active publication receipt was lost")
+            published_receipt = prior = entry[2]
+        if prior is not None and (prior.get("verification", {}).get("mode") == "LIGHT") != pinned:
+            raise Uncertain("unavailable LIGHT rollback point")
+        if pinned and prior is not None and prior["light"]["reference_id"] != c.light_points[key]:
+            raise Uncertain("rollback point does not belong to the active receipt")
+    elif pinned:
+        raise Refused("duplicate active LIGHT revision", outcome="NOT_APPLIED")
+    use_light = pinned if undo else (
+        spec["kind"] in ("python", "triton") and "L3" not in out.get("plan", {}).get("levels", ())
+        and mode(requested=bool(approval or getattr(c, "restart_target", None)
+                                or getattr(c, "pair_probe", None) or work or "logprob" in out)) == "LIGHT")
+    data["light"] = use_light
+    numeric = None
+    if use_light:
         try:
-            base = await verify(c, workload)
-        except Refused as exc:
-            raise Uncertain("baseline probe failed") from exc
-    out["before"] = base
-    if undo and getattr(c, "restart_target", None) is not None:
-        expected = c.golden
-        out["drift_before_rollback"] = not _same(c.restart_target, base)
+            run = light.Run(c, data, out, old, initial, settings or await sched(c), owner)
+            parent = program.code_stack[-2] if len(program.code_stack) > 1 else "base"
+            await run.begin(parent, immediate)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+            raise Refused("invalid LIGHT preconditions: " + str(exc), outcome="NOT_APPLIED") from exc
     else:
-        expected = _golden(c, base, undo, out)
-    wanted = approval["evidence"]["canary"] if approval else expected
-    if definitions:
-        restore_to = "previous" if len(program.code_stack) > 1 else "startup"
-        out["validation"] = {"basis": restore_to if undo else "cold_target" if approval else "unchanged_baseline",
-                             "snapshot": spec["site"].split(".")[1],
-                             "pin": approval["pin"] if approval else None}
-        if approval:
-            out["validation"]["reference"] = approval["evidence"]
-    out["timings"]["baseline"] = tick()-start
+        graph = before[0]["graph"]
+        workload = verification_plan(c, graph, await sched(c) if graph["shapes"] else {})
+        start = tick()
+        progress.mark(c, "verify_baseline")
+        if (not undo and spec["kind"] in ("python", "triton") and not approval
+                and not getattr(c, "restart_target", None) and "L3" not in out.get("plan", {}).get("levels", ())
+                and not getattr(c, "pair_probe", None) and owner == "worker"):
+            from ..verifier.planning import configured
+            policy = configured()[0]
+            if policy.mode == "tolerant":
+                from ..verifier.numeric import request
+                numeric = request(data["tx"], workload, policy)
+        # Immediate trial reversal is still inside the original closed gate.
+        # With no intervening inference the sealed, uninstrumented sample is
+        # already the before-undo sample. Still check the committed participants
+        # above and always measure the actual restored version below.
+        if immediate is not None:
+            if (not undo or not definitions or c.gate.open or old != spec["variant"]
+                    or immediate["request_id"] != out["request_id"]
+                    or not _same(immediate["after"], immediate["unwrapped"])):
+                raise Uncertain("trial version changed before immediate undo")
+            base = immediate["unwrapped"]
+            data["verified_trial"] = True
+            out["before_source"] = "trial_unwrapped"
+        else:
+            try:
+                base = await verify(c, workload, numeric=numeric) if numeric else await verify(c, workload)
+            except Refused as exc:
+                if numeric and exc.outcome == "NOT_APPLIED":
+                    raise
+                raise Uncertain("baseline probe failed") from exc
+        out["before"] = base
+        point = getattr(c, "full_points", {}).get(old)
+        if point:
+            if not _same(point["after"], base):
+                if not undo:
+                    raise Uncertain("previous FULL sample drifted")
+                out["drift_before_rollback"] = True
+            expected = point["before"] if undo else base
+        elif undo and getattr(c, "restart_target", None) is not None:
+            expected = c.golden
+            out["drift_before_rollback"] = not _same(c.restart_target, base)
+        else:
+            expected = _golden(c, base, undo, out)
+        if numeric:
+            # _golden has checked the previous digest. Only this transaction's
+            # freeze operation identifies the ephemeral local FP32 arrays.
+            expected = base
+        wanted = approval["evidence"]["canary"] if approval else expected
+        if definitions:
+            restore_to = "previous" if len(program.code_stack) > 1 else "startup"
+            out["validation"] = {"basis": restore_to if undo else "cold_target" if approval else "unchanged_baseline",
+                                 "snapshot": spec["site"].split(".")[1],
+                                 "pin": approval["pin"] if approval else None}
+            if approval:
+                out["validation"]["reference"] = approval["evidence"]
+        out["timings"]["baseline"] = tick()-start
 
     async def phase(action):
         progress.mark(c, action)
@@ -638,51 +739,129 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         if undo:
             prior = program.code_stack[-2] if len(program.code_stack) > 1 else "base"
             _require(program.code_stack and digest == prior, "wrong parent publication")
-        out["plan"] = plan = _combined_plan(owner, plans)
+        plan = _combined_plan(owner, plans)
+        if use_light and not undo:
+            fields = ("site", "kind", "variant", "recapture", "targets", "capture_targets", "capture_owners", "decode_layers", "levels", "owner")
+            if any(out["plan"].get(k) != plan.get(k) for k in fields):
+                raise Refused("prepared scope differs from LIGHT request plan", outcome="NOT_APPLIED")
+        if use_light:
+            run.freeze(prepared)
+        out["plan"] = actions(plan) if use_light else plan
         _graph_scope(c, before, spec=spec, plan=plan)
         c.journal.record("prepared", out["request_id"], digest=digest,
                          ranks=sum(map(len, prepared.values())), tx=data["tx"],
                          owners={role: len(rows) for role, rows in prepared.items()})
+        data["installing"] = True
         await phase("install")
         data["building"] = True
         built = await phase("rebuild")
         check(built, "built", digest)
-        start = tick()
-        progress.mark(c, "verify_candidate")
-        got = await verify(c, workload)
-        out["after"] = got
-        out["timings"]["verify"] = tick()-start
-        if not definitions:
-            out["validation"] = {"basis": "startup" if undo and len(c.code_stack) == 1 else "unchanged_baseline"}
-        out["validation"].update(matches_baseline=_same(expected, got),
-                                 matches_target=_same(wanted, got) if approval else None)
-        _require(_same(wanted, got), "canary tokens, probabilities or full logits differ", outcome="ACCURACY_FAILED")
-        if work and definitions and not undo:
-            # Exercise branches missing from fixed canaries before inspecting
-            # counters. The timed run after sealing never includes probes.
-            await work.sample(c, "instrumented")
-        snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
-        check(snapshot, "built", digest)
-        for role in dispatch:
-            _check_execution(initial[role], built[role], snapshot[role], plans[role], role == "engine", undo)
-        if not undo and definitions:
-            sealed = await phase("seal")
-            check(sealed, "built", digest)
-            _require(all(w["active"]["stats"].get("sealed") is True for rows in sealed.values() for w in rows),
-                     "temporary receiver probes are still installed")
-            if "link_revision" in plan["actions"]:
-                _require(all(w["active"]["stats"]["joint"]["probes"] == 0 for w in sealed["worker"]),
-                         "a temporary declaration probe remains installed")
-            progress.mark(c, "verify_unwrapped")
-            out["unwrapped"] = await verify(c, workload)
-            _require(_same(got, out["unwrapped"]), "removing receiver probes changed the result")
+        if use_light:
+            try:
+                await run.run(plans, digest, built, phase, check)
+                if undo and published_receipt is not None:
+                    from ..verifier.application import reverses
+                    _require(reverses(out, published_receipt), "rollback differs from pinned publication")
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+                raise Refused("invalid LIGHT evidence: " + str(exc), outcome="NOT_APPLIED") from exc
+        else:
+            instrumented = not undo and plan["kind"] in ("python", "triton") and "L3" not in plan["levels"]
+            session = None
+            if instrumented:
+                try:
+                    # Explicit L0 coverage spans both windows. Attribute them
+                    # independently below, including zero hits in either.
+                    sample = workload.waves
+                    custom = work.checks["id"] if work else None
+                    if work and work.coverage:
+                        sample = {"canary": sample, "workload": custom}
+                        custom = None
+                    session = verification.Session(data["tx"], old, digest, plans, initial, built, sample,
+                                                   custom=custom, started=started)
+                except (ValueError, KeyError, TypeError, IndexError) as exc:
+                    raise Refused("incomplete verifier plan: " + str(exc)) from exc
+            start = tick()
+            progress.mark(c, "verify_candidate")
+            graph_evidence = {}
+            if numeric:
+                got = await verify(c, workload, graph_evidence=graph_evidence, numeric={**numeric, "compare": True})
+            else:
+                got = await verify(c, workload, graph_evidence=graph_evidence)
+            out["after"] = got
+            out["timings"]["verify"] = tick()-start
+            if not definitions:
+                out["validation"] = {"basis": "startup" if undo and len(c.code_stack) == 1 else "unchanged_baseline"}
+            out["validation"].update(matches_baseline=_same(expected, got),
+                                     matches_target=_same(wanted, got) if approval else None)
+            if numeric:
+                from ..verifier.accuracy import compare_sample
+                quality = compare_sample(wanted, got, policy)
+                out["validation"].update(matches_baseline=quality["status"] == "PASS", accuracy=quality,
+                                         exact_match=quality["exact_match"])
+                _require(quality["status"] == "PASS", quality["reason"], outcome="ACCURACY_FAILED")
+            else:
+                _require(_same(wanted, got), "canary tokens, probabilities or full logits differ", outcome="ACCURACY_FAILED")
+            prior = None
+            if work and (definitions or instrumented) and not undo:
+                # Exercise branches missing from fixed canaries before inspecting
+                # counters. The timed run after sealing never includes probes.
+                start = tick()
+                prior = {role: await call(c, "status") for role, call in dispatch.items()}
+                check(prior, "built", digest)
+                if work.coverage:
+                    out["timings"]["coverage_read"] = tick() - start
+                    out["phase_coverage"] = {"status": "UNKNOWN"}
+                try:
+                    await work.sample(c, "instrumented")
+                except Refused:
+                    # Preserve the established failure field. No unwrapped run
+                    # takes place if the instrumented candidate already failed.
+                    work.checks["candidate"] = {**work.checks["instrumented"], "phase": "instrumented"}
+                    raise
+            snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
+            check(snapshot, "built", digest)
+            if prior is not None and work.coverage:
+                from .coverage import collect
+                out["phase_coverage"] = collect(out, spec, built, prior, snapshot)
+                if work.coverage == "diff":
+                    from .diff_coverage import collect_points
+                    out["diff_coverage"] = collect_points(out["phase_coverage"], prepared, built, prior, snapshot)
+            if session:
+                try:
+                    reference = {**wanted, "basis": "approved_cold_digest"} if approval else wanted
+                    report = out["verification"] = session.check(snapshot, reference, {**got, **graph_evidence}, prior)
+                except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+                    raise Refused("invalid execution evidence: " + str(exc), outcome="NOT_HIT") from exc
+            judge_started = tx_metrics.clock()
+            for role in dispatch:
+                _check_execution(initial[role], built[role], snapshot[role], plans[role], role == "engine", undo)
+            if session:
+                _require(report["status"] == "PASS", "verification failed: " + str(report["first_failure"]), outcome="NOT_HIT")
+            out["judge_ns"] = tx_metrics.clock() - judge_started
+            if not undo and (definitions or instrumented):
+                sealed = await phase("seal")
+                check(sealed, "built", digest)
+                _require(all(w["active"]["stats"].get("sealed") is True for rows in sealed.values() for w in rows),
+                         "temporary receiver probes are still installed")
+                if "link_revision" in plan["actions"]:
+                    _require(all(w["active"]["stats"]["joint"]["probes"] == 0 for w in sealed["worker"]),
+                             "a temporary declaration probe remains installed")
+                progress.mark(c, "verify_unwrapped")
+                out["unwrapped"] = await verify(c, workload)
+                _require(_same(got, out["unwrapped"]), "removing receiver probes changed the result")
+                if session:
+                    try:
+                        verification.finish(report, sealed, out["unwrapped"], got)
+                    except ValueError as exc:
+                        raise Refused(str(exc)) from exc
+                    _require(time.monotonic() - started <= session.plan.budget.seconds, "verification time budget exceeded")
     except Refused as exc:
         progress.remember_error(c, exc)
         try:
             c.journal.record("abort", out["request_id"], tx=data["tx"], digest=old)
             restored = await phase("abort")
             check(restored, "clean", old)
-            if undo and definitions and data.get("building") and plan["recapture"]:
+            if not use_light and undo and definitions and data.get("building") and plan["recapture"]:
                 out["recovery_capture"] = []
                 for a, w in zip(before, restored["worker"]):
                     stats = w["active"]["stats"]
@@ -700,16 +879,27 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                     })
             if c.managed and any(p["lineage"] != program.code_stack for rows in restored.values() for p in rows):
                 raise Uncertain("parent lineage not restored")
-            out["restored"] = await verify(c, workload)
-            _healthy(c, await ranks(c, "status"))
+            if use_light:
+                requirements = plans if "plans" in locals() else {role: {"recapture": False} for role in dispatch}
+                await run.recover(requirements, restored, phase, check)
+            else:
+                out["restored"] = await verify(c, workload)
+                _healthy(c, await ranks(c, "status"))
         except Refused as failure:
             raise Uncertain("cannot verify recovery") from failure
-        if not _same(base if undo else expected, out["restored"]) or out.get("drift_before_rollback"):
+        if not use_light and (not _same(base if undo else expected, out["restored"]) or out.get("drift_before_rollback")):
             raise Uncertain("failed restoration check") from exc
+        if spec["kind"] in ("python", "triton"):
+            verification.reject(out, exc, restored=True)
+            out["verification"].update(active_version=old, clean=True)
         raise
     await _confirm_drain(c)
     c.journal.record("commit", out["request_id"], tx=data["tx"], digest=digest,
-                     output=got["output"], logits=got["logits"])
+                     **({"verification": "LIGHT", "recovery_point": run.point.record(),
+                         "proof_id": out["verification"]["proof_id"]} if use_light else
+                        {"output": got["output"], "logits": got["logits"]}))
+    if definitions and not undo and c.history and getattr(c, "history_policy", None) == "single":
+        data["retire_after_commit"] = True
     result = await phase("commit")
     check(result, "clean", digest, committed=True)
     for state in programs.values():
@@ -719,6 +909,14 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             state.code_stack.pop()
         else:
             state.code_stack.append(digest)
+    if use_light:
+        run.committed(result)
+    elif numeric:
+        # Keep exact before/after identities, never the FP32 reference arrays.
+        c.full_points[digest] = {side: {k: out[side][k] for k in ("output", "logits", "tokens", "sample_scores")}
+                                 for side in ("before", "after")}
+    elif undo and getattr(c, "full_points", None):
+        c.full_points.pop(old, None)
     if definitions:
         c.restart_target = approval["evidence"]["canary"] if approval else None
     if "engine" in result:
@@ -733,7 +931,10 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             raise Uncertain("scheduler change invalidated a Worker graph")
     if c.managed:
         _healthy(c, result)
+    c.committed_tx = data["tx"] if data.get("retire_after_commit") else None
     out["workers"] = result
+    if "verification" in out:
+        out["verification"]["active_version"] = digest
     out["resource_delta"] = _resource_delta(before, result)
 
 
@@ -891,6 +1092,7 @@ async def _release(c):
 
 async def _drain(c):
     c.gate.open = False
+    c.gate_closed_ns = tx_metrics.clock()
     try:
         await asyncio.wait_for(c.gate.idle.wait(), 60)
     except asyncio.TimeoutError:
@@ -971,19 +1173,30 @@ async def _transition(c, spec, undo, reject_rank, out, settings, *, immediate=No
     elif spec["site"].startswith("api."):
         await host.change(c, spec, undo, out)
     else:
-        await _change_code(c, spec, undo, reject_rank, out, immediate=immediate, work=work)
+        await _change_code(c, spec, undo, reject_rank, out, immediate=immediate, work=work, settings=settings)
     await _confirm_drain(c)
 
 
+@tx_metrics.scope
 async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drain", benchmark=0, ref=None, work=None):
     # In this event loop the check and closing admission have no intervening await.
     if on_busy == "refuse" and (c.gate.requests or getattr(c.client, "get_num_unfinished_requests", lambda: 0)()):
         raise Refused("BUSY: service has outstanding requests")
+    from .definition_history import protect
+    protect(c)
+    if not undo and spec["kind"] in ("python", "triton"):
+        from ..verifier import workloads
+        from ..verifier.planning import mode
+        try:
+            c.light_index = workloads.index(c) if mode() == "LIGHT" else ()
+        except (OSError, KeyError, ValueError, TypeError, OverflowError) as exc:
+            raise Refused("invalid LIGHT request index: " + str(exc)) from exc
     progress.mark(c, "drain", phase="admission")
     fenced_at = time.perf_counter()
 
     def reopen():
         c.gate.open = True
+        out["admission_closed_ns"] = tx_metrics.clock() - c.gate_closed_ns
         out["executor_fence_s"] = time.perf_counter() - fenced_at
 
     settings = await _drain(c)
@@ -1076,6 +1289,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         try:
             immediate = (trial and not (benchmark or ref or paired or work) and "unwrapped" in out
                          and spec.get("site", "").startswith("definitions."))
+            immediate = immediate or (trial and out.get("verification", {}).get("mode") == "LIGHT")
             await _transition(c, spec, True, None, restore, await sched(c), immediate=out if immediate else None)
             _healthy(c, await ranks(c, "status"))
         except Refused as exc:
@@ -1101,6 +1315,16 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
             else:
                 out["benchmark"] = evaluate(original, candidate, reverted)
         out["baseline_restored"] = True
+        if "verification" in out:
+            report = out["verification"]
+            report.update(recovery="PASS", active_version=report["plan"]["parent"])
+            if rejected or measurement_error or benchmark and not out["benchmark"]["output_match"]:
+                from ..verifier.session import reject
+                reject(out, workload_failure or measurement_error or "external gate rejected candidate", restored=True)
+            else:
+                from ..verifier.session import confirm
+                if not confirm(out, trial=True):
+                    raise Uncertain("incomplete verifier evidence after trial")
         c.journal.record("gate_restored" if rejected else "trial_restored", rid, epoch=c.epoch)
         await _release(c)
         reopen()
@@ -1113,15 +1337,50 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         if benchmark and not out["benchmark"]["output_match"]:
             raise Refused("candidate benchmark output changed or could not be verified")
         return
+    if "verification" in out:
+        from ..verifier.session import confirm
+        if not confirm(out):
+            raise Uncertain("incomplete verifier evidence before release")
+    if not undo and c.group and c.history and c.history_policy == "single":
+        # The inner engine is still paused. Retain the old checkpoint until
+        # every external ingress confirms this decision under its own fence.
+        c.pending_publication = (spec, out, fenced_at)
+        return
+    await _publish(c, spec, out, undo)
+    reopen()
+
+
+async def _publish(c, spec, out, undo):
+    from . import definition_history
+    if not undo:
+        await definition_history.finalize(c, spec, out)
     c.journal.record("verified", out["request_id"], epoch=c.epoch+1)
+    definition_history.publish(c, spec, out, undo)
     await _release(c)
-    if undo:
-        c.history.pop()
-    else:
-        c.history.append((out["request_id"], spec))
     c.epoch += 1
     c.journal.record("resumed", out["request_id"], epoch=c.epoch)
-    reopen()
+
+
+async def finish_group(c, rid):
+    """Complete an already verified change when the outer group is committed."""
+    async with c.lock:
+        pending = c.pending_publication
+        if (not c.group or c.quarantined or not pending or c.gate.open or pending[1]["request_id"] != rid):
+            raise Uncertain("no verified group change under the original fence")
+        spec, out, start = pending
+        try:
+            await _confirm_drain(c)
+            await _publish(c, spec, out, False)
+            out.update(code="COMMITTED", epoch=c.epoch, admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns,
+                       executor_fence_s=time.perf_counter()-start)
+            c.pending_publication = None
+            c.gate.open = True
+            c.receipts.archive(rid, {name for name, _ in c.history})
+            return out
+        except BaseException:
+            c.gate.quarantine()
+            c.quarantined = "unconfirmed group publication"
+            raise
 
 
 def _publication_slot(spec):
@@ -1156,7 +1415,8 @@ def _can_publish(c, spec):
 
 
 async def handle(c, action, body):
-    if c.lock.locked():
+    from . import definition_history
+    if c.lock.locked() or getattr(c, "pending_publication", None):
         return 409, {"code": "BUSY", "epoch": c.epoch}
     async with c.lock:
         info = {"instance": c.instance, "epoch": c.epoch}
@@ -1189,7 +1449,7 @@ async def handle(c, action, body):
                 return 200, {**info, **extra, "code": "READY", "scheduler": await sched(c),
                              "workers": workers, "code_epoch": c.code_epoch, "host": host.status(c),
                              "quota": None if c.quota is None else await quota_control.status(c),
-                             "rollback_target": c.history[-1][0] if c.history else None,
+                             **definition_history.snapshot(c),
                              "rejected_requests": c.gate.rejected}
             if action == "sites":
                 _require(set(body) <= {"prefix", "after"} and all(
@@ -1256,6 +1516,12 @@ async def handle(c, action, body):
             cap = operation.pop("max_level", "L4")
             _require(isinstance(cap, str) and re.fullmatch("L[0-6]", cap), "invalid max_level")
             benchmark = operation.pop("benchmark", 0)
+            mode = None
+            if "coverage" in operation:
+                from .coverage import MODES, eligible
+                mode = operation.pop("coverage")
+                _require(trial and mode in MODES and "workload" in operation,
+                         "coverage requires a trial with a workload")
             work = None
             if "workload" in operation:
                 from ..managed.workload import Probe, check_engine
@@ -1267,7 +1533,7 @@ async def handle(c, action, body):
                     check_engine(c, batch_spec, expected)
                 except Exception as exc:
                     raise Refused("unavailable workload: " + str(exc)[:200]) from exc
-                work = Probe(batch_spec, expected, out)
+                work = Probe(batch_spec, expected, out, coverage=mode)
             ref = None
             if "logprob_ref" in operation:
                 from ..managed.reference import check_engine
@@ -1297,7 +1563,7 @@ async def handle(c, action, body):
                 } and cap in ("L4", "L5", "L6"), "unexpected cold reference parameters")
                 out.update(await _calibrate(c, operation, on_busy=on_busy))
             elif undo:
-                _require(c.history and operation == {"target_request_id": c.history[-1][0]},
+                _require(definition_history.target(c) and operation == {"target_request_id": c.history[-1][0]},
                          "not the latest update")
                 spec = c.history[-1][1]
             else:
@@ -1307,13 +1573,15 @@ async def handle(c, action, body):
                          "cannot reject a rank for non-Worker changes")
                 _can_publish(c, spec)
                 out["plan"] = await describe(c, spec)
+                if mode:
+                    _require(eligible(out["plan"]), "coverage requires an L0 Python definition trial")
                 _require(all(int(x[1:]) <= int(cap[1:]) for x in out["plan"]["levels"]),
                          "required change exceeds max_level")
             if not calibrate:
                 await _change(c, spec, undo, reject_rank, out, trial=trial, on_busy=on_busy,
                               benchmark=benchmark, ref=ref, work=work)
                 code = "TRIAL_RESTORED" if trial else ("ROLLED_BACK" if undo else "COMMITTED")
-                out.update(code=code, epoch=c.epoch)
+                out.update(code="VERIFIED_PENDING" if c.pending_publication else code, epoch=c.epoch)
             status = 200
         except Refused as exc:
             status = 409
@@ -1338,15 +1606,23 @@ async def handle(c, action, body):
                 logging.getLogger(__name__).exception("journal unavailable")
             status = 503
             out.update(code="QUARANTINED", reason=c.quarantined)
+            out.pop("baseline_restored", None)
+            if "verification" in out or "light" in out:
+                from ..verifier.session import unconfirmed
+                from ..verifier.model import VERSION, INCONCLUSIVE
+                unconfirmed(out.setdefault("verification", {"mode": "LIGHT", "version": VERSION,
+                                                             "candidate": INCONCLUSIVE}), c.quarantined)
         finally:
             progress.finish(c, out)
         out.pop("_start", None)
         out["elapsed_s"] = time.perf_counter()-start
         if "request_id" in out:
             c.receipts[rid] = (fingerprint, status, out)
+            protected = {published for published, _ in c.history}
             if len(c.receipts) > 256:
                 # The active trial's ID may not be replayed as a different
                 # operation even after a flood of rejected requests.
-                protected = {published for published, _ in c.history}
                 del c.receipts[next(key for key in c.receipts if key not in protected)]
+            if c.history_policy == "single" and c.gate.open and not c.pending_publication:
+                c.receipts.archive(rid, protected)
         return status, out

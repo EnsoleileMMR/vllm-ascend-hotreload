@@ -5,6 +5,7 @@ from datetime import timedelta
 from contextlib import contextmanager
 import gc
 import inspect
+from time import perf_counter_ns
 
 from .graph_runtime import GraphInventory, lifecycle
 
@@ -32,7 +33,28 @@ def _recapture_group(parallel, tp, world, dist):
     return group
 
 
+def _retire_graphs(old, *, compact):
+    """The postcondition is release of every old program before pool renewal.
+
+    Generational collection suffices for an already empty weakref set. Full
+    collection is still mandatory on a live reference, at maintenance intervals
+    and for managers outside the single-owner full graph protocol.
+    """
+    start = perf_counter_ns()
+    pending = sum(ref() is not None for ref in old)
+    full = bool(pending or not old or not compact)
+    if full:
+        gc.collect()
+    else:
+        gc.collect(0)
+    if any(ref() is not None for ref in old):
+        raise RuntimeError("retired full graph still referenced")
+    return {"graph_gc": perf_counter_ns()-start, "graphs_pending": pending, "full_gc": full}
+
+
 class Graphs:
+    _light_retire = False
+
     def __init__(self, runner, worker=None):
         self.runner = runner
         self.worker = worker
@@ -42,6 +64,8 @@ class Graphs:
         self._rebuilding = False
         self._retiring = {}
         self.replays = Counter()
+        self.program_replays = Counter()
+        self.members = {}
         self.breakable = self.inventory.wrappers.get("target")
         # The framework owns the capture inputs. Keeping live descriptors here
         # could pin non-comparing fields (e.g. auxiliary execution handles).
@@ -65,7 +89,8 @@ class Graphs:
                 "pending_retirements": sum(ref() is not None for ref in self._retiring.values()),
                 "opaque_graph_handles": sum(type(ref) is int for ref in programs.values()),
                 "segment_graphs": sum(len(k) == 4 and type(k[3]) is int for k in programs),
-                "replays": dict(self.replays),
+                "replays": dict(self.replays), "terminal_replays": dict(self.program_replays),
+                "entries": inventory.entries() if rows == inventory.rows else {},
                 "rebuilds": self.rebuilds, "destroyed_full_graphs": self.destroyed}
 
     @property
@@ -105,29 +130,79 @@ class Graphs:
     @contextmanager
     def replay_probe(self):
         """Observe actual replays only during a fenced verification wave."""
+        from .bindings import Slots
         self.replays.clear()
+        self.program_replays = Counter()
+        inventory = getattr(self, "inventory", None)
+        expected = inventory.entries() if inventory else None
+        generation = self.rebuilds
+
+        # A successful run_fullgraph() can hide a fallback or a stale result.
+        # Verify the terminal program the manager actually called in that dispatch.
+        slots = Slots()
+        programs = set()
+        terminal = self.program_replays
+
+        def recorded(original, key):
+            def replay(*args, **kwargs):
+                result = original(*args, **kwargs)
+                terminal[key] += 1
+                return result
+            return replay
+
+        if inventory:
+            for role, manager in inventory.owners.items():
+                for desc, program in getattr(manager, "graphs", {}).items():
+                    if not hasattr(desc, "num_tokens"):
+                        continue
+                    key = inventory.key(role, "full", desc)
+                    if not callable(getattr(program, "replay", None)) or id(program) in programs:
+                        raise ValueError("unobservable or shared graph program")
+                    programs.add(id(program))
+                    slots.add(program, "replay", recorded(program.replay, key))
 
         def probe(original, label, kind):
             def observe(entry, *args, **kwargs):
+                full = kind == "full" and inventory is not None
+                before = terminal.copy() if full else None
                 result = original(entry, *args, **kwargs)
-                self.replays[label(entry)] += 1
+                # Never raise a local observer error in a distributed forward.
+                try:
+                    key = label(entry)
+                    if (self.rebuilds != generation or expected is not None
+                            and inventory.entries().get(key) != expected.get(key)
+                            or full and terminal - before != {key: 1}):
+                        key = "unexpected"
+                except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                    key = "unexpected"
+                self.replays[key] += 1
                 return result
             return observe
 
-        with self._observe(False, probe):
-            yield
+        try:
+            slots.write(True)
+            with self._observe(False, probe):
+                yield
+        finally:
+            slots.write(False)
+            if not slots.owned():
+                raise RuntimeError("could not restore a graph program entry")
+            if any(self.replays[key] != count for key, count in terminal.items()):
+                self.replays["unexpected"] += 1
 
     def recording_labels(self, candidate):
         owners = getattr(candidate, "capture_owners", ())
         if not owners:
             return self.labels
-        if owners != self.inventory.capture_owners(m.target.owner for m in candidate.capture_members):
+        if owners != self.inventory.capture_owners(m.target.owner for m in candidate.capture_members
+                                                    if m.target is not None):
             raise RuntimeError("graph receiver ownership changed")
         return {k for k, row in self.inventory.descriptors.items() if row["owner"] in owners}
 
     @contextmanager
-    def recordings(self, candidate):
+    def recordings(self, candidate, *, light=False):
         """Record per-descriptor on-stream calls. Never credit eager warmups."""
+        self.members = {}
         if candidate is None:
             yield None
             return
@@ -155,7 +230,11 @@ class Graphs:
             return observe
 
         with self._observe(True, probe):
-            yield counts
+            self._light_retire = light
+            try:
+                yield counts
+            finally:
+                self._light_retire = False
         ends = [s[1] for s in spans[1:]] + [counters()]
         for (size, (start, first), stop), fallback in zip(spans, ends):
             if size == "unexpected":
@@ -179,6 +258,7 @@ class Graphs:
                 if missed:
                     raise ValueError(f"missing recording evidence: shape={size}, "
                                      f"missed={len(missed)}, first={missed[0]}")
+                self.members[size] = {member.site: delta for member, delta in zip(members, deltas)}
             counts[size] = sum(deltas) if all(n > 0 for n in deltas) else 0
         if required is not None and seen != self.labels:
             raise ValueError("incomplete multi-owner graph recording")
@@ -256,6 +336,7 @@ class Graphs:
             torch.npu.synchronize()
             self.fence()
             self.replays.clear()
+            self.program_replays.clear()
             sleeper = AclGraphSleepWakeupManager(r.vllm_config, lambda: r)
             # Keep only weak handles across a failed release. An empty table on
             # retry is not proof that a previously detached program has died.
@@ -277,10 +358,9 @@ class Graphs:
                 for name, value in (("hidden_states", None), ("intermediate_tensors", None), ("aux_hidden_states", [])):
                     if hasattr(m, name):
                         setattr(m, name, value)
-            gc.collect()
-            for (key, _), ref in self._retiring.items():
-                if ref() is not None:
-                    raise RuntimeError(f"retired {key[1]} graph still referenced by {key[0]} or an alias")
+            compact = (self._light_retire and len(managers) == 1 and not any(self.inventory.wrappers.values())
+                       and len(old) == len(self.plan) and (self.rebuilds + 1) % 32 != 0)
+            self.retirement = _retire_graphs(tuple(self._retiring.values()), compact=compact)
             self.destroyed += sum(key[1] == "full" for key, _ in self._retiring)
             self._retiring.clear()
             renew()
