@@ -45,6 +45,7 @@ def _requirements(proposals, initial, parent):
             items.append({**_identity(start), "epoch": start["epoch"], "graph": _graph(start),
                           "lineage": start["lineage"], "rebuild": bool(proposal["recapture"]),
                           "binding": _binding(start),
+                          **({"capture_owners": proposal["capture_owners"]} if proposal.get("capture_owners") else {}),
                           **({"decode_layers": proposal["decode_layers"]} if proposal.get("decode_layers") else {})})
     if not items:
         raise ValueError("empty application scope")
@@ -166,7 +167,7 @@ def _execution(result, engine, groups):
         return False
     participants = {(p["role"], p["rank"]): p for p in plan["participants"]}
     if plan["undo"]:
-        from .session import _graphs, _roots
+        from .session import _capture_graphs, _graphs, _roots
         recovery.validate(proof, plan["tx"])
         if recovery.identity(proof, groups) != result["parent_id"]:
             return False
@@ -177,6 +178,8 @@ def _execution(result, engine, groups):
             must_rebuild = participants[role, rank]["rebuild"]
             if (r["generation"] != graph.get("rebuilds") or r["entries"] != digest(graph.get("entries"))
                     or r["rebuilt"] != must_rebuild or set(r["graphs"]) != (set(_graphs(graph)) if must_rebuild else set())
+                    or must_rebuild and set(r.get("capture_graphs", r["graphs"])) != set(
+                        _capture_graphs(graph, participants[role, rank]))
                     or must_rebuild and (r["replays"] != graph["replays"] or graph.get("kind") == "full"
                                           and graph["replays"] != graph["terminal_replays"])
                     or plan["spec"]["kind"] == "python" and
@@ -192,7 +195,7 @@ def _execution(result, engine, groups):
     if identities != expected:
         return False
     from .adapters.triton import obligations
-    from .session import _graphs, _roots
+    from .session import _capture_graphs, _graphs, _roots
     required = set()
     for identity, participant in participants.items():
         role, rank = identity
@@ -204,6 +207,8 @@ def _execution(result, engine, groups):
             required.add((*identity, "graph", "replay", labels, ()))
             if graph.get("kind") == "full" and graph["replays"] != graph["terminal_replays"]:
                 return False
+        if labels:
+            labels = _capture_graphs(graph, participant)
         if plan["spec"]["kind"] == "python":
             roots = _roots(plan["spec"], role)
             capture = proposal.get("capture_targets", roots)
@@ -230,7 +235,7 @@ def confirm_recovery(engine):
     *this* attempt, even if a rollback was about to move to an older layer.
     """
     from . import recovery
-    from .session import _graphs, _roots
+    from .session import _capture_graphs, _graphs, _roots
 
     try:
         report = engine["verification"]
@@ -263,6 +268,7 @@ def confirm_recovery(engine):
                     or item["generation"] != graph.get("rebuilds") or item["entries"] != digest(graph.get("entries"))
                     or item["rebuilt"] != (wanted and plan["building"])
                     or set(item["graphs"]) != (set(_graphs(graph)) if wanted else set())
+                    or wanted and set(item.get("capture_graphs", item["graphs"])) != set(_capture_graphs(graph, owner))
                     or wanted and (item["replays"] != graph["replays"] or graph.get("kind") == "full"
                                    and graph["terminal_replays"] != graph["replays"])
                     or plan["spec"]["kind"] == "python" and

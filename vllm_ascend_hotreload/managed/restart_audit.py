@@ -4,7 +4,7 @@ All inputs must come from the trusted operator. Hashes detect mixing of sessions
 and source versions. They cannot authenticate files provided by another party.
 """
 from ..live.transaction import _digest as score_digest
-from ..live.graph_runtime import evidence_keys
+from ..live.graph_runtime import capture_keys, evidence_keys
 from .ipc import MAX_OUT, decode
 from .planner import Rejected, digest
 from .restart_reference import _coverage, capture_ok, confirmed, verified
@@ -86,7 +86,9 @@ def _execution(meta, plan, trial, live, undo):
             if active and inner["recapture"]:
                 targets = plan["spec"]["targets"]
                 capture = set(inner.get("capture_targets", [s for s in targets if s.startswith("model.")]))
-                _require(capture_ok(row, targets, shapes, capture), "incomplete capture at a receiver or graph shape")
+                recording = capture_keys(graph, inner.get("capture_owners"))
+                _require(capture_ok(row, targets, recording, capture),
+                         "incomplete capture at a receiver or graph shape")
             if previous:
                 prior = previous[i]
                 # Additional completed or rejected trials may precede publication.

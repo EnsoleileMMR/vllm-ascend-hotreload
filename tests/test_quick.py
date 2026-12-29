@@ -42,6 +42,18 @@ class Quick(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     quick.parse(args.split())
 
+    def test_phase_coverage_is_an_explicit_workload_trial_option(self):
+        request = AsyncMock(side_effect=[dict(session="s", workspace="here", auto_resolve=True),
+                                         dict(code="TRIAL_RESTORED")])
+        with patch.object(quick, "read_spec", return_value=dict(prompts=[[1]], max_tokens=1)):
+            self.run_cli("try --target t --coverage phases --workload batch.json", request)
+        self.assertEqual(request.await_args.kwargs["coverage"], "phases")
+        with redirect_stderr(StringIO()):
+            for args in ("try --coverage phases", "reload --coverage phases --workload w",
+                         "try --coverage invalid --workload w"):
+                with self.assertRaises(SystemExit):
+                    quick.parse(args.split())
+
     def test_launch_passes_native_argv_unmodified(self):
         native = ["vllm", "serve", "/model with spaces", "--data-parallel-size", "2",
                   "--some-future-option", "yes", "--"]
@@ -225,16 +237,25 @@ class Quick(unittest.TestCase):
 
     def test_compact_counts_distinct_graph_programs_and_rebound_worker_slots(self):
         plan = {"spec": {"kind": "python"}, "modify": ["worker:0", "worker:1"],
-                "runtime": {"kind": "python", "levels": ["L0", "L1", "L2"], "recapture": True}}
+                "source": {"executor_sites": ["model.forward"], "artifacts": {"ops.add": {"sha256": "a" * 64}}},
+                "runtime": {"kind": "python", "levels": ["L0", "L1", "L2", "L3"], "recapture": True,
+                            "capture_owners": ["target"]}}
         workers = [{"graph": {"descriptors": {"4-main": {}, "4-draft": {}},
                               "replays": {"4-main": 8, "4-draft": n, "unexpected": 7}},
+                    "memory": {"extension_slots_free": 6 - n},
                     "active": {"stats": {"calls": 1, "joint": {"rebound_references": 2,
+                                                              "helpers": {"model.forward@executor": n},
+                                                              "compiled_programs": 4,
                                                               "invalidated_caches": n}}}}
                    for n in (0, 1)]
         info = quick.compact({"code": "REJECTED", "plan": plan, "evidence": {"workers": workers}})
         data = info["coverage"]
         self.assertEqual((data["graph_programs"], data["replayed_programs"]), (4, 3))
         self.assertEqual((data["rebound_references"], data["invalidated_caches"]), (4, 1))
+        self.assertEqual(data["min_extension_slots_free"], 5)
+        self.assertEqual(data["capture_owners"], ["target"])
+        self.assertEqual(data["executor_calls"], {"model.forward": [0, 1]})
+        self.assertEqual(data["compiled_programs"], 8)
 
     def test_no_partial_change_or_invalid_arguments(self):
         reply = {"code": "COLD_START_REQUIRED", "source": {

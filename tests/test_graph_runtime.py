@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from vllm_ascend_hotreload.live.graph import Graphs
-from vllm_ascend_hotreload.live.graph_runtime import Verification, evidence_keys, lifecycle
+from vllm_ascend_hotreload.live.graph_runtime import Verification, capture_keys, evidence_keys, lifecycle
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,133 @@ def manager(*descs):
 
 
 class Inventory(unittest.TestCase):
+    def test_program_changed_under_the_same_descriptor_invalidates_evidence(self):
+        class Program:
+            pass
+
+        d = Descriptor(4)
+        m = manager(d)
+        m.graphs[d] = Program()
+        g = Graphs(NS(cudagraph_manager=m))
+        previous = weakref.ref(m.graphs[d])
+        g.replays["4"] = 1
+        m.graphs[d] = Program()
+        self.assertIsNone(previous())
+        self.assertFalse(g.snapshot()["ready"])
+        with self.assertRaisesRegex(RuntimeError, "program changed"):
+            g.prepare_recapture()
+
+    def test_segmented_capture_is_tracked_without_pinning_it(self):
+        class Capture:
+            pass
+
+        d = Descriptor(4)
+        entry = NS(batch_descriptor=d, capture=Capture())
+        m = manager()
+        m.use_breakable_cg = True
+        m.breakable_cg_runner = NS(entries={d: entry})
+        g = Graphs(NS(cudagraph_manager=m))
+        previous = weakref.ref(entry.capture)
+        self.assertTrue(g.snapshot()["ready"])
+        entry.capture = Capture()
+        self.assertIsNone(previous())
+        self.assertFalse(g.snapshot()["ready"])
+
+    def test_segment_replacement_does_not_inherit_replays_from_same_wrapper(self):
+        class Segment:
+            def replay(self):
+                pass
+
+        class Capture:
+            __slots__ = ("__weakref__", "segments")
+
+        d = Descriptor(4)
+        capture = Capture()
+        capture.segments = [Segment().replay, lambda: None, Segment().replay]
+        entry = NS(batch_descriptor=d, capture=capture)
+        m = manager()
+        m.use_breakable_cg = True
+        m.breakable_cg_runner = NS(entries={d: entry})
+        g = Graphs(NS(cudagraph_manager=m))
+        self.assertTrue(g.snapshot()["ready"])
+        self.assertEqual(len(g.inventory.programs), 3)
+        self.assertEqual(g.snapshot()["segment_graphs"], 2)
+        old = weakref.ref(capture.segments[2].__self__)
+        capture.segments[2] = Segment().replay
+        self.assertIsNone(old())
+        self.assertFalse(g.snapshot()["ready"])
+        with self.assertRaisesRegex(RuntimeError, "program changed"):
+            g.prepare_recapture()
+
+    def test_unidentifiable_segment_cannot_be_retired_by_dropping_only_its_wrapper(self):
+        class Capture:
+            segments = None
+
+        d = Descriptor(4)
+        capture = Capture()
+        capture.segments = [lambda: None]
+        m = manager()
+        m.use_breakable_cg = True
+        m.breakable_cg_runner = NS(entries={d: NS(batch_descriptor=d, capture=capture)})
+        graph = Graphs(NS(cudagraph_manager=m))
+        self.assertEqual(graph.snapshot()["opaque_graph_handles"], 1)
+        with self.assertRaisesRegex(ValueError, "opaque graph"):
+            graph.prepare_recapture()
+        self.assertIs(m.breakable_cg_runner.entries[d].capture, capture)
+
+    def test_changed_capture_schedule_fails_before_releasing_active_graphs(self):
+        d = Descriptor(4)
+        m = manager(d)
+        m._capture_descs = {"FULL": [d, Descriptor(8)]}
+        g = Graphs(NS(cudagraph_manager=m))
+        m._capture_descs["FULL"].reverse()
+        self.assertFalse(g.snapshot()["ready"])
+        with self.assertRaisesRegex(RuntimeError, "schedule changed"):
+            g.prepare_recapture()
+        self.assertIn(d, m.graphs)
+
+    def test_global_release_is_refused_if_another_live_graph_would_be_erased(self):
+        g = Graphs(NS(cudagraph_manager=manager(Descriptor(8))))
+        foreign = NS(entries={4: NS(capture=object())})
+        acl = NS(concrete_aclgraph_entries={4: NS(aclgraph=object())})
+        with patch.dict(sys.modules, {
+                "vllm.compilation.breakable_cudagraph": NS(BreakableCUDAGraphWrapper=NS(_all_instances=[foreign])),
+                "vllm_ascend.compilation.acl_graph": NS(_acl_graph_wrappers=[acl])}):
+            self.assertEqual(g.inventory.unverified(), ["untracked_aclgraph", "untracked_breakable"])
+            with self.assertRaisesRegex(ValueError, "cannot verify"):
+                g.inventory.require_known_scope()
+            foreign.entries.clear()
+            acl.concrete_aclgraph_entries.clear()
+            g.inventory.require_known_scope()
+
+    def test_replaced_manager_rejected_before_release(self):
+        d = Descriptor(4)
+        m = manager(d)
+        runner = NS(cudagraph_manager=m)
+        g = Graphs(runner)
+        runner.cudagraph_manager = manager(d)
+        with self.assertRaisesRegex(RuntimeError, "manager changed"):
+            g.prepare_recapture()
+
+    def test_slot_backed_graph_owners_without_running_properties(self):
+        class Draft:
+            __slots__ = ("decode_aclgraph_manager",)
+
+            @property
+            def other_aclgraph_manager(self):
+                raise AssertionError("arbitrary property")
+
+        class Runner:
+            __slots__ = ("cudagraph_manager", "speculator")
+
+        runner = Runner()
+        runner.cudagraph_manager = manager(Descriptor(8))
+        runner.speculator = Draft()
+        runner.speculator.decode_aclgraph_manager = manager(Descriptor(8))
+        g = Graphs(runner)
+        self.assertEqual(g.inventory.active(), {"target", "draft.decode_aclgraph_manager"})
+        self.assertEqual(len(g.labels), 2)
+
     def test_retired_descriptor_cannot_pin_auxiliary_execution_handles(self):
         @dataclass(frozen=True)
         class Batch:
@@ -137,6 +264,55 @@ class Inventory(unittest.TestCase):
             wrapper._replay(entries[d, 0])
         self.assertEqual(len(g.labels - g.replays.keys()), 1)
 
+    def test_pool_tokens_detect_drift_reuse_and_independent_draft_pools(self):
+        main, draft = manager(Descriptor(4)), manager(Descriptor(8))
+        main.pool, draft.pool = (1, 0), (2, 0)
+        main.use_breakable_cg = True
+        main.breakable_cg_runner = NS(entries={}, graph_pool=main.pool)
+        graph = Graphs(NS(cudagraph_manager=main, speculator=NS(cudagraph_manager=draft)))
+        main.pool = (1, 1)
+        self.assertFalse(graph.snapshot()["ready"])
+        with self.assertRaisesRegex(RuntimeError, "pool changed"):
+            graph.prepare_recapture()
+        main.pool = (1, 0)
+        with self.assertRaisesRegex(RuntimeError, "retired handle"):
+            graph.inventory.renew_pools(lambda: None)
+
+        def renew():
+            main.pool, draft.pool = (3, 0), (4, 0)
+
+        graph.inventory.renew_pools(renew)
+        self.assertEqual(main.breakable_cg_runner.graph_pool, main.pool)
+        self.assertEqual(draft.pool, (4, 0))
+        self.assertTrue(graph.snapshot()["ready"])
+
+        # sleep() may detach handles before the provider renews them. Its
+        # global reset can also point *all* breakable runners at one pool.
+        draft.use_breakable_cg = True
+        draft.breakable_cg_runner = NS(entries={}, graph_pool=draft.pool)
+        inventory = Graphs(graph.runner).inventory
+        npu = NS()
+        calls = []
+
+        def global_reset():
+            main.pool = main.breakable_cg_runner.graph_pool = draft.breakable_cg_runner.graph_pool = (5, 0)
+
+        with patch.dict(sys.modules, torch=NS(npu=npu)):
+            with self.assertRaisesRegex(ValueError, "independent graph pools"):
+                inventory.prepare_pool_renewal(global_reset)
+            npu.graph_pool_handle = lambda: calls.append(1) or (6, 0)
+            refresh = inventory.prepare_pool_renewal(global_reset)
+            self.assertFalse(calls)
+            main.pool = draft.pool = None
+            refresh()
+        self.assertEqual(calls, [1])
+        self.assertEqual(main.pool, (5, 0))
+        self.assertEqual(draft.pool, (6, 0))
+        self.assertEqual(draft.breakable_cg_runner.graph_pool, draft.pool)
+        main.pool = main.breakable_cg_runner.graph_pool = None
+        with self.assertRaisesRegex(RuntimeError, "retired handle"):
+            inventory.renew_pools(global_reset, lambda: (7, 0))
+
     def test_common_pool_renewal_after_retiring_all_owners(self):
         class Program:
             pass
@@ -179,7 +355,79 @@ class Inventory(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "still referenced"):
                 g.recapture()
             self.assertEqual(ops.count("renew"), 1)
+            self.assertEqual(g.snapshot()["pending_retirements"], 1)
             self.assertIsInstance(held, Program)
+            # Retrying an abort may not forget a reference from the failed
+            # retirement just because the manager's current table is empty.
+            with self.assertRaisesRegex(RuntimeError, "still referenced"):
+                g.recapture()
+            self.assertEqual(ops.count("renew"), 1)
+            del held
+            g.recapture()
+            self.assertTrue(g.snapshot()["ready"])
+            self.assertEqual(ops.count("renew"), 2)
+
+    def test_segment_alias_delays_pool_renewal_then_fused_capture_replays(self):
+        events = []
+
+        class Segment:
+            def replay(self):
+                events.append("replay")
+
+        class Capture:
+            def __init__(self, fused=False):
+                self.segments = [Segment().replay]
+                if not fused:
+                    self.segments.extend([lambda: None, Segment().replay])
+
+        d = Descriptor(4)
+        m = manager()
+        m.use_breakable_cg = True
+        m.pool = (1, 0)
+        probe = NS(capture_calls=0)
+
+        def capture(entry):
+            probe.capture_calls += 1
+            entry.capture = Capture(fused=True)
+
+        wrapper = m.breakable_cg_runner = NS(
+            entries={d: NS(batch_descriptor=d, capture=Capture())}, graph_pool=m.pool,
+            _capture=capture, _replay=lambda entry: entry.capture.segments[0]())
+        m.release_graphs = lambda: wrapper.entries.clear()
+
+        def renew(runner):
+            events.append("renew")
+            m.pool = (2, 0)
+
+        def rebuild():
+            wrapper.entries[d] = NS(batch_descriptor=d, capture=None)
+            wrapper._capture(wrapper.entries[d])
+
+        graph = Graphs(NS(vllm_config=NS(), cudagraph_manager=m, capture_model=rebuild))
+        graph.fence = lambda: None
+        leaked = wrapper.entries[d].capture.segments[-1]
+        modules = {
+            "torch": NS(npu=NS(synchronize=lambda: None)),
+            "vllm.config": NS(set_current_vllm_config=nullcontext),
+            "vllm_ascend.worker.sentinel": NS(graph_recovery=NS(_renew_graph_pool=renew)),
+            "vllm_ascend.device_allocator.sleep_mem_optimized": NS(
+                AclGraphSleepWakeupManager=lambda *_: NS(sleep=lambda: None)),
+        }
+        with patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(RuntimeError, "still referenced"):
+                graph.recapture()
+            self.assertEqual(events, [])
+            self.assertEqual(graph.snapshot()["pending_retirements"], 1)
+            del leaked
+            with graph.recordings(probe) as hits:
+                graph.recapture()
+            self.assertEqual(hits, dict.fromkeys(graph.labels, 1))
+            with graph.replay_probe():
+                wrapper._replay(wrapper.entries[d])
+            self.assertEqual(graph.replays, hits)
+        self.assertEqual(events, ["renew", "replay"])
+        self.assertEqual(graph.snapshot()["segment_graphs"], 1)
+        self.assertTrue(graph.snapshot()["ready"])
 
     def test_same_size_descriptors_cannot_cover_each_other(self):
         d = Descriptor(4)
@@ -204,6 +452,48 @@ class Inventory(unittest.TestCase):
         del m.graphs[ds[0]]
         m.graphs[replace(d, num_reqs=2)] = None
         self.assertFalse(g.snapshot()["ready"])
+
+    def test_separate_model_ownership_scopes_capture_but_never_replay(self):
+        d = Descriptor(8)
+        main, draft = manager(d), manager(d)
+        layer = NS()
+        model, proposer = NS(_modules={"layer": layer}), NS(_modules={})
+        runner = NS(model=model, cudagraph_manager=main, speculator=NS(model=proposer, cudagraph_manager=draft))
+        g = Graphs(runner)
+        scope = g.inventory.capture_owners
+        self.assertEqual(scope([layer]), ("target",))
+        layer.plan = NS()
+        self.assertEqual(scope([layer.plan]), ("target",))
+        proposer.shared = layer.plan
+        self.assertEqual(scope([layer.plan]), ())
+        del proposer.shared
+        self.assertEqual(scope([proposer]), ("draft",))
+        self.assertEqual(scope([layer, proposer]), ())
+        self.assertEqual(scope([NS()]), ())
+        c = NS(capture_calls=0, capture_owners=scope([layer]),
+               capture_members=[NS(site="model.layer.forward", target=NS(owner=layer))])
+        with g.recordings(c) as counts:
+            main._capture_stream(d)
+            c.capture_calls += 1
+            draft._capture_stream(d)
+        graph = g.snapshot()
+        self.assertEqual(set(counts), capture_keys(graph, ("target",)))
+        self.assertEqual(len(counts), 1)
+        self.assertEqual(len(evidence_keys(graph)), 2)
+        with self.assertRaisesRegex(ValueError, "unknown graph"):
+            capture_keys(graph, ("other",))
+        with self.assertRaisesRegex(ValueError, "unexpected graph owner"), g.recordings(c):
+            main._capture_stream(d)
+            c.capture_calls += 1
+            draft._capture_stream(d)
+            c.capture_calls += 1
+        with self.assertRaisesRegex(ValueError, "incomplete multi-owner"), g.recordings(c):
+            main._capture_stream(d)
+            c.capture_calls += 1
+        proposer._modules["shared"] = layer
+        self.assertEqual(scope([layer]), ())
+        with self.assertRaisesRegex(RuntimeError, "ownership changed"):
+            g.recording_labels(c)
 
     def test_mixed_and_draft_owners_keep_distinct_recordings(self):
         d = Descriptor(8)
@@ -237,6 +527,27 @@ class Inventory(unittest.TestCase):
         runner.speculator.decode_cudagraph_manager = manager(d)
         with self.assertRaisesRegex(RuntimeError, "manager changed"):
             g.snapshot()
+
+    def test_recording_error_traceback_cannot_pin_segmented_graphs(self):
+        class Capture:
+            pass
+
+        d = Descriptor(4)
+        m = manager()
+        m.use_breakable_cg = True
+        wrapper = m.breakable_cg_runner = NS(entries={d: NS(batch_descriptor=d, capture=Capture())},
+                                            _capture=lambda entry: None)
+        old = weakref.ref(wrapper.entries[d].capture)
+        graph = Graphs(NS(cudagraph_manager=m))
+        try:
+            with graph.recordings(NS(capture_calls=0, members=[NS(site="model.forward")])):
+                wrapper._capture(wrapper.entries[d])
+        except ValueError as exc:
+            self.assertIn("missing recording evidence", str(exc))
+            wrapper.entries.clear()
+            self.assertIsNone(old(), "the failed observation itself prevented graph recovery")
+        else:
+            self.fail("expected missing recording evidence")
 
     def test_hooks_removed_on_error_and_no_capture_on_lookup(self):
         d = Descriptor(4)

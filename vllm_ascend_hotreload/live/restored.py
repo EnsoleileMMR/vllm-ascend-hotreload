@@ -75,6 +75,7 @@ class Restored:
         self.reverting = reverting
         self.patch = patch
         self.plan = plan
+        self.capture_owners = getattr(plan, 'capture_owners', ())
 
     def _expect(self, key, graph):
         if key in self.expected:
@@ -168,7 +169,8 @@ class Restored:
 
     @property
     def capture_members(self):
-        return tuple(SimpleNamespace(site=name) for name in self.graphs)
+        targets = {m.site: m.target for m in getattr(self.patch, "members", ())}
+        return tuple(SimpleNamespace(site=name, target=targets.get(name)) for name in self.graphs)
 
     @property
     def capture_vector(self):

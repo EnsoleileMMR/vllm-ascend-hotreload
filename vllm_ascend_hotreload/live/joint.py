@@ -88,30 +88,45 @@ def _changed_kernels(recipe):
 
 
 def _extends(a, b):
-    def definitions(row):
-        return {key: (v["kind"], v["operation"], v["before"], v.get("previous_kind"), v.get("previous_import"))
-                for key, v in row["definitions"].items()}
+    def origins(row):
+        # A local kernel body edit, a specialization rebuild and a reviewed
+        # native substitute can all be versions of the same startup slot.
+        result = {key: ("import", binding) for key, binding in row["imports"].items()}
+        for key, item in row["definitions"].items():
+            if (item["kind"] == "triton" and item["operation"] in ("modify", "rebuild")
+                    and item["before"] and not item.get("previous_kind")):
+                result[key] = ("jit", item["before"])
+            else:
+                result[key] = (item["kind"], item["operation"], item["before"],
+                               item.get("previous_kind"), item.get("previous_import"))
+        for key, item in row.get("displaced", {}).items():
+            result[key] = (("jit", item["before"]) if item["kind"] == "triton"
+                           else ("displaced", item, row["imports"][key]))
+        return result
 
-    def contains(old, new):
-        return all(new.get(k) == v for k, v in old.items())
-
-    return (a["base"] == b["base"] and contains(a["imports"], b["imports"])
-            and contains(a.get("displaced", {}), b.get("displaced", {}))
-            and a.get("constants", {}).keys() <= b.get("constants", {}).keys()
-            and contains(definitions(a), definitions(b)))
+    current = origins(b)
+    return (a["base"] == b["base"] and a.get("constants", {}).keys() <= b.get("constants", {}).keys()
+            and all(current.get(key) == origin for key, origin in origins(a).items()))
 
 
 def inspect_modules(bundle, prior=None):
     """Dry-run validation. Do not import lazy modules or create a JIT object."""
     loaded = {}
+    for name, alias, parent, field, source in bundle.get("module_stores", ()):
+        namespace = vars(_module(name))
+        target = _module(parent)
+        if (type(target) is not ModuleType or namespace.get(alias) is not target
+                or source not in namespace or vars(target).get(field) is not namespace[source]):
+            raise ValueError("framework module binding changed: " + parent + "." + field)
     if bundle.get("artifacts"):
-        from .extensions import authenticate, _LIMIT, _RESIDENT
-        images = {authenticate(k, row).digest for k, row in bundle["artifacts"].items()}
-        if len(images | _RESIDENT.keys()) > _LIMIT:
-            raise ValueError("native residency budget reached, recycle Worker")
+        from .extensions import preflight
+        preflight(bundle["artifacts"])
     if prior and (not prior.sealed or not prior.owned() or not prior.live.keys() <= bundle["modules"].keys()):
         raise ValueError("joint predecessor changed")
     for name, change in bundle["modules"].items():
+        for key in change.get("displaced", {}):
+            if key not in change["imports"] or name + "." + key not in bundle.get("artifacts", {}):
+                raise ValueError("unverified native substitute: " + name + "." + key)
         retained = prior.recipe["modules"].get(name, {}) if prior else {}
         if retained:
             if prior.live[name] is not _module(name) or not _extends(retained, change):
@@ -141,7 +156,14 @@ def inspect_modules(bundle, prior=None):
     changed = _changed_kernels(bundle)
     if prior:
         changed.extend(prior.launches)
-    missing = set(consumers(changed)) - {row["symbol"] for row in bundle["changes"]}
+    from .dependencies import index
+    aliases = {}
+    from ..managed.changes import executor_metadata
+    missing = (set(index.consumers(changed, aliases_out=aliases))
+               - {row["symbol"] for row in bundle["changes"]} - executor_metadata(bundle))
+    for symbol, provider in bundle.get("overrides", {}).items():
+        if aliases.get(symbol) != provider:
+            raise ValueError("platform JIT override changed: " + symbol)
     if missing:
         raise ValueError("unresolved compiled dependency: " + sorted(missing)[0])
     return loaded
@@ -216,9 +238,18 @@ class Joint:
         self.reused = []
         self.recording_specs = [] if graph_roots else None
         self._build()
+        from .executors import CompiledLaunches
+        self.executors = CompiledLaunches(recipe, sites or {}, self.slots, self.replacements)
         from ..managed.changes import _closure
         self.in_graph = sorted((self.launches.keys() | self.helpers.keys())
                                & _closure(recipe["dependencies"], graph_roots))
+        captured = {path + "@executor" for name, route in recipe.get("executors", {}).items()
+                    if name in graph_roots for path in route["receivers"]}
+        for label, row in self.executors.sites.items():
+            self.helpers[label] = self.captures[label] = 0
+            if label in captured:
+                self.in_graph.append(label)
+            self._observe(Joint._watch_executor, row, label)
         self.recordings = {}
 
     def capture_vector(self):
@@ -268,6 +299,11 @@ class Joint:
         # and callers in one module share one dictionary of candidate globals.
         pending = set(modules)
         replaced = {}
+
+        def link(old, fresh, symbol):
+            if replaced.setdefault(id(old), (old, fresh, symbol))[1] is not fresh:
+                raise ValueError("ambiguous successor for shared binding: " + symbol)
+
         while pending:
             ready = [name for name in sorted(pending) if not any(
                 new and new[0] in pending and new[0] != name
@@ -294,7 +330,8 @@ class Joint:
                     displaced = change.get("displaced", {}).get(key)
                     if displaced and not inherited:
                         previous = _read(owner, key)
-                        _check_function(previous, displaced, symbol)
+                        if key not in retained.get("definitions", {}):
+                            _check_function(previous, displaced, symbol)
                         if displaced["kind"] == "triton":
                             self._observe(Joint._watch_kernel, previous, symbol, True)
                     else:
@@ -307,7 +344,7 @@ class Joint:
                             raise ValueError("extension binding differs from declaration")
                         value = prepare(symbol, artifact)
                         if (inherited or displaced) and value is not previous:
-                            replaced[id(previous)] = previous, value, symbol
+                            link(previous, value, symbol)
                         self._observe(Joint._watch_native, owner, key, symbol, artifact["sha256"], value)
                     else:
                         value = imported(new, True)
@@ -325,13 +362,18 @@ class Joint:
                     if item["source"]:
                         fresh = self._definition(name, key, change, item, env)
                     previous_kind = (item["kind"] if key in retained.get("definitions", {}) else
+                                     "native" if key in retained.get("displaced", {}) else
                                      "import" if "previous_import" in item
                                      else item.get("previous_kind", item["kind"]))
+                    if previous_kind == "native" and (
+                            self.prior.entries.get(full) is not old
+                            or sum(entry is old for entry in self.prior.entries.values()) != 1):
+                        raise ValueError("ambiguous native predecessor: " + full)
                     if previous_kind == "triton" and old is not _MISSING:
                         self._observe(Joint._watch_kernel, old, full, True)
                     if old is not _MISSING and previous_kind != "import" and (
                             item["kind"] == "triton" or item["kind"] != previous_kind):
-                        replaced[id(old)] = (old, fresh, full)
+                        link(old, fresh, full)
                     if item["kind"] == "triton":
                         if full in self.launches:
                             self._observe(Joint._watch_kernel, fresh, full)
@@ -348,9 +390,9 @@ class Joint:
                             fresh = old
                         self._observe(Joint._watch_helper, fresh, full, item["source"], name, key)
                     elif old is not _MISSING:
-                        replaced[id(old)] = (old, fresh, full)
+                        link(old, fresh, full)
                         if type(old) in (staticmethod, classmethod):
-                            replaced[id(old.__func__)] = old.__func__, fresh, full
+                            link(old.__func__, fresh, full)
                     if linked:
                         self.slots.add(obj, field, fresh)
                     if obj is owner:
@@ -496,6 +538,31 @@ class Joint:
         # A signature replacement first writes the real code, then its probe.
         self.probes.entries[(id(fn), "__code__")] = fn, "__code__", code, probe
 
+    def _record_program(self, symbol, compiled, capture):
+        self.launches[symbol] += 1
+        if capture:
+            self.captures[symbol] += 1
+        binary = getattr(compiled, "hash", None)
+        if not isinstance(binary, (str, bytes)) or not binary.strip():
+            self.unidentified += 1
+        else:
+            raw = binary.encode() if isinstance(binary, str) else binary
+            self.binaries[sha256(raw).hexdigest()] += 1
+
+    def _watch_executor(self, row, label):
+        import torch
+        capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+
+        def record(program):
+            active = capture and capture()
+            self._record_program(row.symbol, program, active)
+            self.observations.record(row.symbol, row.fresh, (), {}, program, bool(active), caller=label)
+            self.helpers[label] += 1
+            if active:
+                self.captures[label] += 1
+
+        row.probe(self.probes, record)
+
     def _watch_kernel(self, kernel, symbol, retired=False):
         import torch
         # An autotuner can discard the compiled handle returned by run().
@@ -513,8 +580,8 @@ class Joint:
                 if retired:
                     self.retired_calls += 1
                 else:
-                    self.launches[symbol] += 1
                     recording = bool(self.recording_specs is not None and capture and capture())
+                    self._record_program(symbol, compiled, recording)
                     self.observations.record(symbol, kernel, args, kwargs, compiled, recording)
                     if parameters:
                         values = dict(zip(getattr(kernel, "arg_names", ()), args))
@@ -524,14 +591,6 @@ class Joint:
                             self.parameters[symbol] = actual
                         else:
                             self.parameter_misses += 1
-                    if capture and capture():
-                        self.captures[symbol] += 1
-                    binary = getattr(compiled, "hash", None)
-                    if not isinstance(binary, (str, bytes)) or not binary.strip():
-                        self.unidentified += 1
-                    else:
-                        raw = binary.encode() if isinstance(binary, str) else binary
-                        self.binaries[sha256(raw).hexdigest()] += 1
             return compiled
 
         self.probes.add(kernel, "run", observed)
@@ -560,7 +619,14 @@ class Joint:
                     current = current.__func__
                     if type(previous) in (staticmethod, classmethod):
                         previous = previous.__func__
+                # Two old kernels may now share one fused native callable.
+                # Existing aliases have individual undo records, but a new
+                # alias cannot be assigned to either predecessor by guessing.
+                if id(current) in reverse and reverse[id(current)][1] is not previous:
+                    previous = _MISSING
                 reverse[id(current)] = current, previous, symbol
+        if self.executors and self.sealed:
+            reverse.update(self.executors.undo_links())
         late = references(reverse, self.roots, skip=self.slots.entries, excluded=created, rollback=True)
         self.slots.adopt_undo(late)
 
@@ -570,6 +636,8 @@ class Joint:
         if not self.slots.owned(self.probes.written) or self.probes.written and not self.probes.owned():
             return False
         if self.sealed and self.installed:
+            if not self.executors.current():
+                return False
             return all(slot in self.probes.written or _read(obj, key) is expected
                        for slot, (obj, key, expected) in self.guards.items())
         return True
@@ -577,12 +645,18 @@ class Joint:
     def install(self, observe):
         self._discover_bindings()
         self.slots.write(True)
+        if self.executors:
+            for row in self.executors.tables:
+                row.rebuild()
+            self.rebound += self.executors.bind(self.roots, self.slots)
         self.installed = True
         if observe:
             self.probes.write(True)
 
     def seal(self):
         self.probes.write(False)
+        if self.executors and self.probes.entries and self.installed:
+            self.executors.unwatch(self.probes, self.roots)
         if self.entries and self.probes.entries:
             # A late from-import during verification can retain an observer
             # even when the declaring module already has its built-in back.
@@ -600,9 +674,11 @@ class Joint:
         # in the same undo log before the final uninstrumented verification.
         self._discover_bindings()
         self.slots.write(True)
+        self.rebound += self.executors.bind(self.roots, self.slots)
         # Freeze the exact installed version, including declarations in a
         # newly added module and unchanged aliases inherited from any parent.
         self.guards = self.prior.guards.new_child() if self.prior else ChainMap()
+        self.executors.guard(self.guards)
         for entry, (owner, key, _, value) in self.slots.entries.items():
             self.guards[entry] = owner, key, value
         for name, change in self.recipe["modules"].items():
@@ -634,7 +710,7 @@ class Joint:
 
     def retire_trial(self):
         """Exclusively lend back bounded programs after verified immediate undo."""
-        if (self.slots.written or self.probes.entries or self.retired_calls or self.unidentified
+        if (self.executors or self.slots.written or self.probes.entries or self.retired_calls or self.unidentified
                 or self.parameter_misses):
             return
         for symbol, (lease, obj) in self.leaves.items():
@@ -654,6 +730,7 @@ class Joint:
 
     def stats(self):
         return {"helpers": dict(self.helpers), "launches": dict(self.launches),
+                **self.executors.stats(),
                 **({"cpu_mirrors": self.view_evidence} if self.mirrors else {}),
                 **({"native": dict(self.native)} if self.entries else {}),
                 "reused_jit": list(self.reused),

@@ -297,13 +297,9 @@ flowchart TB
 
 #### 覆盖数据与剩余缺口
 
-**离线规划覆盖率为 96.9%。** 在 vLLM-Ascend 快照 `757d219` 的 145 个文件中，323 个显式 Triton 定义全部被识别。逐个模拟修改函数体时，313 个能生成联合计划。真实 NPU 热加载还需验证新内核发射、旧路径退出、精度和恢复。
+**离线规划覆盖率为 97.83%（316/323）。** 在 vLLM-Ascend 快照 `757d219` 的 145 个文件中，逐个模拟修改 Triton 函数体时，能生成联合计划的定义从 313 个增加到 316 个。剩余 7 个在本仓内缺少发射入口，涉及 Mamba、Thinking Budget 和 DFlash。真实 NPU 热加载还需验证新内核发射、旧路径退出、精度和恢复。
 
-| 未通过的机制 | 定义数 | 涉及场景 |
-|---|---:|---|
-| 平台 Kernel Override 注册 | 5 | Mamba、Thinking Budget、Logprob |
-| 启动时模块属性替换 | 4 | Mamba、Batch Memcpy、DFlash |
-| 直接调用已编译执行器 | 1 | KDA State Copy |
+新增的缓存执行器、多图归属和跨版本切换路径已覆盖 CPU 测试。参见[跨层更新时检查什么](docs/JOINT.zh-CN.md#跨层更新时检查什么)和[离线覆盖范围](docs/EVOLUTION.zh-CN.md#如何衡量进展)。
 
 在仓库根目录运行[离线扫描工具](tools/triton_coverage.py)，可生成包含定义位置、候选依赖、规划结果和阻塞位置的逐项清单。
 

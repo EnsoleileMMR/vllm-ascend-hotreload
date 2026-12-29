@@ -39,12 +39,34 @@ def _mapping(obj):
     return {}
 
 
+def stored_slots(obj):
+    """Yield initialized Python storage slots, including inherited ones, without properties."""
+    cls = type(obj)
+    for base in type.__getattribute__(cls, "__mro__"):
+        if "__slots__" not in vars(base):
+            continue
+        for name, slot in vars(base).items():
+            if type(slot) is types.MemberDescriptorType and _descriptor(cls, name) is slot:
+                try:
+                    value = slot.__get__(obj, cls)
+                except AttributeError:
+                    continue
+                yield name, value
+
+
+def stored_fields(obj):
+    """Read inherited slots before falling back to instance storage."""
+    data = _mapping(obj)
+    slots = dict(stored_slots(obj))
+    return data | slots if slots else data
+
+
 def _fields(obj):
     if type(obj) in (tuple, list):
         return enumerate(obj)
     if type(obj) is dict:
         return obj.items()
-    return _mapping(obj).items()
+    return stored_fields(obj).items()
 
 
 def _function(value):
@@ -183,6 +205,30 @@ class Inventory:
                  for key, obj in runner.get_model().named_modules(remove_duplicate=False)]
         counts = Counter(id(obj) for _, obj in paths)
         shared = [(path, obj) for path, obj in paths if counts[id(obj)] > 1]
+        # Static forward context is a second root for opaque operators. Its
+        # layer names often contain dots and are not object expressions.
+        # Prefer named_modules() and visit each additional layer only once.
+        fields = stored_fields(runner)
+        config = stored_fields(fields.get("vllm_config")).get("compilation_config")
+        contexts = {}
+        for parent in (fields.get("compilation_config"), config):
+            context = stored_fields(parent).get("static_forward_context")
+            if type(context) is dict:
+                contexts[id(context)] = context
+        if contexts:
+            labels = {name for name, _ in paths}
+            for context in contexts.values():
+                if len(context) > _MAX_ENTRIES:
+                    raise ValueError("static forward context exceeds discovery budget")
+                for key, layer in context.items():
+                    if (type(key) is not str or id(layer) in counts or not _supported(layer, module)):
+                        continue
+                    label = "model._ctx_" + digest(key)[:24]
+                    if label in labels:
+                        raise ValueError("ambiguous static forward context layer")
+                    labels.add(label)
+                    counts[id(layer)] = 1
+                    paths.append((label, layer))
         return cls([("runner", runner), ("worker", worker), *paths], module, shared=shared)
 
     def receivers(self, identity):

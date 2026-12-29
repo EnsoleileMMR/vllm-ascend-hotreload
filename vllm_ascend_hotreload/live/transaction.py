@@ -12,7 +12,7 @@ import uuid
 
 from . import tx_metrics
 from .plan import classify
-from .graph_runtime import Verification, evidence_keys
+from .graph_runtime import Verification, capture_keys
 from . import host, quota_control, schedule_control
 from .reference import approval, limit_difference, reference, valid_prior
 from ..managed import progress
@@ -489,7 +489,7 @@ def _check_execution(initial, built, snapshot, plan, engine, undo):
     if plan.get("targets"):
         plan = {**plan, "targets": local_targets(plan["targets"], engine)}
     for a, b, w in zip(initial, built, snapshot):
-        required = evidence_keys(w["graph"]) if not engine else set()
+        required = capture_keys(w["graph"], plan.get("capture_owners")) if not engine else set()
         if not engine:
             _require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(plan["recapture"]),
                      "unexpected graph rebuild count")
@@ -596,6 +596,8 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         if any(row["lineage"] != program.code_stack for row in initial["engine"]):
             raise Uncertain("scheduler publication lineage mismatch")
     definitions = spec["site"].startswith("definitions.")
+    if work and work.coverage == "diff" and definitions and not undo:
+        data["diff_coverage"] = True
     approval = None
     if definitions and not undo and owner == "worker":
         from ..managed.restart_reference import expected as cold_target
@@ -739,7 +741,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             _require(program.code_stack and digest == prior, "wrong parent publication")
         plan = _combined_plan(owner, plans)
         if use_light and not undo:
-            fields = ("site", "kind", "variant", "recapture", "targets", "capture_targets", "decode_layers", "levels", "owner")
+            fields = ("site", "kind", "variant", "recapture", "targets", "capture_targets", "capture_owners", "decode_layers", "levels", "owner")
             if any(out["plan"].get(k) != plan.get(k) for k in fields):
                 raise Refused("prepared scope differs from LIGHT request plan", outcome="NOT_APPLIED")
         if use_light:
@@ -796,8 +798,12 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             if work and (definitions or instrumented) and not undo:
                 # Exercise branches missing from fixed canaries before inspecting
                 # counters. The timed run after sealing never includes probes.
+                start = tick()
                 prior = {role: await call(c, "status") for role, call in dispatch.items()}
                 check(prior, "built", digest)
+                if work.coverage:
+                    out["timings"]["coverage_read"] = tick() - start
+                    out["phase_coverage"] = {"status": "UNKNOWN"}
                 try:
                     await work.sample(c, "instrumented")
                 except Refused:
@@ -807,6 +813,12 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                     raise
             snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
             check(snapshot, "built", digest)
+            if prior is not None and work.coverage:
+                from .coverage import collect
+                out["phase_coverage"] = collect(out, spec, built, prior, snapshot)
+                if work.coverage == "diff":
+                    from .diff_coverage import collect_points
+                    out["diff_coverage"] = collect_points(out["phase_coverage"], prepared, built, prior, snapshot)
             if session:
                 try:
                     reference = {**wanted, "basis": "approved_cold_digest"} if approval else wanted
@@ -850,7 +862,8 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                     graph, records = w["graph"], w["recordings"] or {}
                     if (not stats["sealed"] or not stats["current"] or stats["errors"] or joint.get("probes")
                             or not graph["ready"] or graph["rebuilds"] <= a["graph"]["rebuilds"]
-                            or not records or set(records) != evidence_keys(graph) or min(records.values()) < 1
+                            or not records or set(records) != capture_keys(graph, plan.get("capture_owners"))
+                            or min(records.values()) < 1
                             or sum(records.values()) > min(w["capture_hits"], stats["capture_calls"])):
                         raise Uncertain("cannot verify the recovered graph")
                     out["recovery_capture"].append({
@@ -1496,6 +1509,12 @@ async def handle(c, action, body):
             cap = operation.pop("max_level", "L4")
             _require(isinstance(cap, str) and re.fullmatch("L[0-6]", cap), "invalid max_level")
             benchmark = operation.pop("benchmark", 0)
+            mode = None
+            if "coverage" in operation:
+                from .coverage import MODES, eligible
+                mode = operation.pop("coverage")
+                _require(trial and mode in MODES and "workload" in operation,
+                         "coverage requires a trial with a workload")
             work = None
             if "workload" in operation:
                 from ..managed.workload import Probe, check_engine
@@ -1507,7 +1526,7 @@ async def handle(c, action, body):
                     check_engine(c, batch_spec, expected)
                 except Exception as exc:
                     raise Refused("unavailable workload: " + str(exc)[:200]) from exc
-                work = Probe(batch_spec, expected, out)
+                work = Probe(batch_spec, expected, out, coverage=mode)
             ref = None
             if "logprob_ref" in operation:
                 from ..managed.reference import check_engine
@@ -1547,6 +1566,8 @@ async def handle(c, action, body):
                          "cannot reject a rank for non-Worker changes")
                 _can_publish(c, spec)
                 out["plan"] = await describe(c, spec)
+                if mode:
+                    _require(eligible(out["plan"]), "coverage requires an L0 Python definition trial")
                 _require(all(int(x[1:]) <= int(cap[1:]) for x in out["plan"]["levels"]),
                          "required change exceeds max_level")
             if not calibrate:

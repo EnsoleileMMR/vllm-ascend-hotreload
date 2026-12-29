@@ -1,5 +1,6 @@
 """Exercise independent cold and live Workers with real signed source and receipt handling."""
 import asyncio
+from contextlib import ExitStack
 from copy import deepcopy
 import importlib.util
 import json
@@ -37,6 +38,8 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         fixture.Transactions.setUp(self)
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -67,12 +70,14 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         os.environ.update(env)
         self.create(shapes)
         self.aliases = []
+        self.modules = []
         for rank in self.client.workers:
             path = session / "cold" / PATH if cold else self.installed
             # Model a separate interpreter for each rank. They must not share the function object.
             spec = importlib.util.spec_from_file_location(NAME, path)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
+            self.modules.append(module)
             runner = rank.model_runner
             runner.model = module.Model()
             runner.get_model = lambda r=runner: r.model
@@ -255,6 +260,192 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             damaged = deepcopy(kept["evidence"])
             damaged.pop(field)
             self.assertFalse(ref.verified(damaged, kept["plan"], "apply"))
+
+    async def test_trial_coverage_splits_real_signed_entry_counters(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        service = self.deploy("phases")
+        self.file.write_bytes(EQUAL)
+        msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo),
+                   workload=dict(prompts=[[1, 2]], max_tokens=1))
+
+        async def stream(c, tokens, workload):
+            if custom:
+                for f in self.aliases:
+                    f()
+            return [[[1]]], {}
+
+        def fixed_without_forward(rank, index):
+            rank.model_runner.model.compute_logits(fixture.torch.tensor([1.0, 2.0, 3.0]))
+
+        original = fixture.Rank.step
+        # The fixture supports generate() only. Simulate the separate workload stream.
+        with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+            for fixed, custom in ((True, False), (False, True), (True, True), (False, False)):
+                request = dict(msg, coverage="phases", request_id=f"count-{int(fixed)}-{int(custom)}")
+                with patch.object(fixture.Rank, "step", original if fixed else fixed_without_forward):
+                    result = await service.handle(request)
+                if fixed or custom:
+                    self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:600])
+                else:
+                    self.assertEqual(result["evidence"]["outcome"], "NOT_HIT")
+                counts = quick.compact(result)["coverage"]["by_phase"]
+                self.assertEqual(counts, {"status": "COMPLETE", "canary": 2 * fixed, "workload": 2 * custom})
+                replay = await service.handle(request)
+                self.assertTrue(replay["replayed"])
+                self.assertEqual(quick.compact(replay)["coverage"]["by_phase"], counts)
+                conflict = await service.handle({**msg, "request_id": request["request_id"]})
+                self.assertEqual(conflict["code"], "REQUEST_CONFLICT")
+            custom = True
+            default = await service.handle(dict(msg, request_id="default"))
+            self.assertEqual(default["code"], "TRIAL_RESTORED")
+            self.assertNotIn("phase_coverage", default["evidence"])
+            self.assertNotIn("by_phase", quick.compact(default)["coverage"])
+            self.aliases_are(3)
+
+    async def test_diff_trial_binds_original_lines_and_retires_before_unwrapped_measurements(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        from vllm_ascend_hotreload.managed.planner import digest
+        service = self.deploy("diff")
+        # The empty line and comment disappear in the signed ast.unparse source.
+        self.file.write_bytes(BEFORE.replace(
+            b"        return torch", b"\n        # short circuit\n        if self.training and self.training:\n"
+            b"            return torch.tensor([1.0, 2.0, 3.0]).clone()\n        return torch"))
+        batch = dict(prompts=[[1]], max_tokens=1)
+        plan = await service.handle(dict(action="plan", worktree=str(self.repo), auto_resolve=True, workload=batch))
+        self.assertEqual(plan["code"], "PLANNED", str(plan)[:500])
+        request = dict(action="trial", request_id="coverage", coverage="diff", plan_id=plan["plan_id"])
+        observed = []
+
+        async def stream(c, tokens, workload):
+            for f in self.aliases:
+                observed.append(any(k.startswith("_ascend_hr_hit_") for k in f.__globals__))
+                with patch.object(f.__self__, "training", False):
+                    f()
+            return [[[1]]], {}
+
+        with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+            result = await service.handle(request)
+        self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:700])
+        report = quick.compact(result)["coverage"]["diff"]
+        self.assertEqual(report["status"], "COMPLETE", report)
+        rhs = next(p for p in report["points"] if p["path"].endswith(".values[1]"))
+        self.assertEqual((rhs["span"][0], rhs["canary"]["start"], rhs["workload"]["start"]), (6, 2, 0))
+        self.assertEqual(rhs["status"], "MISS")
+        self.assertEqual(observed, [False] * 2 + [True] * 2 + [False] * 4)
+        self.assertEqual(quick.compact(await service.handle(request))["coverage"]["diff"], report)
+        for module in self.modules:
+            self.assertFalse(any(k.startswith("_ascend_hr_hit_") for k in vars(module)))
+        for key, value in (("variant", "wrong"), ("rows", []), ("maps", {})):
+            damaged = deepcopy(result)
+            damaged["evidence"]["diff_coverage"][key] = value
+            self.assertEqual(quick.compact(damaged)["coverage"]["diff"], {"status": "UNKNOWN"})
+        for kind in ("reordered", "decreasing", "different_schema", "missing_rank", "lost_edit", "duplicate_edit"):
+            damaged = deepcopy(result)
+            raw = damaged["evidence"]["diff_coverage"]
+            symbol = next(iter(raw["maps"]))
+            if kind == "reordered":
+                raw["rows"].reverse()
+            elif kind == "decreasing":
+                raw["rows"][0]["counts"][symbol][1][0] += 100
+            elif kind == "different_schema":
+                raw["maps"][symbol]["points"][0]["span"][0] += 1
+            elif kind in ("lost_edit", "duplicate_edit"):
+                # An internally consistent transport digest cannot replace the independent inventory.
+                point = next(p for p in raw["maps"][symbol]["points"] if p["role"] == "change")
+                if kind == "lost_edit":
+                    point.pop("edits")
+                    point["role"] = "context"
+                else:
+                    point["edits"].append(point["edits"][0])
+                raw["map_id"] = digest(raw["maps"])
+            else:
+                raw["rows"].pop()
+            self.assertEqual(quick.compact(damaged)["coverage"]["diff"], {"status": "UNKNOWN"})
+        self.aliases_are(3)
+
+    async def test_diff_successor_compares_with_active_parent_instead_of_launch_tree(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        service = self.deploy("successor")
+        msg = dict(auto_resolve=True, worktree=str(self.repo))
+        body = BEFORE.replace(b"return torch", b"x = 0\n        return torch")
+        self.file.write_bytes(body)
+        first = await service.handle(dict(msg, action="trial", request_id="initial"))
+        self.assertEqual(first["code"], "TRIAL_RESTORED", str(first)[:600])
+        keep = await service.handle(dict(action="apply", trial_id="initial", request_id="keep"))
+        self.assertEqual(keep["code"], "COMMITTED")
+        self.file.write_bytes(body.replace(b"3.0])", b"3.0]).clone()"))
+
+        async def stream(c, tokens, workload):
+            for alias in self.aliases:
+                alias()
+            return [[[1]]], {}
+
+        with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+            res = await service.handle(dict(msg, action="trial", request_id="next", coverage="diff",
+                                            workload=dict(prompts=[[1, 2]], max_tokens=1)))
+        self.assertEqual(res["code"], "TRIAL_RESTORED", str(res)[:600])
+        report = quick.compact(res)["coverage"]["diff"]
+        self.assertEqual(report["status"], "COMPLETE", report)
+        self.assertEqual([(p["path"], p["status"]) for p in report["points"]], [("body[1]", "HIT")])
+        undo = await service.handle(dict(action="rollback", request_id="undo"))
+        self.assertEqual(undo["code"], "ROLLED_BACK")
+        self.aliases_are(3)
+
+    async def test_diff_trial_reconciles_each_region_against_the_installed_parent(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        service = self.deploy("regions")
+        msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo))
+        parent = BEFORE.replace(
+            b"        return torch", b"        if self.training and (self.training or bool(self.training)):\n"
+            b"            return torch.tensor([1.0, 2.0, 3.0])\n        return torch")
+        self.file.write_bytes(parent)
+        trial = await service.handle(dict(msg, request_id="parent"))
+        self.assertEqual(trial["code"], "TRIAL_RESTORED")
+        keep = await service.handle(dict(action="apply", trial_id="parent", request_id="keep"))
+        self.assertEqual(keep["code"], "COMMITTED")
+        base = parent.replace(b"3.0])\n    def", b"3.0]).clone()\n    def")
+
+        async def stream(c, tokens, workload):
+            for alias in self.aliases:
+                with patch.object(alias.__self__, "training", training):
+                    alias()
+            return [[[1]]], {}
+
+        async def run(name, source):
+            self.file.write_bytes(source)
+            with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+                result = await service.handle(dict(msg, request_id=name, coverage="diff",
+                                                   workload=dict(prompts=[[1]], max_tokens=1)))
+            self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:500])
+            return quick.compact(result)["coverage"]["diff"]
+
+        for training in (True, False):
+            report = await run("combined-" + str(int(training)), base.replace(b" or bool", b" and bool"))
+            self.assertEqual(report["status"], "COMPLETE", report)
+            inner, ret = [p for p in report["points"] if p["role"] == "change"]
+            self.assertEqual(inner["edits"], ["body[0].test.values[1].op"])
+            self.assertEqual(inner["precision"], "condition")
+            self.assertEqual(inner["canary"]["start"], 2)
+            self.assertEqual(inner["workload"]["start"], 2 if training else 0)
+            self.assertEqual(inner["status"], "HIT" if training else "MISS")
+            self.assertEqual(ret["precision"], "statement")
+            self.assertEqual(ret["status"], "MISS" if training else "HIT")
+        report = await run("ambiguous", base.replace(b"self.training and", b"self.training and self.training and"))
+        self.assertEqual(report["status"], "PARTIAL", report)
+        self.assertIn("AMBIGUOUS_MOVE_OR_REPEAT", [o["reason"] for o in report["omitted"]])
+        self.assertEqual([p["path"] for p in report["points"] if p["role"] == "change"], ["body[1]"])
+        undo = await service.handle(dict(action="rollback", request_id="undo"))
+        self.assertEqual(undo["code"], "ROLLED_BACK")
+        self.aliases_are(3)
+
+    async def test_coverage_requires_a_frozen_workload_and_supported_mode(self):
+        service = self.deploy("invalid")
+        self.file.write_bytes(EQUAL)
+        msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo), coverage="phases")
+        for i, extra in enumerate(({}, dict(coverage="all", workload=dict(prompts=[[1]], max_tokens=1)))):
+            result = await service.handle({**msg, **extra, "request_id": f"bad-{i}"})
+            self.assertEqual(result["code"], "INVALID_COVERAGE", str(result)[:500])
+        self.assertEqual(service.transactions_started, 0)
 
     @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_trial_and_retained_successors_revert_to_their_real_parent(self):
@@ -500,6 +691,169 @@ class LiveScheduler(Scheduler):
         changed = deepcopy(trial["evidence"])
         changed["restoration"]["workers"][1]["graph"]["replays"]["2"] = 0
         self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
+
+    async def test_target_only_refresh_replays_both_target_and_draft_on_each_worker(self):
+        from types import SimpleNamespace as NS
+
+        from vllm_ascend_hotreload.live.graph import Graphs
+
+        service = self.deploy("draft", shapes=(1, 2))
+
+        def add_draft(rank):
+            runner = rank.model_runner
+            main = runner.cudagraph_manager
+            draft = NS(graphs={d: fixture.Program(p.output) for d, p in main.graphs.items()}, needs_capture=lambda: True, _graphs_captured=True,
+                       _capture_stream=lambda desc: None)
+            draft.run_fullgraph = lambda desc: draft.graphs[desc].replay()
+            runner.speculator = NS(model=fixture.Model(), cudagraph_manager=draft)
+            graph = rank.participant.graphs = Graphs(runner)
+            graph.prepare_recapture = graph.validate_hooks
+            target_step = rank.step
+
+            def step(index):
+                target_step(index)
+                draft.run_fullgraph(fixture.Batch(index + 1))
+
+            def capture():
+                for m, model in ((main, runner.model), (draft, runner.speculator.model)):
+                    for d in m.graphs:
+                        m._capture_stream(d)
+                        m.graphs[d] = fixture.Program(model.forward())
+                graph._finish_capture()
+
+            rank.step = step
+            graph.recapture = capture
+
+        for rank in self.client.workers:
+            add_draft(rank)
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        self.file.write_bytes(EQUAL)
+        first = await service.handle({**msg, "action": "apply", "request_id": "first"})
+        self.assertEqual(first["code"], "COMMITTED", str(first)[:740])
+        self.assertEqual(first["plan"]["runtime"]["capture_owners"], ["target"])
+        self.file.write_bytes(EQUAL.replace(b".clone()", b".clone().clone()"))
+        trial = await service.handle({**msg, "action": "trial", "request_id": "second"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:740])
+        for result in (trial["evidence"], trial["evidence"]["restoration"]):
+            for row in result["workers"]:
+                graph = row["graph"]
+                self.assertEqual(len(graph["replays"]), 4)
+                self.assertEqual(set(row["recordings"]), {
+                    k for k, desc in graph["descriptors"].items() if desc["owner"] == "target"})
+        broken = deepcopy(trial["evidence"])
+        graph = broken["workers"][0]["graph"]
+        key = next(k for k, desc in graph["descriptors"].items() if desc["owner"] == "draft")
+        graph["replays"].pop(key)
+        self.assertFalse(ref.verified(broken, trial["plan"], "trial"))
+        undo = await service.handle({"action": "rollback", "request_id": "undo"})
+        self.assertEqual(undo["code"], "ROLLED_BACK", str(undo)[:500])
+        self.assert_clean()
+
+    def deploy_jit(self, startup):
+        from types import ModuleType
+
+        from tests.test_joint_revision import Kernel
+
+        triton = ModuleType("triton")
+        triton.jit = Kernel
+        self.stack.enter_context(patch.dict(sys.modules, triton=triton))
+        self.installed.write_bytes(startup)
+        self.file.write_bytes(startup)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "jit model")
+        service = self.deploy("joint-graphs", shapes=(1, 2))
+        for rank, module in zip(self.client.workers, self.modules):
+            # The CPU fixture has two interpreters' worth of globals but a
+            # single sys.modules. Select each actual namespace for its RPC.
+            def run(action, data, run=rank.participant.run, module=module):
+                sys.modules[NAME] = module
+                return run(action, data)
+            rank.participant.run = run
+        return service
+
+    async def test_cached_executor_rebuilds_and_restores_under_graph_transaction(self):
+        from tests.test_joint_revision import EXECUTOR, Kernel, Program
+        self.stack.enter_context(patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True))
+        startup = EXECUTOR.replace("+= 1", "+= 0").encode() + BEFORE.replace(
+            b"    def forward(self):", b"    def __init__(self):\n        super().__init__()\n"
+            b"        self.plan = Layer()\n    def forward(self):").replace(
+            b"return torch.tensor([1.0, 2.0, 3.0])",
+            b"x = torch.tensor([1.0, 2.0, 3.0])\n        self.plan.forward(x)\n        return x")
+        service = self.deploy_jit(startup)
+        for forward in self.aliases:
+            forward()
+        holders = [f.__self__.plan._kernel for f in self.aliases]
+        parents = [h._compiled_cache for h in holders]
+        self.file.write_bytes(startup.replace(b"+= 0", b"-= 0"))
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        trial = await service.handle({**msg, "action": "trial", "request_id": "direct"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:1200])
+        self.assertEqual(trial["plan"]["source"]["executor_sites"], ["model.plan.forward"])
+        self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
+        for field in ("compiled_programs", "executor_specializations"):
+            bad = deepcopy(trial["evidence"])
+            bad["workers"][1]["active"]["stats"]["joint"].pop(field)
+            self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
+        for h, parent in zip(holders, parents):
+            self.assertIs(h._compiled_cache, parent)
+        keep = await service.handle({"action": "apply", "trial_id": "direct", "request_id": "keep"})
+        self.assertEqual(keep["code"], "COMMITTED", str(keep)[:900])
+        for rank, h, parent in zip(self.client.workers, holders, parents):
+            self.assertIsNot(h._compiled_cache, parent)
+            stats = rank.participant.active.stats()["joint"]
+            self.assertEqual(stats["compiled_programs"], 1)
+            for size in ("1", "2"):
+                self.assertGreater(stats["recordings"][size]["model.plan.forward@executor"], 0)
+        rollback = await service.handle({"action": "rollback", "request_id": "undo-direct"})
+        self.assertEqual(rollback["code"], "ROLLED_BACK", str(rollback)[:900])
+        for h, parent in zip(holders, parents):
+            self.assertIs(h._compiled_cache, parent)
+        self.assert_clean()
+
+    @unittest.skipUnless(sys.platform == "linux", "private native directory")
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
+    async def test_retained_graph_switches_between_jit_and_native_with_rank_evidence(self):
+        from hashlib import sha256
+        header = b"import triton\n@triton.jit\ndef launch(x):\n    x[0] += 0\n"
+        startup = header + BEFORE.replace(b"return torch.tensor([1.0, 2.0, 3.0])",
+            b"x = torch.tensor([1.0, 2.0, 3.0])\n        launch[(1,)](x)\n        return x")
+        service = self.deploy_jit(startup)
+
+        msg = {"worktree": str(self.repo), "auto_resolve": True}
+        changed = startup.replace(b"+= 0", b"+= 0.0").replace(b"return x\n", b"return x.clone()\n")
+        self.file.write_bytes(changed)
+        first = await service.handle({**msg, "action": "apply", "request_id": "jit"})
+        self.assertEqual(first["code"], "COMMITTED", str(first)[:900])
+        builds = self.root / "private-images"
+        service.workspace.enroll_native(builds)
+        payload = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00" + bytes(62)
+        digest = sha256(payload).hexdigest()
+        receipt = json.dumps({"module": "rsi_example", "entry": "op", "kind": "example",
+                              "abi": 1, "sha256": digest}).encode()
+        for suffix, content in ((".so", payload), (".json", receipt)):
+            path = builds / (digest + suffix)
+            path.write_bytes(content)
+            path.chmod(0o600)
+        manifest = self.repo / "hr-ops" / "rsi_example.json"
+        manifest.parent.mkdir()
+        manifest.write_bytes(receipt)
+        self.file.write_bytes(startup.replace(header, b"import triton\nfrom rsi_example import op as launch\n")
+                              .replace(b"launch[(1,)](x)\n        return x", b"return launch(x)"))
+        with patch("vllm_ascend_hotreload.live.extensions.prepare", return_value=abs):
+            second = await service.handle({**msg, "action": "apply", "request_id": "native"})
+        self.assertEqual(second["code"], "COMMITTED", str(second)[:900])
+        manifest.unlink()
+        self.file.write_bytes(changed.replace(b"+= 0.0", b"-= 0.0").replace(b"x.clone()", b"x.clone().clone()"))
+        trial = await service.handle({**msg, "action": "trial", "request_id": "jit-again"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:900])
+        self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
+        bad = deepcopy(trial["evidence"])
+        bad["restoration"]["workers"][1]["active"]["stats"]["joint"]["native"].clear()
+        self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
+        for rid in ("undo-native", "undo-jit"):
+            result = await service.handle({"action": "rollback", "request_id": rid})
+            self.assertEqual(result["code"], "ROLLED_BACK", str(result)[:900])
+        self.assert_clean()
 
     @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_retained_graph_successor_rebuilds_and_verifies_its_actual_parent(self):

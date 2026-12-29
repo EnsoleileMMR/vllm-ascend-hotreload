@@ -13,6 +13,14 @@ def _graphs(graph):
     return tuple(sorted(graph.get("descriptors", {}))) or tuple(map(str, graph.get("shapes", ())))
 
 
+def _capture_graphs(graph, proposal):
+    """Only recorded calls may be scoped to a proven receiver tree."""
+    if not proposal.get("capture_owners"):
+        return _graphs(graph)
+    from ..live.graph_runtime import capture_keys
+    return tuple(sorted(capture_keys(graph, proposal["capture_owners"])))
+
+
 def _roots(proposal, role):
     if not proposal.get("targets"):
         return [proposal["site"]]
@@ -49,6 +57,7 @@ class Session:
                 if labels and (not light or proposal["recapture"]):
                     deployment["graphs"].append([role, before["rank"], graph.get("descriptors"), graph.get("entries")])
                     requirements.append(dict(**owner, name="replay", kind="graph", graphs=labels, sample=self.sample))
+                labels = _capture_graphs(graph, proposal) if labels else ()
                 stats = row["active"]["stats"]
                 roots = _roots(proposal, role)
                 captures = proposal.get("capture_targets", roots) if proposal["recapture"] else ()

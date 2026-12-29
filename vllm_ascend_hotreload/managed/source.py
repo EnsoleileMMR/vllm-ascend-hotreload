@@ -563,6 +563,11 @@ def worker_targets(rows):
     if not rows or any(row["matches"] != rows[0]["matches"] for row in rows):
         return {"code": "OWNER_MISMATCH", **inventory}
     result = {"code": "OK", "matches": rows[0]["matches"], **inventory}
+    if any("jit_aliases" in row for row in rows):
+        aliases = rows[0].get("jit_aliases")
+        if not isinstance(aliases, dict) or any(row.get("jit_aliases") != aliases for row in rows):
+            return {"code": "OWNER_MISMATCH", **inventory}
+        result["jit_aliases"] = aliases
     hints = rows[0].get("diagnostics")
     if hints and all(row.get("diagnostics") == hints for row in rows):
         result["diagnostics"] = hints
@@ -577,6 +582,8 @@ def joined_targets(api, workers):
     if workers["code"] != "OK":
         return {**workers, **({"processes": processes} if processes else {})}
     result = {"code": "OK", "matches": api["matches"] + workers["matches"]}
+    if "jit_aliases" in workers:
+        result["jit_aliases"] = workers["jit_aliases"]
     if processes:
         result["processes"] = processes
     hints = api.get("diagnostics", []) + workers.get("diagnostics", [])

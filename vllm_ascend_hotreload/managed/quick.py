@@ -44,6 +44,9 @@ def parse(argv):
             sub.add_argument("--workload", type=Path, help="deterministic token batch for coverage and timing (JSON file or -)")
             sub.add_argument("--logprob-ref", type=Path, help="frozen teacher-forced reference (JSON file or -)")
         if name == "try":
+            from ..live.coverage import MODES
+            sub.add_argument("--coverage", choices=MODES,
+                             help="L0 entry counts by phase, plus changed statements and branches for diff")
             sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
                              default=0, help="optional benchmark samples per phase (default 0)")
         if name == "reload":
@@ -61,6 +64,8 @@ def parse(argv):
     elif args.action == "reload" and ((args.require_gain and not args.trial)
                                      or (args.dry_run and (args.trial or args.request_id))):
         parser.error("unexpected options")
+    if args.action == "try" and args.coverage and not args.workload:
+        parser.error("--coverage requires --workload")
     if args.action in ("try", "reload"):
         files = (args.spec, args.workload, args.logprob_ref)
         if files.count(Path("-")) > 1:
@@ -219,16 +224,25 @@ def compact(reply):
             if stats[0].get("rebuilt_chain"):
                 out["rebuilt_chain"] = stats[0]["rebuilt_chain"]
             if "joint" in stats[0]:
-                for field in ("rebound_references", "invalidated_caches"):
+                for field in ("rebound_references", "invalidated_caches", "compiled_programs"):
                     value = sum(s.get("joint", {}).get(field, 0) for s in stats)
                     if value:
                         coverage[field] = value
+                if source.get("executor_sites"):
+                    coverage["executor_calls"] = {
+                        path: [s.get("joint", {}).get("helpers", {}).get(path + "@executor", 0) for s in stats]
+                        for path in source["executor_sites"]}
+                if runtime.get("capture_owners"):
+                    coverage["capture_owners"] = runtime["capture_owners"]
                 if source.get("parameters"):
                     out["coverage"]["parameters"] = [s["joint"]["parameters"] for s in stats]
                 out["coverage"]["launches"] = {
                     name: [s.get("joint", {}).get("launches", {}).get(name, 0) for s in stats]
                     for name in source.get("launches", [])}
                 if source.get("artifacts"):
+                    memory = [w.get("memory", {}) for w in engine.get(role, [])]
+                    if memory and all("extension_slots_free" in m for m in memory):
+                        coverage["min_extension_slots_free"] = min(m["extension_slots_free"] for m in memory)
                     coverage["native_calls"] = {
                         name: [s.get("joint", {}).get("helpers", {}).get(name, 0) for s in stats]
                         for name in source["artifacts"]}
@@ -242,6 +256,13 @@ def compact(reply):
                 reused = [s.get("joint", {}).get("reused_jit", []) for s in stats]
                 if any(reused):
                     coverage["reused_jit"] = reused
+    if "phase_coverage" in engine:
+        from ..live.coverage import checked, summary
+        phases = checked(engine, plan)
+        out.setdefault("coverage", {})["by_phase"] = summary(phases)
+        if "diff_coverage" in engine:
+            from ..live.diff_coverage import summary as diff_summary
+            out["coverage"]["diff"] = diff_summary(engine, plan, phases)
     if isinstance(engine.get("benchmark"), dict) and "performance" in out:
         runs = engine["benchmark"]
         medians = {k: runs[k]["summary"]["tokens_s"]["median"]
@@ -321,6 +342,8 @@ async def execute(args):
             fields["logprob_ref"] = read_spec(args.logprob_ref)
             validate(fields["logprob_ref"])
     if args.action == "try":
+        if args.coverage:
+            fields["coverage"] = args.coverage
         fields["benchmark"] = args.benchmark
     try:
         reply = await request(target, action, **fields)

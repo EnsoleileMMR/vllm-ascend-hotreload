@@ -59,12 +59,15 @@ def collect(data, plans, built, finished):
                     or before["expected_parameters"] != current["expected_parameters"]):
                 raise ValueError("inconsistent parent requirements")
             recapture = plans[role]["recapture"]
-            graphs = sorted(b.get("descriptors", {})) or list(map(str, b.get("shapes", [])))
+            from .session import _capture_graphs, _graphs
+            graphs = list(_graphs(b))
+            captured = list(_capture_graphs(b, plans[role])) if recapture else []
             if recapture and b.get("kind") == "full" and b["terminal_replays"] != b["replays"]:
                 raise ValueError("incomplete parent graph program replay")
             rows.append({"role": role, "rank": rank, "pid": row["pid"], "tx": data["tx"],
                          "epoch": row["epoch"], "generation": b.get("rebuilds"), "entries": digest(b.get("entries")),
                          "required": before["required"], "start": before["calls"], "proof": current,
+                         "capture_graphs": captured,
                          "graphs": graphs if recapture else [], "rebuilt": bool(recapture and data.get("building")),
                          "recordings": row.get("member_recordings", {}) if recapture else {},
                          "replays": b.get("replays", {}) if recapture else {}})
@@ -82,6 +85,9 @@ def validate(result, tx):
         p = row["proof"]
         required = set(row["required"])
         graph = set(row["graphs"])
+        captured = set(row.get("capture_graphs", row["graphs"]))
+        if captured - graph or graph and not captured:
+            raise ValueError("invalid capture scope")
         if (row["tx"] != tx or not required or len(required) != len(p["required"])
                 or type(row["rank"]) is not int or row["rank"] < 0 or type(row["epoch"]) is not int
                 or type(row["pid"]) is not int or row["pid"] < 1 or type(row["rebuilt"]) is not bool
@@ -103,7 +109,7 @@ def validate(result, tx):
                     raise ValueError("missing parent graph")
                 if row["rebuilt"]:
                     recorded = row["recordings"]
-                    if (set(recorded) != graph or any(type(r.get(key)) is not int or r[key] <= 0
+                    if (set(recorded) != captured or any(type(r.get(key)) is not int or r[key] <= 0
                                                        for r in recorded.values())
                             or sum(r[key] for r in recorded.values()) > p["captures"][key]):
                         raise ValueError("missing parent recording for " + key)

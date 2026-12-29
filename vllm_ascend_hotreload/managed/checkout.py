@@ -22,6 +22,30 @@ def _locate(name):
     return path
 
 
+def companion_source(checkout, names, roots):
+    """Inspect an unchanged dependency in a package absent from the edit tree."""
+    from .source import _MAX_SOURCE
+
+    package = names[0].partition("/")[0]
+    if package not in PACKAGES or any((checkout / prefix / package).exists() for prefix in ("", "src")):
+        return
+    if package not in roots:
+        roots[package] = _locate(package)
+    candidates = [(name, roots[package].parent / name) for name in names if name.startswith(package + "/")]
+    files = [(name, path) for name, path in candidates if path.is_file()]
+    if not files:
+        return
+    (name, path), = files
+    if (not path.is_relative_to(roots[package]) or path.resolve(strict=True) != path
+            or path.is_relative_to(checkout)):
+        raise ValueError("ambiguous external source")
+    with path.open("rb") as f:
+        data = f.read(_MAX_SOURCE + 1)
+    if len(data) > _MAX_SOURCE:
+        raise ValueError("oversized external dependency")
+    return name, data
+
+
 def _snapshot(source, dest):
     count = 0
     skipped = 0

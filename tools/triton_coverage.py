@@ -141,6 +141,11 @@ def census(root, *, check_plans=False):
                 early = result[0] == "INITIALIZER_DEPENDENCY"
                 row["next_check"] = "CHECK_STARTUP_BINDINGS" if early else "CHECK_EXECUTOR_LAUNCH"
                 row["binding_sites"] = _binding_sites(linked, universe, modules, files, startup=early)
+            elif result[0] == "NO_LAUNCHER":
+                # Backend registrations often point into a separate vLLM
+                # installation. Report the handoff, never infer a live call.
+                row["next_check"] = "LOOKUP_LIVE_CONSUMERS"
+                row["binding_sites"] = _binding_sites(linked, universe, modules, files, startup=False)
             elif result[0] == "PLANNED":
                 row["next_check"] = "VERIFY_LAUNCH"
         yield row

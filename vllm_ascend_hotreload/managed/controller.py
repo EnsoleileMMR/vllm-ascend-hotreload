@@ -20,7 +20,7 @@ _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
     "plan": _PLAN,
-    "trial": _PLAN | _WRITE | {"plan_id", "benchmark"},
+    "trial": _PLAN | _WRITE | {"plan_id", "benchmark", "coverage"},
     "apply": _PLAN | _WRITE | {"plan_id", "trial_id", "require_gain"},
     "rollback": _VERSION | _WRITE | {"to"},
     "limits-reference": _WRITE | {"prior"},
@@ -253,6 +253,7 @@ class Controller:
             raise Rejected("INVALID_BENCHMARK", "use between 3 and 15 samples per trial phase")
         plan = None
         source = None
+        frozen, parent = None, {}
         policy = getattr(self, "restart", {})
         approved = policy.get("mode") in ("approved_cold_target", "cold_directory")
         ref = msg.get("logprob_ref")
@@ -346,6 +347,11 @@ class Controller:
                 if approved or msg.get("restart_equivalent") or msg.get("auto_resolve"):
                     from .definition_plan import resolve
                     options["delivery"] = transfer
+                    if msg.get("coverage") == "diff" and self.workspace is not None:
+                        from .restart import freeze
+                        frozen = await asyncio.to_thread(freeze, self.workspace, msg["worktree"],
+                                                         complete=bool(msg.get("auto_resolve")))
+                        options["frozen"] = frozen
                     if approved:
                         options["approval"] = policy
                     if state.get("active_definition") or state.get("rollback_target"):
@@ -450,6 +456,13 @@ class Controller:
         rid = msg["request_id"]
         body = {**spec, "request_id": rid, "instance": state["instance"], "expected_epoch": expected,
                 "max_level": cap, "on_busy": on_busy}
+        if "coverage" in msg:
+            from ..live.coverage import MODES, eligible
+            if action != "trial" or msg["coverage"] not in MODES or workload is None:
+                raise Rejected("INVALID_COVERAGE", "coverage requires a trial with a workload")
+            if not eligible(plan.as_dict()["runtime"]) or (source or {}).get("strategy") != "swap_definition":
+                raise Rejected("UNSUPPORTED", "coverage requires an L0 Python definition trial")
+            body["coverage"] = msg["coverage"]
         if benchmark:
             body["benchmark"] = benchmark
         if ref is not None:
@@ -556,6 +569,13 @@ class Controller:
             code = "RECOVERY_REQUIRED"
         if code == "RECOVERY_REQUIRED" and paired:
             await self.companion.isolate(path)
+        if "coverage" in body:
+            from ..live.coverage import checked
+            engine = reply.get("engine", reply)
+            engine["phase_coverage"] = checked(engine, plan.as_dict())
+            if body["coverage"] == "diff":
+                from ..live.diff_coverage import locate
+                engine["diff_coverage"] = await asyncio.to_thread(locate, engine, source, frozen, parent.get("source"))
         result = {"code": code, "request_id": rid, "base_revision": expected,
                   "revision": reply.get("epoch"), "evidence": reply}
         if "decision" in intent:

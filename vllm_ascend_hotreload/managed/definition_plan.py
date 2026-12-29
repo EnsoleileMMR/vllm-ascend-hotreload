@@ -92,7 +92,10 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         # A successor can grow the ownership boundary. Every previous binding
         # must be accounted for and checked against its live owner at prepare.
         def retained(group):
-            return {(v["symbol"], v["kind"]) for v in group["changes"]}
+            # A reviewed native entry can temporarily occupy a local JIT
+            # slot. The Worker also checks its original definition digest.
+            return {(v["symbol"], "triton" if v["kind"] == "native" and v.get("previous_kind") == "triton"
+                     else v["kind"]) for v in group["changes"]}
         if not retained(previous) <= retained(bundle):
             raise error
     else:
@@ -196,6 +199,12 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                         "dependencies": file["dependencies"], "processes": processes})
     if blocked:
         raise NeedsRebuild(snapshot, blocked)
+    if bundle and bundle.get("executors"):
+        by_name = {row["module"] + "." + row["qualname"]: row for row in members}
+        for name, route in bundle["executors"].items():
+            if name not in by_name or by_name[name]["role"] != "worker":
+                raise Rejected("EXECUTOR_OWNER_UNVERIFIED", name)
+            route["receivers"] = by_name[name]["receivers"]
     if bundle and bundle.get("private_methods"):
         for name, method in bundle["private_methods"].items():
             rows = [row for row in members if row["module"] + "." + row["qualname"] in method["callers"]]
@@ -258,6 +267,9 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             source["parameters"] = bundle["parameters"]
         if bundle.get("artifacts"):
             source["artifacts"] = bundle["artifacts"]
+        if bundle.get("executors"):
+            source["executor_sites"] = sorted(path for route in bundle["executors"].values()
+                                              for path in route["receivers"])
         if bundle.get("private_methods"):
             source["private_methods"] = {k: {x: row[x] for x in ("callers", "receivers", "views")}
                                          for k, row in bundle["private_methods"].items()}
@@ -272,6 +284,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             if not captured:
                 raise error
             source["parent_capture_targets"] = sorted(captured)
+            if current["runtime"].get("capture_owners"):
+                source["parent_capture_owners"] = current["runtime"]["capture_owners"]
         if previous["strategy"] == "joint_update":
             source["parent_parameters"] = previous.get("parameters", {})
             # The prior scope can be smaller. Keep just its verification
@@ -290,6 +304,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                 affected = _closure(previous["dependencies"], graph_roots)
                 observed = set().union(*source["parent_joint"].values())
                 source["parent_joint"]["in_graph"] = sorted(affected & observed)
+            if previous.get("executor_sites"):
+                source["parent_executor_sites"] = previous["executor_sites"]
             if previous.get("artifacts"):
                 source["parent_artifacts"] = previous["artifacts"]
         if owner == "mixed" or captured:

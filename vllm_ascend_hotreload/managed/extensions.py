@@ -29,14 +29,20 @@ def parse(data):
         if len(data) > _LIMIT:
             raise ValueError("oversized manifest")
         row = json.loads(data, object_pairs_hook=_object)
-        if (type(row) is not dict or row.keys() - {"module", "entry", "kind", "abi", "tile", "sha256", "inputs"}
-                or not all(_name(row.get(k)) for k in ("module", "entry", "kind"))
+        fields = {"module", "entry", "entries", "kind", "abi", "tile", "sha256", "inputs"}
+        if (type(row) is not dict or row.keys() - fields
+                or not all(_name(row.get(k)) for k in ("module", "kind"))
                 or not re.fullmatch("rsi_[A-Za-z0-9_]+", row["module"]) or not _sha(row.get("sha256"))
                 or type(row.get("abi")) is not int or row["abi"] != 1
                 or "tile" in row and (type(row["tile"]) is not int or row["tile"] <= 0)
                 or type(row.get("inputs", {})) is not dict
                 or not all(_sha(value) for value in row.get("inputs", {}).values())):
             raise ValueError("invalid extension fields")
+        entries = row.get("entries", [row.get("entry")])
+        if (("entries" in row) == ("entry" in row) or type(entries) is not list
+                or not 1 <= len(entries) <= 128 or not all(map(_name, entries))
+                or len(set(entries)) != len(entries)):
+            raise ValueError("invalid extension entry list")
         return row
     except (RecursionError, ValueError) as exc:
         raise Rejected("INVALID_NATIVE_ARTIFACT", "expected one reviewed v1 extension manifest") from exc
@@ -76,18 +82,30 @@ def bind(snapshot, modules, imports, reached):
             if name not in images:
                 continue
             symbol = module.name + "." + key
-            if imports.get(symbol) not in ("add", "modify") or symbol not in reached or images[name]["entry"] != entry:
+            image = images[name]
+            allowed = image.get("entries", [image.get("entry")])
+            if imports.get(symbol) not in ("add", "modify") or symbol not in reached or entry not in allowed:
                 raise Rejected("UNRESOLVED_NATIVE_IMPORT", symbol)
             direct = {child.func for fn in module.defs.values() for child in ast.walk(fn)
                       if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == key}
             if not direct or any(isinstance(node, ast.Name) and node.id == key and node not in direct
                                  for node in ast.walk(module.tree)):
                 raise Rejected("UNRESOLVED_NATIVE_IMPORT", "use a direct call to " + symbol)
-            bound[symbol] = images[name]
+            bound[symbol] = {**image, "entry": entry}
     unused = images.keys() - {row["module"] for row in bound.values()}
     if unused:
         raise Rejected("UNREACHED_ARTIFACT", sorted(unused)[0])
     return dict(sorted(bound.items()))
+
+
+def _receipt(row):
+    # A single build receipt can approve several exported entry points. The
+    # signed source bundle additionally selects one entry per Python binding.
+    if "entries" not in row or "entry" not in row:
+        return row
+    if row["entry"] not in row["entries"]:
+        raise Rejected("ARTIFACT_MISMATCH", "entry not covered by native build receipt")
+    return {k: v for k, v in row.items() if k != "entry"}
 
 
 def checked_image(workspace, row):
@@ -100,7 +118,7 @@ def checked_image(workspace, row):
         key = row["sha256"]
         receipt = parse(approved._read(root / (key + ".json"), _LIMIT, secret=True))
         payload = approved._read(root / (key + ".so"), approved._LIMIT["native"], secret=True)
-        if receipt != row or sha256(payload).hexdigest() != key:
+        if receipt != _receipt(row) or sha256(payload).hexdigest() != key:
             raise Rejected("ARTIFACT_MISMATCH", "native build or its ABI changed")
         approved._check_entry("native", payload)
         return payload
@@ -114,11 +132,17 @@ def publish(workspace, artifacts):
     for symbol, row in artifacts.items():
         if len(symbol) > 500:
             raise Rejected("INVALID_NATIVE_ARTIFACT", "native binding path too long")
-        payload = checked_image(workspace, row)
+        digest = row["sha256"]
+        if digest not in images:
+            images[digest] = _receipt(row), checked_image(workspace, row)
+        receipt, payload = images[digest]
+        if receipt != _receipt(row):
+            raise Rejected("ARTIFACT_MISMATCH", "conflicting declarations for the same native build")
+        # Grants contain the bytes and are signed for each binding separately.
         size += len(payload)
         if size > approved._LIMIT["native"]:
             raise Rejected("PACKAGE_TOO_LARGE", "combined native grants exceed 64 MiB")
-        images[symbol] = payload
-    for symbol, payload in images.items():
+    for symbol, row in artifacts.items():
+        _, payload = images[row["sha256"]]
         approved._publish_payload(workspace.store, workspace._signer, workspace.profile, "native",
                                   "extensions." + symbol, payload, "extension-v1")
