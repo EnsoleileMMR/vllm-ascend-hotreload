@@ -600,6 +600,10 @@ class Controller:
             code = "RECOVERY_REQUIRED"
         if code not in (want, "BUSY", "REJECTED", "STALE_INSTANCE"):
             code = "RECOVERY_REQUIRED"
+        if defer_rollback and action == "rollback" and code == "REJECTED":
+            from ..verifier.application import recovered_decision
+            code = ("RESTORED_AFTER_ERROR" if recovered_decision(
+                reply, rid, state["instance"], expected, undo=True) else "RECOVERY_REQUIRED")
         if code == "RECOVERY_REQUIRED" and paired:
             await self.companion.isolate(path)
         if "coverage" in body:

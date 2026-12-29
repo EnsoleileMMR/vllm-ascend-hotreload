@@ -48,6 +48,17 @@ class Client:
         if op not in READ:
             rid = fields.setdefault("request_id", uuid4().hex)
         validate(op, fields)
+        decision_sent = False
+
+        def unavailable(reason):
+            # The controller may have durably decided before our client socket
+            # closed. Do not infer the gate state or dispatch another write.
+            if decision_sent:
+                return result(op, "COMMIT_UNKNOWN", target=self.target, request_id=rid,
+                              session=session, instance=fields.get("instance"), tx_id=fields.get("tx_id"),
+                              reason=reason, isolated=None, gate_open=None, receipt_id=rid)
+            return result(op, "UNAVAILABLE", target=self.target, request_id=rid, session=session, reason=reason)
+
         try:
             if op not in READ:
                 state = await request(self.target, "v2.status", **({"session": session} if session else {}))
@@ -63,14 +74,23 @@ class Client:
                     fields["owner"] = self.owner or _owner(self.target, session)
             if session is not None:
                 fields["session"] = session
+            decision_sent = op in ("commit", "rollback.execute")
             answer = await request(self.target, "v2." + op, **fields)
             if answer.get("schema") != SCHEMA:
+                if decision_sent:
+                    return unavailable("unconfirmed controller response")
                 code = "UNSUPPORTED_PROTOCOL" if answer.get("code") == "INVALID_ACTION" else "UNAVAILABLE"
                 return result(op, code, target=self.target, session=session, request_id=rid)
+            if decision_sent and (answer.get("request_id") != rid or answer.get("session") != session
+                                  or answer.get("action") != op
+                                  or answer.get("instance") not in (None, fields["instance"])):
+                return unavailable("unrelated decision receipt")
             return dict(answer, target=self.target)
-        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
-            return result(op, "UNAVAILABLE", target=self.target, request_id=rid, session=session,
-                          reason=type(exc).__name__)
+        except Invalid:
+            raise
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                ValueError, KeyError, TypeError, AttributeError) as exc:
+            return unavailable(type(exc).__name__)
 
     async def status(self, *, tx_id=None, receipt_id=None):
         return await self.call("status", tx_id=tx_id, receipt_id=receipt_id)

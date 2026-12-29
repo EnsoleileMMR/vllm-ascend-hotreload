@@ -26,6 +26,10 @@ def status(c, info=False):
                      parent_receipt=point[0] if point else None, mode=item.get("verification", {}).get("mode"),
                      reference_digest=item.get("light", {}).get("reference_id"),
                      token_digest=item.get("before", {}).get("tokens"), dependencies=list(c.code_stack))
+        if "trial_buffers" in item:
+            rows = item["trial_buffers"]["events"][0]["fields"]
+            extra["protected_fields"] = [r["field"] for r in rows]
+            extra["checkpoint_bytes"] = sum(r["bytes"] for r in rows)
     return result("rollback.info" if info else "rollback.status",
                   "RECOVERY_INFO" if info else "RECOVERY_STATUS", available=available,
                   parent_id=parent_id, publication_id=rid, published=tools.content(c),
@@ -48,6 +52,9 @@ async def preflight(c):
         require(doc is not None, "missing published evidence", "EVIDENCE_MISSING")
         groups = await tools.inventory(c)
         tx._healthy(c, groups["worker"])
+        credential = tx.trial_state.resident(c)
+        if any(w.get("checkpoint_binding") != credential for w in groups["worker"]):
+            blockers.append("CHECKPOINT_BINDING_CHANGED")
         if digest(archive.physical(groups)) != digest(doc["facts"]):
             blockers.append("PHYSICAL_IDENTITY_CHANGED")
         if not c.gate.open or c.quarantined or getattr(c, "_candidate", None):
@@ -107,27 +114,25 @@ async def execute(controller, path, transfer, state, data, precheck):
     engine = outcome.get("evidence", {})
     code = outcome["code"]
     current = None
-    if code == "ROLLED_BACK":
+    if code in ("ROLLED_BACK", "RESTORED_AFTER_ERROR"):
         from .managed.tools import release
         controller.uncertain = rid
         await release(controller, path, state, engine)
         controller.uncertain = None
-    elif code == "REJECTED" and "restored" in engine:
-        from .verifier.application import confirm_recovery
-        if (engine.get("request_id") == rid and engine.get("instance") == state["instance"]
-                and engine.get("epoch") == state["revision"] and confirm_recovery(engine)):
-            code = "RESTORED_AFTER_ERROR"
+        if code == "RESTORED_AFTER_ERROR":
             current = precheck["published"]
-        else:
-            code = "RECOVERY_REQUIRED"
-            controller.uncertain = rid
     if code == "RECOVERY_REQUIRED":
         from .managed.tools import _isolate
         fenced = await _isolate(controller, path, state)
         return result("rollback.execute", code, tx_id=rid, isolated=fenced, reason=engine.get("reason"))
+    detail = {}
+    if data.get("detail"):
+        detail["runtime_evidence"] = {k: v for k, v in engine.items() if k != "trial_buffers"}
+        detail["restored_plan"] = precheck["spec_digest"]
     return result("rollback.execute", code, tx_id=rid, revision=outcome.get("revision") or state["revision"],
                   parent_id=precheck["parent_id"], publication_id=precheck["publication_id"],
                   integrity=integrity(engine), reason=engine.get("reason", outcome.get("reason")),
+                  **detail, controller_operation_id=rid,
                   objects=precheck["objects"], restored_revision=outcome.get("restored_revision"),
                   published=current, resident=current, isolated=False,
                   gate_open=True if code in ("ROLLED_BACK", "RESTORED_AFTER_ERROR") else None,

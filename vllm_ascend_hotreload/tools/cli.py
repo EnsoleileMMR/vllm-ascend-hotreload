@@ -12,7 +12,7 @@ from ..managed.discovery import _candidates
 from ..managed.planner import Rejected
 
 ACTIONS = ("diff", "resolve", "apply", "commit", "abort", "status")
-VERIFY = set(CHECKS) | {"input", "tx", "baseline", "baseline-id", "plan", "object", "descriptor",
+VERIFY = set(CHECKS) | {"input", "tx", "baseline", "reuse", "baseline-id", "plan", "object", "descriptor",
                         "recorded", "evidence-id", "request-id", "session", "expected-revision"}
 ROLLBACK = {"status", "info", "dry-run", "parent-id"}
 
@@ -60,6 +60,8 @@ def parse(argv):
             p.add_argument("--object", dest="objects", action="append")
             p.add_argument("--descriptor", dest="descriptors", action="append")
             p.add_argument("--evidence-id")
+            p.add_argument("--reuse", action="store_true", default=None,
+                           help="with --baseline, require the current verified parent sample without inference")
             mode = p.add_mutually_exclusive_group()
             for key in ("last", "recorded", "baseline"):
                 mode.add_argument("--" + key, dest="mode", action="store_const", const=key)

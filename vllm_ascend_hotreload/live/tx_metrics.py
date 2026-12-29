@@ -62,7 +62,10 @@ def controller(fn):
     """Request to final fsync and decision. Retries never inherit a timing."""
     @wraps(fn)
     async def call(self, message):
-        if not _enabled() or message.get("action") not in ("apply", "rollback", "trial"):
+        if not _enabled() or message.get("action") not in (
+            "apply", "rollback", "trial", "v2.diff", "v2.resolve", "v2.baseline", "v2.apply",
+            "v2.collect", "v2.commit", "v2.abort", "v2.rollback.execute", "v2.rollback.info",
+        ):
             return await fn(self, message)
         start = clock()
         reply = await fn(self, message)

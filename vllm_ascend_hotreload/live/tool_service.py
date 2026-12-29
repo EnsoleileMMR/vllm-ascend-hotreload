@@ -16,7 +16,8 @@ def status(c, data):
     if pending and (not selected or pending.tx_id == selected):
         return result("status", "STATUS", tx_id=pending.tx_id, revision=pending.epoch, gate_open=False,
                       state="QUARANTINED" if c.quarantined else "DECIDED", isolated=bool(c.quarantined),
-                      published=tools.content(c), decision="rollback" if pending.reverse else "commit",
+                      published=tools.content(c), decision="restore" if pending.recovery else
+                      ("rollback" if pending.reverse else "commit"),
                       release_pending=True)
     if selected and (not slot or slot.tx_id != selected):
         previous = getattr(c, "_previous_tx", {})
@@ -50,18 +51,23 @@ def _reply(c, slot, engine):
     elif code == "REJECTED" and engine.get("outcome") in ("STALE_EVIDENCE", "INCOMPLETE_BASELINE",
                                                            "INSUFFICIENT_BUDGET"):
         code = engine["outcome"]
-    action = {"ABORTING": "abort", "COMMITTING": "commit", "INSTALLING": "apply",
-              "EXPIRING": "abort"}.get(slot.state, "collect")
+    # A rejected commit can fail before the COMMITTING state is reached.
+    # The reply must still identify the operation that requested the decision.
+    action = slot.command or {"ABORTING": "abort", "COMMITTING": "commit", "INSTALLING": "apply",
+                              "EXPIRING": "abort"}.get(slot.state, "collect")
     state = "QUARANTINED" if c.quarantined else code
     c._previous_tx = dict(tx_id=slot.tx_id, plan_id=slot.plan_id, state=state, decision=slot.decision,
                           tested=slot.candidate, published=tools.content(c), isolated=bool(c.quarantined),
                           restored=recovery, evidence_id=slot.last_report, reason=engine.get("reason"))
+    checkpoint = engine.get("trial_buffers", {})
     return result(action, code, **c._previous_tx, gate_open=c.gate.open, revision=c.epoch,
+                  checkpoint_verified=checkpoint.get("verified"),
                   resident=tools.content(c) if not c.quarantined else None,
                   integrity=rollback.integrity(engine) if recovery else None,
                   cleanup=engine.get("light", {}).get("cleanup" if not recovery else "recovery_cleanup"),
                   timings=engine.get("timings"), admission_closed_ns=engine.get("admission_closed_ns"),
                   profile=engine.get("tx_profile"),
+                  interrupted=getattr(slot, "interrupted", None),
                   idle_ms=round(slot.waited * 1000, 2), engine=engine)
 
 
@@ -71,6 +77,8 @@ async def _drive(c, slot):
         answer = _reply(c, slot, engine)
         if slot.last_report or answer.get("integrity"):
             book = tools.store(c)
+            if engine["code"] == "COMMITTED" and not engine.get("trial_buffers"):
+                book.remember(c, slot, engine)
             previous = book.reports.get(slot.last_report)
             # Keep the original observation immutable. Annotate the latest
             # view with the actual disposition, including voluntary discard.
@@ -175,7 +183,8 @@ async def handle(c, op, body):
             return result(op, "EVIDENCE_MISSING", reason=type(exc).__name__)
         isolate(c, exc)
         report = result(op, "QUARANTINED", reason=c.quarantined, isolated=True, active=None,
-                        request_id=body.get("request_id"), cleanup=dict(identity_verified=False))
+                        request_id=body.get("request_id"), cleanup=dict(identity_verified=False),
+                        interrupted=getattr(exc, "observation", None))
         if op in ("collect", "baseline"):
             tools.store(c).save(c, report)
         return report
