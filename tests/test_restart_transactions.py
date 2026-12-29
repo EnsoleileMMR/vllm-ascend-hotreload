@@ -261,6 +261,56 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             damaged.pop(field)
             self.assertFalse(ref.verified(damaged, kept["plan"], "apply"))
 
+    async def test_trial_coverage_splits_real_signed_entry_counters(self):
+        from vllm_ascend_hotreload.managed import evaluator, quick, workload
+        service = self.deploy("phases")
+        self.file.write_bytes(EQUAL)
+        msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo),
+                   workload=dict(prompts=[[1, 2]], max_tokens=1))
+
+        async def stream(c, tokens, workload):
+            if custom:
+                for f in self.aliases:
+                    f()
+            return [[[1]]], {}
+
+        def fixed_without_forward(rank, index):
+            rank.model_runner.model.compute_logits(fixture.torch.tensor([1.0, 2.0, 3.0]))
+
+        original = fixture.Rank.step
+        # The fixture supports generate() only. Simulate the separate workload stream.
+        with patch.object(workload, "check_engine"), patch.object(evaluator, "_group_stream", stream):
+            for fixed, custom in ((True, False), (False, True), (True, True), (False, False)):
+                request = dict(msg, coverage="phases", request_id=f"count-{int(fixed)}-{int(custom)}")
+                with patch.object(fixture.Rank, "step", original if fixed else fixed_without_forward):
+                    result = await service.handle(request)
+                if fixed or custom:
+                    self.assertEqual(result["code"], "TRIAL_RESTORED", str(result)[:600])
+                else:
+                    self.assertEqual(result["evidence"]["outcome"], "NOT_HIT")
+                counts = quick.compact(result)["coverage"]["by_phase"]
+                self.assertEqual(counts, {"status": "COMPLETE", "canary": 2 * fixed, "workload": 2 * custom})
+                replay = await service.handle(request)
+                self.assertTrue(replay["replayed"])
+                self.assertEqual(quick.compact(replay)["coverage"]["by_phase"], counts)
+                conflict = await service.handle({**msg, "request_id": request["request_id"]})
+                self.assertEqual(conflict["code"], "REQUEST_CONFLICT")
+            custom = True
+            default = await service.handle(dict(msg, request_id="default"))
+            self.assertEqual(default["code"], "TRIAL_RESTORED")
+            self.assertNotIn("phase_coverage", default["evidence"])
+            self.assertNotIn("by_phase", quick.compact(default)["coverage"])
+            self.aliases_are(3)
+
+    async def test_coverage_requires_a_frozen_workload_and_supported_mode(self):
+        service = self.deploy("invalid")
+        self.file.write_bytes(EQUAL)
+        msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo), coverage="phases")
+        for i, extra in enumerate(({}, dict(coverage="all", workload=dict(prompts=[[1]], max_tokens=1)))):
+            result = await service.handle({**msg, **extra, "request_id": f"bad-{i}"})
+            self.assertEqual(result["code"], "INVALID_COVERAGE", str(result)[:500])
+        self.assertEqual(service.transactions_started, 0)
+
     async def test_trial_and_retained_successors_revert_to_their_real_parent(self):
         service = self.deploy("chain")
         msg = {"worktree": str(self.repo), "auto_resolve": True}

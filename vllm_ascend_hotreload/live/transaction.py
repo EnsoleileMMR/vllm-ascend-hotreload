@@ -657,12 +657,22 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         out["validation"].update(matches_baseline=_same(expected, got),
                                  matches_target=_same(wanted, got) if approval else None)
         _require(_same(wanted, got), "canary tokens, probabilities or full logits differ", outcome="ACCURACY_FAILED")
+        mid = None
         if work and definitions and not undo:
+            if work.coverage:
+                start = tick()
+                mid = {role: await call(c, "status") for role, call in dispatch.items()}
+                check(mid, "built", digest)
+                out["timings"]["coverage_read"] = tick() - start
+                out["phase_coverage"] = {"status": "UNKNOWN"}
             # Exercise branches missing from fixed canaries before inspecting
             # counters. The timed run after sealing never includes probes.
             await work.sample(c, "instrumented")
         snapshot = {role: await call(c, "status") for role, call in dispatch.items()}
         check(snapshot, "built", digest)
+        if mid is not None:
+            from .coverage import collect
+            out["phase_coverage"] = collect(out, spec, built, mid, snapshot)
         for role in dispatch:
             _check_execution(initial[role], built[role], snapshot[role], plans[role], role == "engine", undo)
         if not undo and definitions:
@@ -1256,6 +1266,12 @@ async def handle(c, action, body):
             cap = operation.pop("max_level", "L4")
             _require(isinstance(cap, str) and re.fullmatch("L[0-6]", cap), "invalid max_level")
             benchmark = operation.pop("benchmark", 0)
+            mode = None
+            if "coverage" in operation:
+                from .coverage import MODES, eligible
+                mode = operation.pop("coverage")
+                _require(trial and mode in MODES and "workload" in operation,
+                         "coverage requires a trial with a workload")
             work = None
             if "workload" in operation:
                 from ..managed.workload import Probe, check_engine
@@ -1267,7 +1283,7 @@ async def handle(c, action, body):
                     check_engine(c, batch_spec, expected)
                 except Exception as exc:
                     raise Refused("unavailable workload: " + str(exc)[:200]) from exc
-                work = Probe(batch_spec, expected, out)
+                work = Probe(batch_spec, expected, out, coverage=mode)
             ref = None
             if "logprob_ref" in operation:
                 from ..managed.reference import check_engine
@@ -1307,6 +1323,8 @@ async def handle(c, action, body):
                          "cannot reject a rank for non-Worker changes")
                 _can_publish(c, spec)
                 out["plan"] = await describe(c, spec)
+                if mode:
+                    _require(eligible(out["plan"]), "coverage requires an L0 Python definition trial")
                 _require(all(int(x[1:]) <= int(cap[1:]) for x in out["plan"]["levels"]),
                          "required change exceeds max_level")
             if not calibrate:

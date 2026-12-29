@@ -15,6 +15,23 @@ hr try --request-id sampling-v2 --workload batch.json --benchmark 3
 
 查看 `coverage`、`workload.matched`、`canary_match`、`performance.verdict` 和 `baseline_restored`。只有 `TRIAL_RESTORED` 表示本次试验成功并恢复。若决定保留，使用返回的 `apply` 数组或 `hr reload --trial sampling-v2`。输入随计划冻结。复用试验时，工具重新检查基线，不能同时换一份输入。正式回滚用 `hr rollback`，自动复核发布前的输出。
 
+## 区分固定自检和指定负载
+
+如果 `coverage.calls=1`，进入函数的可能只有固定自检。对托管的 L0 Python 定义试跑，可以单独检查自己的批次。
+
+```bash
+hr try --workload batch.json --coverage phases --benchmark 0
+```
+
+例如 `coverage.by_phase` 返回 `{"status":"COMPLETE","canary":1,"workload":0}`，表示固定自检进入了函数，指定批次没有进入。可以为目标路径调整输入后重跑。入口命中也不能保证某条具体分支已执行。
+
+一次替换多个接收对象时，简版还会给出 `coverage.by_phase.by_receiver`。例如调用方两阶段分别命中 3 次和 2 次，辅助函数分别命中 3 次和 0 次，合计为 6 次和 2 次。只看合计会误以为负载覆盖了辅助函数，应按目标路径查看各自的次数。
+
+- 只在显式请求时，在自检和带探针负载之间对每个参与角色多读一次状态。没有额外推理。关闭时保留原路径。
+- `--full` 下查看 `evidence.phase_coverage.rows`，组部署在 `evidence.engine` 下。每行按角色、rank 和 `receivers` 排列，`counts` 依次记录重建后、自检后和指定负载后的累计入口次数。对相邻向量逐项做差。简版合计所有接收对象的增量。
+- `NOT_RUN` 表示负载尚未开始，`UNKNOWN` 表示没有完整证据。两者都不能当作 0。原有整段命中检查、输出验证和性能判定保持不变。
+- 负载读数只对应关闸期间的 `instrumented` 批次。不能据此判断某一条 prompt 或后续无探针计时样本的执行路径。更换模式或输入时使用新的请求 ID。
+
 ## 命中采样惩罚路径
 
 默认请求可能跳过惩罚计算。可在同一批次设置正数 `repetition_penalty`，或范围为 `[-2, 2]` 的 `frequency_penalty` 和 `presence_penalty`。数值随试验计划一起冻结。以下输入包含重复 token，并比较候选分值。
