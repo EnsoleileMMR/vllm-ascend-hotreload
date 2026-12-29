@@ -160,7 +160,13 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             if edit.before != parent["before"]:
                 raise error
             identity.update(before=parent["after"], parent=current["spec"]["variant"])
-        row = await lookup({"identity": identity, "checkout": str(workspace.root)})
+        # A dispatch-only import in an API or scheduler never receives the
+        # Worker's code swap. Resolve it against the original frozen file and
+        # body, without changing the signed identity used to prepare Workers.
+        query = identity
+        if parent and parent.get("role") == "worker" and "." not in edit.qualname:
+            query = {**identity, "dispatch_base": edit.before}
+        row = await lookup({"identity": query, "checkout": str(workspace.root)})
         if row["code"] != "OK":
             return {**row, "source": edit.summary()}
         paths = tuple(sorted(row["matches"]))

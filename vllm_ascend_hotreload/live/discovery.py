@@ -281,8 +281,15 @@ def process(role, identity, roots, *, resolved=None):
     info.update(receivers=sorted(sites)[:128], references=refs[:64])
     if "." not in name and _function(vars(mod).get(name)) is not None:
         info["module_function"] = True
+        # A non-executing host still imports the original registration.
+        # Only the dispatch check uses this identity. Live receivers, aliases,
+        # device users and the Workers retain the normal parent guards.
+        registration = identity
+        if identity.get("parent") and identity.get("dispatch_base") and identity.get("file_hash"):
+            registration = dict(identity, before=identity["dispatch_base"])
+            registration.pop("parent")
         if (role in ("api", "engine") and not sites and not refs
-                and matches(vars(mod)[name], identity)):
+                and matches(vars(mod)[name], registration)):
             dispatch = _dispatcher(mod, name)
             if dispatch:
                 info.update(dispatcher=dispatch, **_host_dispatch_state(index, dispatch))

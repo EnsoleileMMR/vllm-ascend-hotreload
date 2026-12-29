@@ -109,6 +109,7 @@ class Check:
 
     def action(self, req, reply):
         name, operation, block = STEPS[len(self.ids)]
+        check("base_revision" in reply, (name, reply.get("code"), reply.get("reason")))
         check(
             name == req["name"]
             and req["id"] == reply["request_id"]
