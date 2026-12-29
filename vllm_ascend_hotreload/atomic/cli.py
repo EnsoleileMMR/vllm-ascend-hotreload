@@ -45,7 +45,8 @@ def parse(argv):
         "diff": "spec:path", "resolve": "diff max_level", "apply": "plan lease_ms:n observe_id",
         "commit": "tx dry_run:b", "abort": "tx observe_id", "status": "tx",
         "verify": ("check:strs object:strs descriptor:strs tx plan input:path source baseline_id "
-                   "evidence_id reuse:b from_checkpoint reference_id on point_id positions:ints vocab_ids:ints max_bytes:n"),
+                   "evidence_id reuse:b from_checkpoint reference_id on point_id checkpoint_id "
+                   "positions:ints vocab_ids:ints max_bytes:n"),
         "rollback": "observe_id",
     }.items():
         p = common(subs.add_parser(key, allow_abbrev=False))
@@ -63,15 +64,18 @@ def parse(argv):
     cp = subs.add_parser("checkpoint", allow_abbrev=False).add_subparsers(dest="sub", required=True)
     for key, flags in {"create": "name reference_id", "list": "", "info": "name id",
                        "update": "name if_current keep_old:b reference_id", "startup": "id",
-                       "restore": "name id if_current dry_run:b mode", "release": "name id if_current dry_run:b"}.items():
+                       "restore": "name id if_current dry_run:b mode observe_id",
+                       "release": "name id if_current dry_run:b"}.items():
         _flags(common(cp.add_parser(key, allow_abbrev=False)), flags)
     row = {k: v for k, v in vars(parser.parse_args(args)).items() if v is not None and k != "json"}
     op = row.pop("tool")
     if op == "verify":
         op = row.pop("mode", "collect")
         if "from_checkpoint" in row:
-            require(op == "baseline", "--from-checkpoint requires --baseline")
+            require(op == "baseline" and "checkpoint_id" not in row, "use --baseline with one --from-checkpoint")
             op = "import_reference"
+        elif "checkpoint_id" in row:
+            require(op == "arm" and row.get("on") == "restore", "--checkpoint-id requires --arm --on restore")
     elif op == "rollback":
         op = "rollback." + row.pop("mode", "execute")
     elif op == "checkpoint":

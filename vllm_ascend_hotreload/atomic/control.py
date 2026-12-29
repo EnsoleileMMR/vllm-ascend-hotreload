@@ -70,7 +70,7 @@ def _check_decision(state, pending, reply, *, undo):
     reply.update(verified)
 
 
-async def install(ctl, path, state, data, plan, snapshot):
+async def install(ctl, path, state, data, plan, snapshot, *, restored_id=None):
     key = digest(plan)
     txid = uuid4().hex
     body = dict(plan_id=key, tx_id=txid, spec=plan["spec"], runtime=plan["runtime"],
@@ -78,6 +78,9 @@ async def install(ctl, path, state, data, plan, snapshot):
     for k in ("lease_ms", "observe_id"):
         if k in data:
             body[k] = data[k]
+    if restored_id is not None:
+        # Only the checkpoint library can resolve a name to this immutable ID.
+        body["checkpoint_id"] = restored_id
     reply = await ctl.request(path, state, "v3.install", body)
     if reply["code"] == "CANDIDATE_INSTALLED":
         require(reply["tx_id"] == txid and reply["plan_id"] == key and not reply["gate_open"]

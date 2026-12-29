@@ -867,3 +867,65 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["fields"][0]["changed_restores"], 2)
         self.assertEqual(detail["fields"][0]["saved"], baseline["data_recovery"]["fields"][0]["saved"])
         self.assertTrue(self.gate.open)
+
+    async def test_named_restore_capture_is_scoped_to_resolved_id(self):
+        self.serve((1, 2))
+        self.portable()
+        first = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="start")
+        key = first["checkpoint_id"]
+        await self.publish(1)
+        other = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="v1")
+        current = await self.publish(2)
+        arm = await self.call("arm", "OBSERVER_ARMED", on="restore", checkpoint_id=key, checks=["graph.capture"])
+        args = dict(observe_id=arm["observe_id"])
+        await self.call("checkpoint.restore", "STALE_EVIDENCE", checkpoint_id=other["checkpoint_id"], **args)
+        foreign = Client("dev", owner="b"*32, protocol=3)
+        refused = await foreign.call("checkpoint.restore", checkpoint_id=key, **args)
+        self.assertEqual(refused["code"], "STALE_EVIDENCE")
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [2, 2])
+        self.assertTrue(self.gate.open)
+        answer = await self.call("checkpoint.restore", "CHECKPOINT_RESTORED", name="start", if_current=key, **args)
+        self.assertEqual(answer["rollback"]["parent_id"], current["published"])
+        self.assertEqual(answer["verification"]["probes_opened"], 1)
+        self.assertEqual(answer["verification"]["inference_requests"], 0)
+        observed = await self.call("collect", "OBSERVED", source="capture", checks=["graph.capture"])
+        self.assertEqual(len(observed["observations"]), 4)
+        self.assertTrue(all(x["capture_window"] == arm["observe_id"] and x["generation"] == 3 and
+                            x["result"] == "HIT" for x in observed["observations"]))
+        self.assertNotIn(arm["observe_id"], self.control._atomic.tickets)
+        await self.call("checkpoint.restore", "STALE_EVIDENCE", checkpoint_id=other["checkpoint_id"], **args)
+        self.assertEqual(self.client.calls["generate"], 0)
+        self.assertTrue(self.gate.open)
+        back = await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(back["published"], current["published"])
+
+    async def test_no_graph_restore_rejects_ticket_before_admission(self):
+        self.serve()
+        self.portable()
+        key = (await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="base"))["checkpoint_id"]
+        one = await self.publish(1)
+        arm = await self.call("arm", "OBSERVER_ARMED", on="restore", checkpoint_id=key, checks=["graph.capture"])
+        await self.call("checkpoint.restore", "NOT_APPLICABLE", checkpoint_id=key, observe_id=arm["observe_id"])
+        self.assertEqual(self.control.epoch, 1)
+        self.assertTrue(self.gate.open)
+        self.assertEqual(self.control.active_digest, one["published"])
+        pure = await self.call("checkpoint.restore", "CHECKPOINT_RESTORED", checkpoint_id=key)
+        self.assertEqual(pure["verification"]["state"], "UNVERIFIED")
+        self.assertEqual(pure["verification"]["probes_opened"], 0)
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    def test_restore_observer_protocol_disallows_mixed_credentials(self):
+        from vllm_ascend_hotreload.atomic.cli import parse
+        from vllm_ascend_hotreload.atomic.protocol import validate, Invalid
+        op, one = parse("--protocol 3 verify --arm --on restore --checkpoint-id cp --check graph.capture".split())
+        self.assertEqual(op, "arm")
+        validate(op, dict(one, request_id="op"))
+        with self.assertRaises(Invalid):
+            validate(op, dict(one, request_id="op", plan_id="plan"))
+        with self.assertRaises(Invalid):
+            parse("--protocol 3 verify --baseline --from-checkpoint cp --checkpoint-id other".split())
+        op, other = parse("--protocol 3 checkpoint restore --id cp --observe-id token".split())
+        self.assertEqual(op, "checkpoint.restore")
+        validate(op, dict(other, request_id="op"))
+        with self.assertRaises(Invalid):
+            validate(op, dict(other, request_id="op", dry_run=True))

@@ -9,6 +9,7 @@ SCHEMA = "hr.agent/3"
 Invalid, require = v2.Invalid, v2.require
 READ = v2.READ | {"checkpoint.list", "checkpoint.info", "checkpoint.startup"}
 DECISIONS = {"commit", "abort", "rollback.execute", "checkpoint.restore"}
+TICKET_TARGET = {"apply": "plan_id", "abort": "tx_id", "rollback": "point_id", "restore": "checkpoint_id"}
 STATIC = {"binding", "python.binding", "triton.binding", "graph.binding", "graph.capture",
           "ranks", "resources", "cleanup"}
 KERNEL = {"triton.launch", "triton.params", "triton.artifact", "triton.retired"}
@@ -19,7 +20,7 @@ OPTIONS = {
     "apply": {"plan_id", "lease_ms", "observe_id"}, "abort": {"tx_id", "observe_id"},
     "commit": {"tx_id", "dry_run"}, "status": {"tx_id", "receipt_id"},
     "collect": SELECT | {"tx_id", "inputs", "baseline_id", "source", "positions", "vocab_ids", "max_bytes"},
-    "arm": SELECT | {"plan_id", "tx_id", "point_id", "on", "source"},
+    "arm": SELECT | {"plan_id", "tx_id", "point_id", "checkpoint_id", "on", "source"},
     "baseline": {"plan_id", "inputs", "reuse", "positions", "vocab_ids", "max_bytes"},
     "import_reference": {"checkpoint_id", "reference_id"},
     "last": set(), "recorded": SELECT | {"evidence_id"},
@@ -29,7 +30,7 @@ OPTIONS = {
     "checkpoint.create": {"name", "reference_id"},
     "checkpoint.update": {"name", "reference_id", "if_current", "keep_old"},
     "checkpoint.release": {"name", "checkpoint_id", "if_current", "dry_run"},
-    "checkpoint.restore": {"name", "checkpoint_id", "if_current", "mode", "dry_run"},
+    "checkpoint.restore": {"name", "checkpoint_id", "if_current", "mode", "dry_run", "observe_id"},
     "checkpoint.startup": {"checkpoint_id"},
 }
 REQUIRED = {**v2.REQUIRED, "baseline": {"inputs"}, "import_reference": {"checkpoint_id", "reference_id"},
@@ -116,6 +117,7 @@ def validate(op, data):
         inputs(data["inputs"])
     if op in {"checkpoint.info", "checkpoint.release", "checkpoint.restore"}:
         require(("name" in data) != ("checkpoint_id" in data), "select a single name or ID")
+        require(not (data.get("dry_run") and "observe_id" in data), "a preflight cannot consume a ticket")
         if op != "checkpoint.info":
             require(("name" in data) == ("if_current" in data), "named mutation requires if_current")
     if op in {"arm", "collect", "recorded"}:
@@ -135,9 +137,10 @@ def validate(op, data):
             require(checks <= STATIC | {"triton.params", "triton.artifact"} and checks & (KERNEL | {"graph.capture"}),
                     "invalid capture selection")
         if op == "arm":
-            key = {"apply": "plan_id", "abort": "tx_id", "rollback": "point_id"}.get(data.get("on", "apply"))
+            require(type(data.get("on", "apply")) is str, "invalid observation operation")
+            key = TICKET_TARGET.get(data.get("on", "apply"))
             require(source == "capture" and checks <= {"graph.capture", "triton.params", "triton.artifact"}
-                    and data.keys() & {"plan_id", "tx_id", "point_id"} == {key}, "invalid arm target")
+                    and data.keys() & set(TICKET_TARGET.values()) == {key}, "invalid arm target")
         elif op == "collect":
             require((source != "capture" and bool(checks & DYNAMIC)) == ("inputs" in data),
                     "dynamic checks need explicit inputs, static observations do not")

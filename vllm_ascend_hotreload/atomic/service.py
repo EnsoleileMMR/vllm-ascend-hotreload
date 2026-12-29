@@ -5,7 +5,7 @@ import logging
 from time import monotonic
 from uuid import uuid4
 
-from .protocol import Invalid, require, result
+from .protocol import Invalid, require, result, TICKET_TARGET
 from .transaction import Candidate, rollback_info, stable, preflight, stamp
 from ..live import transaction as tx
 from ..live.tool_service import isolate
@@ -34,7 +34,7 @@ class State:
         if key is None:
             return None
         t = self.tickets.get(key)
-        subject = {"apply": "plan_id", "abort": "tx_id", "rollback": "point_id"}[action]
+        subject = TICKET_TARGET[action]
         require(t and t["owner"] == data["owner"] and t["version"] == c.epoch and monotonic() < t["expires"]
                 and t.get("on", "apply") == action and t[subject] == data[subject],
                 "capture ticket does not match this operation", "STALE_EVIDENCE")
@@ -116,7 +116,8 @@ async def dispatch(c, op, data):
             return dict(answer, **slot.view())
         require(not slot and c.gate.open and not getattr(c, "_candidate", None), "busy service", "TX_BUSY")
         if op == "install":
-            body = dict(data, capture=a.ticket(c, data, "apply", data["runtime"]["recapture"]))
+            action = "restore" if "checkpoint_id" in data else "apply"
+            body = dict(data, capture=a.ticket(c, data, action, data["runtime"]["recapture"]))
             return await Candidate(c, body).begin()
         if op in ("layout", "identity"):
             rows = await stable(c, identity=op == "identity")

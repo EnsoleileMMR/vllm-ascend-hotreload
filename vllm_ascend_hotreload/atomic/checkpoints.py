@@ -121,7 +121,7 @@ async def restore(ctl, path, state, data, key, doc, snapshot):
             return dict(code="ONLINE_READY", plan_id=digest(plan), levels=plan["runtime"]["levels"],
                         recapture=plan["runtime"]["recapture"], gate_open=True, **info,
                         running_content_id=current, **await workspace(ctl, prior))
-        answer = await control.install(ctl, path, state, data, plan, snap)
+        answer = await control.install(ctl, path, state, data, plan, snap, restored_id=key)
         if answer["code"] != "CANDIDATE_INSTALLED":
             return dict(answer, checkpoint_id=key)
         decision = dict(owner=data["owner"], tx_id=answer["tx_id"], expected_revision=state["revision"])

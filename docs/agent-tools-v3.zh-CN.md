@@ -131,6 +131,16 @@ h checkpoint restore --id "$C0"
 
 恢复产生新 revision，内容回到 V0，唯一直接退路变为 V5。名称 baseline 保持不变，工作区仍保留未发布的编辑。查看 `workspace_diverged`，下一次发布前重新 diff、resolve。若目标与当前内容相同，返回 `NO_CHANGE`，不消耗回退点。
 
+需要取得恢复阶段的捕图证据时，可以用下面的调用替代上面的实际恢复。使用只读预检确认 `recapture=true`，再按不可变的检查点 ID 申请一次性票据。票据绑定所有者、版本和操作类型，不能传给普通 apply、abort 或 rollback。Eager 不使用捕图票据。传入错误票据会拒绝操作。省略票据则按普通方式恢复，不安装观测探针。
+
+```bash
+O=$(h verify --arm --on restore --checkpoint-id "$C0" --check graph.capture | jq -er '.observe_id')
+h checkpoint restore --name baseline --if-current "$C0" --observe-id "$O"
+h verify --source capture --check graph.capture
+# Agent 另行决定是否发起回放或输出取证
+h verify --check graph.replay --check output.tokens --input request.json
+```
+
 ```bash
 # 显式附带当前版本的可选参考。B 必须仍属于当前稳定运行版
 C=$(h checkpoint create --name measured --reference-id "$B" | jq -er '.checkpoint_id')
