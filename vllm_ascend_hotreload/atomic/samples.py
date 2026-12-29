@@ -1,0 +1,140 @@
+"""Explicit, expiring output samples. Never a source of executable history."""
+from dataclasses import dataclass
+from time import monotonic
+from uuid import uuid4
+
+from ..verifier import archive, tools, workloads
+from ..verifier.model import digest
+from ..live import trial_state, transaction as tx
+from .protocol import require, Invalid
+from .transaction import stable, stamp, guard
+
+
+@dataclass(frozen=True)
+class Wave(workloads.Wave):
+    ignore_eos: bool = True
+
+    @property
+    def key(self):
+        return digest([super().key, self.ignore_eos])
+
+
+def requests(c, inputs, settings, driver):
+    config = c.client.vllm_config.model_config
+    params = inputs["sampling"]
+    try:
+        vocab = int(getattr(config, "get_vocab_size", lambda: 32000)())
+        waves = []
+        for w in inputs["waves"]:
+            wave = Wave(tuple(map(tuple, w["prompts"])), w["count"], False, params.get("seed"), params["ignore_eos"])
+            if (len(wave.prompts) > settings["max_num_active_reqs"]
+                    or sum(map(len, wave.prompts)) > settings.get("max_num_scheduled_tokens", 2048)
+                    or any(len(p) + wave.count > config.max_model_len or any(t >= vocab for t in p)
+                           for p in wave.prompts)):
+                raise ValueError("input size")
+            waves.append(wave)
+        driver._budget(waves)
+        return tuple(waves), vocab
+    except (TypeError, KeyError, OverflowError, ValueError) as exc:
+        raise Invalid("request exceeds the model, scheduler or LIGHT budget", "BUDGET_EXCEEDED") from exc
+
+
+def comparable(c, settings):
+    return digest([workloads.model_key(c), c.tp, archive.settings_id(settings)])
+
+
+class Store(tools.Store):
+    def __init__(self):
+        super().__init__()
+        self.compared = None
+
+    def put(self, item):
+        key = uuid4().hex
+        self.samples[key] = archive.Record.seal(dict(item, id=key))
+        while len(self.samples) > 32 or sum(len(v.data) for v in self.samples.values()) > 8*1024**2:
+            self.samples.popitem(last=False)
+        return key
+
+    def sample(self, c, settings, facts, data, actual, numeric):
+        return self.put(dict(kind="observed", deployment=archive.deployment(c), subject=archive.version(c),
+                         facts=facts, workload=comparable(c, settings), inputs=data["inputs"], actual=actual,
+                         expiry_source="observation", expires=monotonic()+600, numeric=numeric,
+                         protected=bool(getattr(c, "_trial_buffers", None)),
+                         positions=data.get("positions"), vocab_ids=data.get("vocab_ids")))
+
+    def lookup(self, c, slot, data, settings):
+        if "baseline_id" not in data:
+            return None
+        ref = self.reference(data["baseline_id"])
+        require(ref["inputs"] == data["inputs"] and ref["workload"] == comparable(c, settings)
+                and ref["deployment"] == archive.deployment(c), "request or environment changed", "STALE_EVIDENCE")
+        if ref["kind"] != "checkpoint_reference":
+            parent = c._atomic.point or {}
+            same = ref["subject"] == archive.version(c)
+            earlier = (not slot and parent.get("parent_id") == ref["subject"]["worker"]
+                       and ref["subject"]["revision"] + 1 == c.epoch)
+            require(same or earlier, "reference is not the current subject or direct parent", "STALE_EVIDENCE")
+            facts = slot.initial if slot else parent["participants"] if earlier else c._atomic.facts
+            require(facts is None or facts == ref["facts"], "parent identity changed", "STALE_EVIDENCE")
+        if data.get("positions"):
+            require(ref["positions"] == data["positions"] and ref["vocab_ids"] == data["vocab_ids"],
+                    "different logit coordinates", "STALE_EVIDENCE")
+        return ref
+
+    def compared_sample(self, c, slot, ref, output, window, settings, instrumented):
+        # Only a matching, uninstrumented explicit observation may later qualify.
+        if (not slot or not ref or ref["kind"] == "checkpoint_reference" or ref["protected"]
+                or getattr(c, "_trial_buffers", None) or instrumented):
+            return
+        if output["tokens"] != ref["actual"]["tokens"]:
+            self.compared = None
+            return
+        self.compared = archive.Record.seal(dict(tx=slot.tx_id, proof=window, baseline=ref["id"],
+            version=slot.candidate, active=c.epoch+1, deployment=archive.deployment(c), workload=comparable(c, settings),
+            inputs=ref["inputs"], facts=[dict(f, epoch=f["epoch"]+1, stage="clean") for f in slot.built],
+            actual=output, expires=ref["expires"]))
+
+    async def reuse(self, c, data):
+        require(self.compared and not data.get("positions") and not trial_state.resident(c),
+                "no comparable publication", "NO_BASELINE")
+        prior = self.compared.read()
+        point = c._atomic.point
+        guard(c)
+        require(point and point["publication_id"] == prior["tx"] and prior["version"] == c.active_digest
+                and prior["active"] == c.epoch and prior["expires"] >= monotonic()
+                and prior["deployment"] == archive.deployment(c) and prior["inputs"] == data["inputs"],
+                "sample is not from this publication", "STALE_EVIDENCE")
+        proof = self.reports.get(prior["proof"])
+        require(proof, "comparison no longer retained", "STALE_EVIDENCE")
+        doc = proof.read()
+        ref = self.reference(prior["baseline"])
+        settings = await tx.sched(c)
+        facts = stamp(await stable(c))
+        require(doc["tx_id"] == prior["tx"] and doc["tested"] == c.active_digest
+                and doc["input_digest"] == digest(data["inputs"]) and doc["cleanup"]["confirmed"]
+                and doc["token_digest"] == prior["actual"]["tokens"] == ref["actual"]["tokens"]
+                and not doc["instrumented"] and doc["baseline_id"] == ref["id"] and ref["inputs"] == prior["inputs"]
+                and facts == prior["facts"] and prior["workload"] == comparable(c, settings),
+                "comparison or physical identity changed", "STALE_EVIDENCE")
+        key = self.put(dict(prior, kind="compared", subject=archive.version(c), protected=False,
+                            numeric=None, positions=None, vocab_ids=None))
+        return dict(code="BASELINE_REUSED", baseline_id=key, source_tx=prior["tx"], proof_id=prior["proof"],
+                    token_digest=prior["actual"]["tokens"], source="compared", published=c.active_digest,
+                    revision=c.epoch, gate_open=True, cost=dict(requests=0, extra_requests=0, admission_closed_ns=0))
+
+    async def export(self, c, data):
+        sample = self.reference(data["reference_id"])
+        require(sample["kind"] != "checkpoint_reference" and not sample["protected"]
+                and sample["subject"] == archive.version(c) and sample["deployment"] == archive.deployment(c)
+                and sample["facts"] == stamp(await stable(c)), "cannot attach this sample", "STALE_EVIDENCE")
+        return dict(code="REFERENCE", reference={k: sample[k] for k in
+                    ("id", "kind", "subject", "workload", "actual", "inputs", "numeric", "positions", "vocab_ids")})
+
+    async def load(self, c, data):
+        item = data["reference"]
+        require(item["workload"] == comparable(c, await tx.sched(c)), "workload mismatch", "STALE_EVIDENCE")
+        key = self.put(dict(item, kind="checkpoint_reference", checkpoint_id=data["checkpoint_id"],
+                            deployment=archive.deployment(c), expires=monotonic()+600, protected=False))
+        return dict(code="REFERENCE_IMPORTED", baseline_id=key, source="checkpoint_reference",
+                    checkpoint_id=data["checkpoint_id"], reference_id=item["id"], subject=item["subject"],
+                    cost=dict(requests=0, extra_requests=0))

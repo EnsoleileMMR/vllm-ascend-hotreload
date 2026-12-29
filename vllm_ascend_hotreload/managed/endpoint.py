@@ -34,9 +34,13 @@ class ManagedEndpoint:
         try:
             gate = Gate(capacity=int(os.getenv("ASCEND_HOTRELOAD_QUEUE_CAPACITY", "256")),
                         timeout=int(os.getenv("ASCEND_HOTRELOAD_QUEUE_TIMEOUT", "90")))
+            if os.getenv("ASCEND_HOTRELOAD_CHECKPOINT_BOOT"):
+                gate.open = False
             app.add_middleware(Admission, gate=gate, exempt_management=False)
             self.gate = gate
         except Exception as exc:
+            if os.getenv("ASCEND_HOTRELOAD_CHECKPOINT_BOOT"):
+                raise
             self.info = {"restrictions": ["admission_install_failed"], "error": type(exc).__name__}
             LOG.exception("Admission unavailable, leaving native serving enabled")
 
@@ -70,6 +74,11 @@ class ManagedEndpoint:
         except Exception as exc:
             self.info = {"restrictions": ["adapter_initialization_failed"], "error": type(exc).__name__}
             LOG.exception("Hot reload unavailable, leaving native serving enabled")
+        if os.getenv("ASCEND_HOTRELOAD_CHECKPOINT_BOOT"):
+            # An explicitly selected cold restore must never fall back to serving
+            # with an unconfirmed source tree or with no admission controller.
+            from ..atomic.startup import confirm
+            await confirm(self.control)
         try:
             from vllm.plugins.endpoint_plugins.interface import start_endpoint_plugins  # noqa: F401
         except ImportError:
@@ -129,7 +138,8 @@ class ManagedEndpoint:
             return {**self.info, "instance": self.instance, "pid": os.getpid(),
                     "operation": progress_snapshot(c),
                     "code": ("READ_ONLY" if not c else "RECOVERY_REQUIRED" if c.quarantined
-                             else "BUSY" if c.lock.locked() or getattr(c, "_waiting_release", None) else "READY"),
+                             else "BUSY" if c.lock.locked() or getattr(c, "_waiting_release", None)
+                             or getattr(getattr(c, "_atomic", None), "slot", None) else "READY"),
                     "revision": c.epoch if c else None,
                     "requests": c.gate.requests if c else None,
                     "admission": c.gate.snapshot() if c else None,
@@ -137,6 +147,15 @@ class ManagedEndpoint:
                     **snapshot(c)}
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
+        if isinstance(action, str) and action.startswith("v3."):
+            from ..atomic.service import handle
+            if msg.get("instance") != self.instance or type(msg.get("body")) is not dict:
+                return {"code": "STALE_INSTANCE"}
+            return await handle(c, action[3:], msg["body"])
+        if getattr(c, "_atomic_mode", False) and action not in (
+                "plan", "sites", "source_targets", "receipt", "verification-weights", "verification-state",
+                "boot-check", "kv", "v2.status", "v2.isolate"):
+            return {"code": "INCOMPATIBLE_HISTORY", "reason": "this session uses protocol 3 for writes"}
         if isinstance(action, str) and action.startswith("v2."):
             from ..live.tool_service import handle
             if msg.get("instance") != self.instance or type(msg.get("body")) is not dict:

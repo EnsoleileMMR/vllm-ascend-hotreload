@@ -140,10 +140,17 @@ class Run:
                 tracking = getattr(self, "tracking", None)
                 if tracking is not None:
                     tracking["submitted"] += 1
+                extra = {}
+                if hasattr(self, "terminations"):
+                    self.terminations.append([])
+                    extra.update(ignore_eos=wave.ignore_eos, terminations=self.terminations[-1])
+                    begin_ns = time.perf_counter_ns()
                 values = await asyncio.wait_for(tx._batch(
                     self.c, [list(p) for p in wave.prompts], wave.count, light=True, scores=wave.scores,
-                    **({"seed": wave.seed} if wave.seed is not None else {})),
+                    **extra, **({"seed": wave.seed} if wave.seed is not None else {})),
                     timeout=deadline-time.monotonic())
+                if extra:
+                    self.wave_ns.append(time.perf_counter_ns() - begin_ns)
                 if len(values) != self.dp * len(wave.prompts):
                     raise tx.Refused("incomplete replica result")
                 result.append(tuple(values))

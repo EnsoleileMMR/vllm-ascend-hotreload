@@ -504,15 +504,15 @@ def _pair(row):
     return _parse(row, row.before), _parse(row, row.after)
 
 
-def analyze_group(snapshot, *, aliases=None, _parse_pair=_pair):
+def analyze_group(snapshot, *, aliases=None, _parse_pair=_pair, restore=frozenset()):
     try:
-        return _group(snapshot, aliases or {}, _parse_pair)
+        return _group(snapshot, aliases or {}, _parse_pair, restore=restore)
     except (Rejected, ImportError, SyntaxError, RecursionError, ValueError) as exc:
         raise NeedsRebuild(snapshot, [{"code": getattr(exc, "code", "UNRESOLVED_DEPENDENCY"),
                                        "reason": str(exc)}]) from exc
 
 
-async def resolve_group(snapshot, workspace, lookup):
+async def resolve_group(snapshot, workspace, lookup, *, restore=frozenset()):
     """Include unchanged consumers in preparation without adding files to the source diff."""
     import asyncio
     from .restart import File, Snapshot
@@ -528,11 +528,12 @@ async def resolve_group(snapshot, workspace, lookup):
                 continue
             old, new = parse_pair(row)
             for key, fn in old.defs.items():
-                if joint_jit(fn) and (key not in new.defs or _tree_hash(new.defs[key]) != _tree_hash(fn)):
+                if joint_jit(fn) and (old.name + "." + key in restore or key not in new.defs
+                                      or _tree_hash(new.defs[key]) != _tree_hash(fn)):
                     symbols.add(old.name + "." + key)
             # A specialization-only edit also replaces the kernel object.
             for key, value in new.constants.items():
-                if repr(old.constants.get(key)) != repr(value):
+                if new.name + "." + key in restore or repr(old.constants.get(key)) != repr(value):
                     for kernel, _ in _constant_uses(new, key):
                         if kernel in old.defs:
                             symbols.add(old.name + "." + kernel)
@@ -605,7 +606,7 @@ async def resolve_group(snapshot, workspace, lookup):
                     include(parent, optional=True)
         expanded = Snapshot(snapshot.base_tree, tuple(rows))
         try:
-            entries, bundle = analyze_group(expanded, aliases=aliases, _parse_pair=parse_pair)
+            entries, bundle = analyze_group(expanded, aliases=aliases, _parse_pair=parse_pair, restore=restore)
         except NeedsRebuild as exc:
             raise NeedsRebuild(snapshot, exc.report["blockers"]) from exc
         bundled = {item["symbol"] for item in bundle["changes"]}
@@ -651,7 +652,7 @@ def _link_overrides(aliases, old, new):
     return overrides
 
 
-def _group(snapshot, aliases=None, parse_pair=_pair):
+def _group(snapshot, aliases=None, parse_pair=_pair, *, restore=frozenset()):
     files, old, new = {}, {}, {}
     for row in snapshot.files:
         if row.role in ("support", "extension", "native"):
@@ -681,7 +682,7 @@ def _group(snapshot, aliases=None, parse_pair=_pair):
         a, b = old[module], new[module]
         f, g = a.defs.get(key), b.defs.get(key)
         if key in b.constants:
-            if repr(a.constants.get(key)) != repr(b.constants[key]):
+            if full in restore or repr(a.constants.get(key)) != repr(b.constants[key]):
                 uses = _constant_uses(b, key)
                 if full in startup or key in a.constants and _constant_uses(a, key) != uses:
                     raise Rejected("CONSTANT_DEPENDENCY", full)
@@ -716,7 +717,7 @@ def _group(snapshot, aliases=None, parse_pair=_pair):
                 binds[full] = "add" if key not in a.imports else "delete" if key not in b.imports else "modify"
             continue
         kinds[full] = _kind(g or f)
-        if f and g and _tree_hash(f) == _tree_hash(g):
+        if f and g and full not in restore and _tree_hash(f) == _tree_hash(g):
             continue
         if key.rsplit(".", 1)[-1] in _STARTUP or full in startup:
             raise Rejected("INITIALIZER_DEPENDENCY", full)

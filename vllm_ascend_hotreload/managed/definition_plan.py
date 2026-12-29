@@ -59,12 +59,14 @@ class Delivery:
         self.path = self.raw = None
 
 
-async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None, delivery=None):
+async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None, delivery=None,
+                  reconcile=False):
     from ..live.family import definition_site
     if workspace is None:
         raise Rejected("WORKSPACE_NOT_ENROLLED", "start the service with --workspace DIR")
     automatic = bool(msg.get("auto_resolve"))
     snapshot = frozen or await asyncio.to_thread(freeze, workspace, msg["worktree"], complete=automatic)
+    logical, restore, symbols = snapshot, frozenset(), frozenset()
     parents = {}
     if current:
         # The imported bytecode is now deliberately different from Git HEAD.
@@ -83,12 +85,15 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                 and previous.get("validation") == "unchanged_baseline"):
             raise error
         parents = {(m["path"], m["qualname"]): m for m in previous["definitions"]}
+        if reconcile:
+            from ..atomic.reconcile import union
+            snapshot, restore, symbols = await asyncio.to_thread(union, workspace, logical, previous)
     bundle = None
     if current and previous["strategy"] == "joint_update":
         from .changes import resolve_group
         if not snapshot.files:
             raise error
-        edits, bundle = await resolve_group(snapshot, workspace, lookup)
+        edits, bundle = await resolve_group(snapshot, workspace, lookup, restore=symbols)
         # A successor can grow the ownership boundary. Every previous binding
         # must be accounted for and checked against its live owner at prepare.
         def retained(group):
@@ -100,7 +105,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             raise error
     else:
         try:
-            edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval)
+            edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval, restore=restore)
         except NeedsRebuild as exc:
             fatal = {"INITIALIZER_DEPENDENCY", "PERSISTENT_WRITE", "REQUIRES_RESTART", "BUILD_REQUIRED"}
             if not any(row.role == "extension" for row in snapshot.files):
@@ -110,21 +115,22 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                     or any(item["code"] in fatal for item in exc.report["blockers"])):
                 raise
             from .changes import resolve_group
-            edits, bundle = await resolve_group(snapshot, workspace, lookup)
+            edits, bundle = await resolve_group(snapshot, workspace, lookup, restore=symbols)
     if current and (not parents or any(e.kind != "python" for e, _ in edits)
                     or not parents.keys() <= {(e.path, e.qualname) for e, _ in edits}):
         raise error
     if not edits:
         return {"code": "NOOP", "revision": revision, "snapshot": snapshot.id}
     if len(edits) == 1 and edits[0][0].kind == "triton":
-        from .source_plan import bind_edits
-        result = await bind_edits(workspace, {}, [edits[0][0]], 0, lookup)
-        if result["code"] == "OK":
-            result["source"].update(snapshot.report(), scope="triton_worktree", strategy="rebuild_jit",
-                                    excluded_files=0)
-            return result
-        if result["code"] != "NO_LIVE_TARGET":
-            return result
+        if not msg.get("atomic"):
+            from .source_plan import bind_edits
+            result = await bind_edits(workspace, {}, [edits[0][0]], 0, lookup)
+            if result["code"] == "OK":
+                result["source"].update(snapshot.report(), scope="triton_worktree", strategy="rebuild_jit",
+                                        excluded_files=0)
+                return result
+            if result["code"] != "NO_LIVE_TARGET":
+                return result
         from .changes import resolve_group
         edits, bundle = await resolve_group(snapshot, workspace, lookup)
     blocked, methods, members, targets, bindings = [], [], [], set(), []
@@ -233,14 +239,14 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         from .restart_reference import authorized
         pin = await asyncio.to_thread(authorized, approval, snapshot.id, paths)
     try:
-        site = definition_site(paths, snapshot.id, pin)
+        site = definition_site(paths, logical.id, pin)
     except ValueError as exc:
         raise NeedsRebuild(snapshot, [{"code": "INVALID_SCOPE", "reason": str(exc)}]) from exc
     from .trial_effects import trial_effects
     effects = await asyncio.to_thread(trial_effects, snapshot, members)
     payload = "\n".join([
         "from vllm_ascend_hotreload.managed.source import method_factory",
-        f"__rsi_snapshot__ = {snapshot.id!r}",
+        f"__rsi_snapshot__ = {logical.id!r}",
         f"__rsi_bindings__ = {tuple(bindings)!r}",
         *([f"__rsi_trial_state__ = {effects!r}"] if effects else []),
         *([f"__rsi_bundle__ = {bundle!r}"] if bundle else []),
@@ -256,9 +262,12 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     opts = {"on_create": delivery.created} if delivery is not None and automatic and not approval else {}
     spec = {"kind": "python", "site": site, "variant": workspace.publish(_ForwardGroup(payload), site, **opts),
             "targets": paths}
-    source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
+    source = {**logical.report(), "base_commit": workspace.base, "scope": "complete_worktree",
               "strategy": "swap_definition", "definitions": members, "excluded_files": 0,
               "validation": "unchanged_baseline"}
+    if reconcile:
+        source["reconciled"] = True
+        source["reconciled_files"] = [f.path for f in snapshot.files if f.role == "python"]
     if effects:
         source["trial_state"] = [dict(receiver=r, kind=k, field=p) for r, k, p in effects]
     if automatic:

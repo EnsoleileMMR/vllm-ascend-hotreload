@@ -240,7 +240,7 @@ def analyze(path, before, after):
     return edits[0] if edits else None
 
 
-def analyze_all(path, before, after, *, complete=False):
+def analyze_all(path, before, after, *, complete=False, restore=frozenset()):
     """Validate the whole file before choosing any eligible method bodies."""
     suffix = Path(path).suffix
     if suffix in (".so", ".cpp", ".h", ".cc", ".cu", ".asc", ".hpp", ".c"):
@@ -257,7 +257,7 @@ def analyze_all(path, before, after, *, complete=False):
         if _tree_hash(ast.parse(before)) != _tree_hash(ast.parse(after)):
             raise Rejected("AMBIGUOUS_SOURCE", "multiple definitions of the same symbol")
         return []
-    changed = [k for k in old if _tree_hash(old[k]) != _tree_hash(new[k])]
+    changed = [k for k in old if (path, k) in restore or _tree_hash(old[k]) != _tree_hash(new[k])]
     if len(changed) > 8:
         raise Rejected("MULTIPLE_EDITS", "select at most eight changed definitions per revision")
     module = path[:-3].replace("/", ".").removeprefix("src.").removesuffix(".__init__")

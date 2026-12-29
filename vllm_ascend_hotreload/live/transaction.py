@@ -213,7 +213,8 @@ def _answer(result, count):
 
 
 @tx_metrics.event("wave")
-async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=False, seed=None):
+async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=False, seed=None,
+                 ignore_eos=True, terminations=None):
     """Queue an entire wave under KEEP, then release it together.
 
     Concurrent generate calls alone race against the scheduler: a nominal
@@ -222,7 +223,7 @@ async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=
     from vllm import SamplingParams
     def params():
         if light:
-            return SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=1 if scores else None,
+            return SamplingParams(temperature=0, max_tokens=count, ignore_eos=ignore_eos, logprobs=1 if scores else None,
                                   **({"seed": seed} if seed is not None else {}))
         if prompt_scores:
             return SamplingParams(temperature=0, max_tokens=1, ignore_eos=True, prompt_logprobs=1)
@@ -231,6 +232,13 @@ async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=
     def answer(item):
         if light:
             from ..verifier.light import answer as short_answer
+            if terminations is not None:
+                out = item.outputs[0] if item and item.outputs else None
+                reason = getattr(out, "finish_reason", None)
+                n = len(out.token_ids) if out else 0
+                terminations.append(dict(length=n, finish_reason=reason))
+                if not ignore_eos and reason == "stop" and 0 < n < count:
+                    return short_answer(item, n, scores)
             return short_answer(item, count, scores)
         if prompt_scores:
             if item is None or not item.finished:

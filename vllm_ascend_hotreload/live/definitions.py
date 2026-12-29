@@ -146,7 +146,9 @@ class Definitions:
     """
 
     def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None, roots=(),
-                 diff_coverage=False):
+                 diff_coverage=False, plain=False):
+        if plain and diff_coverage:
+            raise ValueError("plain installation cannot include coverage")
         from .packages import _pin
         self.site = plan.site
         self.variant = self.digest = plan.variant
@@ -184,7 +186,7 @@ class Definitions:
                     self.diff[probe.symbol] = probe
                     budget -= len(probe.counts)
                     self.probes[original] = probe
-                else:
+                elif not plain:
                     self.probes[original] = _Probe(original, factory, bound, device=device)
                 # Only scalar metadata survives sealing. A recovery observer
                 # can be reconstructed from the pinned body under admission.
@@ -193,7 +195,8 @@ class Definitions:
                 raise ValueError("conflicting edits to one definition")
             self.bodies.append(original)
             member = _Member(target, key)
-            self.probes[original].add(member)
+            if not plain:
+                self.probes[original].add(member)
             self.members.append(member)
         self.written = set()
         self.observed = set()
@@ -206,7 +209,7 @@ class Definitions:
             graph_roots = {f.identity["module"] + "." + f.identity["qualname"] for key, f in factories.items()
                            if key in plan.capture_targets}
             self.joint = Joint(bundle, graph_roots, standby=None if plan.recapture else standby,
-                               revision=plan.variant, prior=prior, sites=sites, roots=roots)
+                               revision=plan.variant, prior=prior, sites=sites, roots=roots, plain=plain)
 
     @property
     def calls(self):
@@ -290,6 +293,17 @@ class Definitions:
                 if not member.installed:
                     member.install()
         self.installed = True
+
+    def install_plain(self):
+        """Bind the actual implementation directly. No entry window or observer code."""
+        if self.installed or self.sealed or self.diff or self.monitored or self.observed or not self._owned():
+            raise RuntimeError("not a fresh reversible definition")
+        self.probes.clear()
+        self._atomic_binding = True
+        self.sealed = True
+        self.install()
+        if not self._owned():
+            raise RuntimeError("definition ownership changed during installation")
 
     def seal(self):
         """Drop all entry probes before the final canary and reopening."""

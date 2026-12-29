@@ -366,8 +366,9 @@ class Graphs:
             renew()
             torch.npu.synchronize()
             self.fence()
+            from contextlib import nullcontext
             from .lifecycle import observe
-            with observe(self.worker, "capture_model"):
+            with (nullcontext() if getattr(self, "_atomic_rebuild", False) else observe(self.worker, "capture_model")):
                 capture()
             torch.npu.synchronize()
             self.fence()

@@ -99,6 +99,9 @@ class Controller:
 
     @tx_metrics.controller
     async def handle(self, msg):
+        if isinstance(msg.get("action"), str) and msg["action"].startswith("v3."):
+            from ..atomic.control import handle
+            return await handle(self, msg)
         if isinstance(msg.get("action"), str) and msg["action"].startswith("v2."):
             from vllm_ascend_hotreload.managed.tools import handle
             return await handle(self, msg)

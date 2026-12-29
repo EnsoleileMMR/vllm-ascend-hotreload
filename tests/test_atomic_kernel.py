@@ -1,0 +1,101 @@
+"""CPU dispatch doubles. Tests use the production ownership and temporary window implementation."""
+import asyncio
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+from tests import test_joint_revision as joint
+from vllm_ascend_hotreload.atomic import evidence
+from vllm_ascend_hotreload.live import active_window, tool_window, packages
+from vllm_ascend_hotreload.live.plan import Plan
+from vllm_ascend_hotreload.managed import definition_plan, restart
+from vllm_ascend_hotreload.managed.source import lookup_targets
+
+
+class AtomicKernel(unittest.TestCase):
+    setUp = joint.Revision.setUp
+    install = joint.Revision.install
+
+    def updated(self, code=None):
+        from vllm_ascend_hotreload.live.dependencies import index
+
+        async def find(message):
+            row = message["identity"]
+            if row["kind"] == "jit_consumers":
+                aliases = {}
+                return {"code": "OK", "matches": index.consumers(row["symbols"], aliases_out=aliases),
+                        "jit_aliases": aliases}
+            return {"code": "OK", **lookup_targets(self.sites, **message)}
+
+        root = str(self.ws.root)
+        current = getattr(self, "active", None)
+        if code is not None:
+            (self.repo / joint.PATH).write_text(code)
+            frozen = None
+        else:
+            base = self.ws._git("rev-parse", self.ws.base+"^{tree}").decode().strip()
+            frozen = restart.Snapshot(base, ())
+        plan = asyncio.run(definition_plan.resolve(self.ws, {"worktree": root, "auto_resolve": True,
+            "atomic": True}, int(bool(current)), find, current=current, frozen=frozen, reconcile=bool(current)))
+        self.assertEqual(plan["code"], "OK")
+        spec = plan["spec"]
+        contract = Plan("python", spec["site"], spec["variant"], ("L0", "L1"), (), False, tuple(spec["targets"]), ())
+        self.active = dict(plan, runtime=contract.to_dict(), base_revision=0)
+        previous = getattr(self, "patch", None)
+        self.patch = packages.build_family(contract, self.sites, plain=True, prior=previous.joint if previous else None)
+        self.assertFalse(self.patch.probes)
+        self.assertFalse(self.patch.joint.probes.entries)
+        self.patch.install_plain()
+        self.addCleanup(self.patch.restore)
+        self.owner = NS(role="worker", active=self.patch, active_plan=contract, layers=[], stage="clean",
+                        recovery_tx=None, pending=None, tx=None, parent_probe=None, observer=None, replay=None)
+
+    def observe(self, *, wrong=False, no_launch=False):
+        name = joint.NAME+".first"
+        req = dict(window_id="one", checks=["kernel"], objects=[name], atomic=True, watch_retired=True)
+        obj = active_window.describe(self.patch, self.owner.active_plan)
+        win = tool_window.Window(req)
+        with patch.object(joint.Kernel, "arg_names", ("x", "BLOCK"), create=True):
+            win.start(self.owner, req, [obj])
+            try:
+                if wrong:
+                    self.module.first[(1,)]([7], BLOCK=72)
+                elif not no_launch:
+                    self.assertEqual(self.alias([7]), 16)
+            finally:
+                proof = win.finish()["0"]
+        self.assertFalse(proof["probes"])
+        self.assertTrue(self.patch._owned())
+        return {check: evidence.kernel("triton."+check, name, proof, False)
+                for check in ("launch", "params", "artifact", "retired")}
+
+    def test_real_slot_parameter_and_retired_scope(self):
+        text = joint.BASE.replace("import triton", "import triton\n_BLOCK = 64").replace(
+            "first(x):", "first(x, BLOCK):").replace("first[(1,)](x)", "first[(1,)](x, BLOCK=_BLOCK)")
+        self.install(text)
+        self.updated(text.replace("64", "128"))
+        self.assertEqual(self.module._BLOCK, 128)
+        self.assertEqual(self.observe(no_launch=True)["launch"]["result"], "NOT_HIT")
+        one = self.observe()
+        self.assertEqual(one["launch"]["result"], "HIT")
+        self.assertEqual(one["params"]["result"], "MATCH")
+        self.assertEqual(one["artifact"]["result"], "OBSERVED")
+        self.assertEqual(one["params"]["launches"][0]["parameters"], {"BLOCK": 128})
+        self.assertEqual(one["retired"]["count"], 0)
+        self.assertEqual(self.observe(wrong=True)["params"]["result"], "PARAMETER_MISMATCH")
+        self.assertEqual(self.module._BLOCK, 128)
+        self.updated()
+        self.assertEqual(self.module._BLOCK, 64)
+        self.assertEqual(self.observe()["params"]["launches"][0]["parameters"], {"BLOCK": 64})
+
+    def test_replay_does_not_imply_capture_or_coverage(self):
+        g = dict(rebuilds=5, entries={"a": 17, "b": 22}, replays={"a": 1, "b": 2},
+                 terminal_replays={"b": 1, "a": 2})
+        rank = {"graph": g}
+        events = list(evidence.graph("graph.replay", rank, rank, None, set(), {}))
+        self.assertTrue(all(e["result"] == "GRAPH_MISMATCH" for e in events))
+        self.assertEqual(next(evidence.graph("graph.capture", rank, rank, ["b"], {"k"}, {}))["result"],
+                         "NOT_RECORDED")
+        g["replays"] = g["terminal_replays"] = {"b": 1}
+        hit = next(evidence.graph("graph.replay", rank, rank, ["a"], set(), {}))
+        self.assertEqual((hit["result"], hit["observed_descriptors"]), ("NOT_HIT", ["b"]))

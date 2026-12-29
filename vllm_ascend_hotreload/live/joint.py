@@ -197,7 +197,9 @@ def _trim_scope(scope, change):
 
 
 class Joint:
-    def __init__(self, recipe, graph_roots, *, standby=None, revision=None, prior=None, sites=None, roots=()):
+    def __init__(self, recipe, graph_roots, *, standby=None, revision=None, prior=None, sites=None, roots=(),
+                 plain=False):
+        self.plain = plain
         self.live = inspect_modules(recipe, prior)
         self.mirrors, self.view_evidence = [], []
         if recipe.get("private_methods"):
@@ -228,7 +230,7 @@ class Joint:
         self.revision = revision
         self.leaves = {}
         self.reused = []
-        self.recording_specs = [] if graph_roots else None
+        self.recording_specs = [] if graph_roots and not plain else None
         self._build()
         from .executors import CompiledLaunches
         self.executors = CompiledLaunches(recipe, sites or {}, self.slots, self.replacements)
@@ -470,6 +472,10 @@ class Joint:
         return descriptor(fresh) if descriptor else fresh
 
     def _observe(self, watch, *args):
+        if self.plain:
+            if watch is Joint._watch_helper:
+                self.helpers[args[1]] = self.captures[args[1]] = 0
+            return
         # Keep the recipe for an interrupted undo, never the probe closures.
         if self.recording_specs is not None:
             self.recording_specs.append((watch, args))

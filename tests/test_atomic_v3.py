@@ -1,0 +1,674 @@
+"""V3 end-to-end tests over the actual local protocol, two Workers and CPU graph doubles."""
+import asyncio
+import json
+from unittest.mock import patch
+import unittest
+
+from . import test_agent_tools as fixture
+from vllm_ascend_hotreload.tools.client import Client
+from vllm_ascend_hotreload.atomic.protocol import SCHEMA
+from vllm_ascend_hotreload.atomic import sources
+
+
+class Atomic(unittest.IsolatedAsyncioTestCase):
+    create = fixture.Tools.create
+    deploy = fixture.Tools.deploy
+    setUp = fixture.Tools.setUp
+    source = fixture.Tools.source
+    body = fixture.Tools.body
+    scheduler_case = fixture.Tools.scheduler_case
+    assert_clean = fixture.Tools.assert_clean
+
+    def serve(self, shapes=()):
+        fixture.fixture.Transactions.service(self, shapes=shapes)
+        self.inputs = fixture.request_set(*(shapes or (1,)))
+        frontend = self.svc.request
+
+        async def wire(path, state, action, body):
+            reply = await frontend(path, state, action, json.loads(json.dumps(body)))
+            return json.loads(json.dumps(reply))
+
+        self.svc.request = wire
+
+        async def send(target, action, **kw):
+            message = json.loads(json.dumps(dict(action=action, **kw)))
+            return json.loads(json.dumps(await self.svc.handle(message)))
+
+        self.enterContext(patch.object(fixture.client, "request", send))
+        self.addAsyncCleanup(self.close_slot)
+        self.api = Client("dev", owner="a"*32, protocol=3)
+
+    async def close_slot(self):
+        slot = getattr(getattr(self.control, "_atomic", None), "slot", None)
+        if slot and not self.control.quarantined:
+            await self.api.call("abort", tx_id=slot.tx_id)
+
+    async def call(self, op, code, **data):
+        result = await self.api.call(op, **data)
+        self.assertEqual(result["code"], code, (op, str(result)[:1450], self.control.quarantined))
+        self.assertEqual(result["schema"], SCHEMA)
+        return result
+
+    async def plan(self, index):
+        self.source(index)
+        diff = await self.call("diff", "DIFF_READY")
+        row = await self.call("resolve", "PLANNED", diff_id=diff["diff_id"])
+        self.plan_id = row["plan_id"]
+        return row
+
+    async def stage(self, index=1, **kwargs):
+        if index is not None:
+            await self.plan(index)
+        result = await self.call("apply", "CANDIDATE_INSTALLED", plan_id=self.plan_id, **kwargs)
+        self.assertFalse(self.gate.open)
+        self.tx = result["tx_id"]
+        return result
+
+    async def publish(self, index=1):
+        await self.stage(index)
+        result = await self.call("commit", "COMMITTED", tx_id=self.tx)
+        self.assertTrue(self.gate.open)
+        self.assertEqual(result["verification"]["state"], "UNVERIFIED")
+        return result
+
+    def no_verifier(self):
+        for hook in ("live.tool_window.Window.start", "live.entry_window.EntryWindow.claim",
+                     "live.kernel_window.KernelWindow.start", "live.definitions._Probe",
+                     "live.graph.Graphs.replay_probe", "live.graph.Graphs.recordings",
+                     "atomic.observe.observe", "live.transaction._batch", "atomic.participant._record"):
+            self.enterContext(patch("vllm_ascend_hotreload." + hook,
+                                    side_effect=AssertionError("unexpected call " + hook)))
+        self.enterContext(patch.object(self.client, "generate", side_effect=AssertionError("unexpected inference")))
+
+    async def test_pure_transaction_and_single_rollback(self):
+        self.serve()
+        self.no_verifier()
+        first = await self.publish()
+        await self.publish(2)
+        info = await self.call("rollback.info", "RECOVERY_INFO")
+        self.assertEqual(info["depth"], 1)
+        self.assertEqual(info["parent_id"], first["published"])
+        await self.stage(3)
+        row = await self.call("abort", "ABORTED", tx_id=self.tx)
+        self.assertTrue(row["integrity"]["managed_state_restored"])
+        current = await self.call("rollback.preflight", "PREFLIGHT")
+        self.assertEqual(current["point_id"], info["point_id"])
+        await self.call("rollback.execute", "STALE_PARENT", parent_id="stale")
+        await self.call("rollback.execute", "ROLLED_BACK", point_id=current["point_id"])
+        self.assertTrue(self.gate.open)
+        self.assertEqual(self.control.active_digest, first["published"])
+        await self.call("rollback.execute", "NO_HISTORY")
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_graph_construction_requires_no_validation_run(self):
+        self.serve((1, 2))
+        self.no_verifier()
+        await self.publish()
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [1, 1])
+        await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertTrue(self.gate.open)
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [2, 2])
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_expiry_preserves_parent(self):
+        self.serve()
+        await self.publish()
+        info = await self.call("rollback.info", "RECOVERY_INFO")
+        await self.stage(2, lease_ms=300)
+        other = Client("dev", owner="b"*32, protocol=3)
+        self.assertEqual((await other.call("abort", tx_id=self.tx))["code"], "NOT_OWNER")
+        async def released():
+            while self.control._atomic.slot and not self.control.quarantined:
+                await asyncio.sleep(.02)
+        await asyncio.wait_for(released(), 3)
+        result = await self.call("status", "STATUS", tx_id=self.tx)
+        self.assertEqual(result["state"], "LEASE_EXPIRED")
+        self.assertTrue(self.gate.open)
+        current = await self.call("rollback.preflight", "PREFLIGHT")
+        self.assertEqual(current["point_id"], info["point_id"])
+
+    async def test_optional_evidence_reuse_and_decision(self):
+        self.serve()
+        await self.call("last", "NO_REPORT")
+        before = await self.call("baseline", "BASELINE_RECORDED", inputs=self.inputs)
+        await self.stage()
+        base = self.client.calls["generate"]
+        static = await self.call("collect", "OBSERVED", tx_id=self.tx,
+                                 checks=["python.binding", "cleanup", "ranks", "resources"])
+        self.assertEqual(static["cost"]["requests"], 0)
+        self.assertEqual(self.client.calls["generate"], base)
+        dynamic = await self.call("collect", "OBSERVED", tx_id=self.tx,
+                                  checks=["python.execution", "timing", "output.tokens"],
+                                  inputs=self.inputs, baseline_id=before["baseline_id"])
+        self.assertEqual(self.client.calls["generate"], base+1)
+        self.assertEqual([r["result"] for r in dynamic["observations"] if r["check"] == "python.execution"],
+                         ["HIT", "HIT"])
+        self.assertEqual(dynamic["cost"]["requests"], 1)
+        row = await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["python.execution"],
+                              objects=["nonexistent"], inputs=self.inputs)
+        self.assertFalse(row["complete"])
+        self.assertEqual(self.client.calls["generate"], base+2)
+        self.assertFalse(self.gate.open)
+        last = await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["output.tokens"],
+                               inputs=self.inputs, baseline_id=before["baseline_id"])
+        self.assertFalse(last["instrumented"])
+        self.assertEqual(last["observations"][0]["result"], "MATCH")
+        with patch.object(self.client, "collective_rpc", side_effect=AssertionError("unexpected RPC")):
+            self.assertTrue((await self.call("last", "LAST_REPORT"))["still_applicable"])
+            self.assertTrue((await self.call("recorded", "RECORDED", evidence_id=last["evidence_id"],
+                                             checks=["output.tokens"]))["complete"])
+        await self.call("commit", "COMMITTED", tx_id=self.tx)
+        current = await self.call("baseline", "BASELINE_REUSED", inputs=self.inputs, reuse=True)
+        self.assertEqual(current["cost"]["requests"], 0)
+        self.assertEqual((await self.call("last", "LAST_REPORT"))["report"]["evidence_id"], last["evidence_id"])
+        self.assertEqual(self.client.calls["generate"], base+3)
+        self.assertTrue(self.gate.open)
+
+    async def test_capture_is_one_shot_and_replay_is_independent(self):
+        self.serve((1, 2))
+        await self.plan(1)
+        arm = await self.call("arm", "OBSERVER_ARMED", plan_id=self.plan_id, checks=["graph.capture"])
+        await self.stage(None, observe_id=arm["observe_id"])
+        captured = await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["graph.capture"])
+        self.assertEqual(captured["cost"]["requests"], 0)
+        self.assertEqual(len(captured["observations"]), 4)
+        self.assertTrue(all(r["result"] == "HIT" for r in captured["observations"]), captured["observations"])
+        replay = await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["graph.replay", "output.tokens"],
+                                 inputs=self.inputs)
+        self.assertTrue(replay["complete"], replay["missing"])
+        self.assertEqual(replay["cost"]["requests"], 3)
+        await self.call("abort", "ABORTED", tx_id=self.tx)
+        missing = await self.call("collect", "OBSERVED", checks=["graph.capture"])
+        self.assertTrue(all(r["result"] == "NOT_RECORDED" for r in missing["observations"]))
+        self.assertTrue(self.gate.open)
+        await self.call("apply", "STALE_EVIDENCE", plan_id=self.plan_id, observe_id=arm["observe_id"])
+
+    async def test_binding_only_is_zero_request(self):
+        self.serve()
+        pause = self.client.calls["pause"]
+        row = await self.call("collect", "OBSERVED", checks=["binding", "ranks", "resources"])
+        self.assertEqual(row["cost"]["requests"], 0)
+        self.assertEqual(pause, self.client.calls["pause"])
+        self.assertFalse(row["complete"])
+        await self.stage()
+        row = await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["binding"], ranks=[1])
+        self.assertEqual([r["rank"] for r in row["observations"]], [1])
+        await self.call("commit", "COMMITTED", tx_id=self.tx)
+        await self.call("baseline", "NO_BASELINE", inputs=self.inputs, reuse=True)
+        await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    def portable(self):
+        # Small real, local asset tree. Only the package search path is mocked.
+        self.enterContext(patch.object(sources, "_locate", return_value=self.installed.parent))
+        self.enterContext(patch.object(sources, "package_roots",
+                                       return_value={"vllm_ascend": str(self.installed.parent)}))
+        folder = self.root / "model"
+        folder.mkdir()
+        self.weights = folder / "weights.safetensors"
+        self.weights.write_bytes(b"weight fixture")
+        (folder / "tokenizer.json").write_bytes(b"{}")
+        (folder / "config.json").write_bytes(b"{}")
+        self.client.vllm_config.model_config.model = str(folder)
+        self.client.vllm_config.model_config.tokenizer = str(folder)
+
+    async def test_checkpoint_v0_to_v5_and_back(self):
+        self.serve()
+        self.portable()
+        self.no_verifier()
+        self.source(19)
+        saved = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="baseline")
+        self.assertTrue(saved["workspace_diverged"])
+        key = saved["checkpoint_id"]
+        for i in range(1, 6):
+            result = await self.publish(i)
+            self.assertEqual(result["rollback"]["depth"], 1)
+        self.assertEqual((await self.call("checkpoint.info", "CHECKPOINT_INFO", name="baseline"))["checkpoint_id"], key)
+        editor = self.file.read_bytes()
+        await self.call("checkpoint.restore", "ONLINE_READY", checkpoint_id=key, dry_run=True)
+        row = await self.call("checkpoint.restore", "CHECKPOINT_RESTORED", name="baseline", if_current=key)
+        self.assertEqual(row["revision"], 6)
+        self.assertEqual(row["content_id"], saved["content_id"])
+        self.assertEqual(row["rollback"]["parent_id"], result["published"])
+        self.assertTrue(row["workspace_diverged"])
+        self.assertEqual(self.file.read_bytes(), editor)
+        self.assertTrue(all(self.initial[i].co_consts == fn.__func__.__code__.co_consts
+                            for i, fn in enumerate(self.aliases)))
+        await self.call("diff", "DIFF_READY")
+        await self.call("checkpoint.restore", "NO_CHANGE", checkpoint_id=key)
+        await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(self.control.active_digest, result["published"])
+        await self.call("rollback.execute", "NO_HISTORY")
+        await self.call("diff", "NO_CHANGE")
+        self.assertEqual(self.client.calls["generate"], 0)
+        self.assertTrue(self.gate.open)
+
+    async def test_named_checkpoint_cas_and_graph_restore(self):
+        self.serve((1, 2))
+        self.portable()
+        key = (await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="stable"))["checkpoint_id"]
+        first = await self.publish()
+        await self.call("checkpoint.update", "CHECKPOINT_CONFLICT", name="stable", if_current="old")
+        moved = await self.call("checkpoint.update", "CHECKPOINT_UPDATED", name="stable", if_current=key, keep_old=True)
+        self.assertNotEqual(key, moved["checkpoint_id"])
+        self.assertEqual(len((await self.call("checkpoint.list", "CHECKPOINT_LIST"))["checkpoints"]), 2)
+        await self.call("checkpoint.restore", "CHECKPOINT_CONFLICT", name="stable", if_current=key)
+        restored = await self.call("checkpoint.restore", "CHECKPOINT_RESTORED", checkpoint_id=key)
+        self.assertEqual(restored["rollback"]["parent_id"], first["published"])
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [2, 2])
+        await self.call("checkpoint.release", "CHECKPOINT_RELEASED", checkpoint_id=key)
+        await self.call("checkpoint.restore", "CHECKPOINT_NOT_FOUND", checkpoint_id=key)
+        await self.call("checkpoint.restore", "CHECKPOINT_RESTORED", checkpoint_id=moved["checkpoint_id"])
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [3, 3])
+        await self.call("checkpoint.release", "CHECKPOINT_IN_USE", checkpoint_id=moved["checkpoint_id"])
+        await self.call("checkpoint.release", "CHECKPOINT_RELEASED", name="stable", if_current=moved["checkpoint_id"])
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_durable_sample_and_corruption(self):
+        self.serve()
+        self.portable()
+        base = await self.call("baseline", "BASELINE_RECORDED", inputs=self.inputs)
+        cp = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="saved", reference_id=base["baseline_id"])
+        self.control._atomic.observations = None
+        self.svc.atomic.cache.clear()
+        await self.publish(1)
+        ref = await self.call("import_reference", "REFERENCE_IMPORTED", checkpoint_id=cp["checkpoint_id"],
+                              reference_id=base["baseline_id"])
+        results = await self.call("collect", "OBSERVED", checks=["output.tokens"], inputs=self.inputs,
+                                  baseline_id=ref["baseline_id"])
+        self.assertEqual(results["observations"][0]["result"], "MATCH")
+        self.weights.write_bytes(b"changed")
+        await self.call("checkpoint.restore", "DEPENDENCY_UNAVAILABLE", checkpoint_id=cp["checkpoint_id"])
+        with self.svc.atomic.library.connect(write=True) as db:
+            db.execute("UPDATE objects SET data=? WHERE oid=(SELECT oid FROM objects LIMIT 1)", (b"bad",))
+        await self.call("checkpoint.restore", "CHECKPOINT_CORRUPT", checkpoint_id=cp["checkpoint_id"])
+        self.assertEqual(self.control.epoch, 1)
+        self.assertTrue(self.gate.open)
+
+    async def test_startup_uses_private_materialization(self):
+        from vllm_ascend_hotreload.atomic import startup
+        from vllm_ascend_hotreload.managed.ipc import MANAGED
+        from pathlib import Path
+        import os
+        self.serve()
+        self.portable()
+        await self.publish()
+        expected = self.file.read_bytes()
+        cp = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="cold")
+        self.source(9)
+        destination = self.root / "fresh"
+        destination.mkdir(mode=0o700)
+        path = str(self.svc.atomic.library.path)
+        env = {startup.ENV: path, MANAGED: str(destination)}
+        with patch.dict(os.environ, {startup.ENV: path}), patch(
+                "vllm_ascend_hotreload.managed.restart._locate", return_value=self.installed.parent):
+            native = ["vllm", "serve", str(self.root / "model")]
+            edits = startup.prepare(destination, env, None, native, cp["checkpoint_id"])
+            rel = self.file.relative_to(self.repo)
+            self.assertEqual((Path(edits)/rel).read_bytes(), expected)
+            self.assertEqual((destination/"cold"/rel).read_bytes(), expected)
+            self.assertNotEqual(self.file.read_bytes(), expected)
+            with patch.dict(os.environ, env):
+                self.assertEqual(startup.witness()[1]["content_id"], cp["content_id"])
+                with self.assertRaisesRegex(ValueError, "no managed modules|elsewhere"):
+                    startup.origins()
+
+    async def test_decision_order_and_replay(self):
+        self.serve()
+        sent = self.svc.request
+        seen = []
+
+        async def fence(path, state, action, body):
+            if action == "v3.release":
+                self.assertFalse(self.gate.open)
+                entry = self.svc.records.get(body["tx_id"])["result"]
+                self.assertTrue(entry["release_pending"])
+                seen.append(entry["code"])
+            return await sent(path, state, action, body)
+
+        with patch.object(self.svc, "request", fence):
+            await self.stage()
+            await self.call("commit", "PREFLIGHT", tx_id=self.tx, dry_run=True)
+            self.assertFalse(self.gate.open)
+            await self.call("commit", "COMMITTED", tx_id=self.tx, request_id="decision")
+            replay = await self.call("commit", "COMMITTED", tx_id=self.tx, request_id="decision")
+            self.assertTrue(replay["replayed"])
+            await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(seen, ["COMMITTED", "ROLLED_BACK"])
+
+    async def test_failure_keeps_previous_and_can_undo(self):
+        self.serve((1, 2))
+        await self.publish()
+        second = await self.publish(2)
+
+        def refused(action, rows):
+            if action == "rebuild":
+                rows[1].update(ok=False, error="test_build_error")
+
+        self.client.inject = refused
+        await self.plan(3)
+        declined = await self.call("apply", "NOT_APPLIED", plan_id=self.plan_id)
+        self.assertTrue(declined["integrity"]["restored"])
+        rollback = await self.call("rollback.execute", "RESTORED_AFTER_ERROR")
+        self.assertTrue(rollback["integrity"]["restored"])
+        self.assertTrue(self.gate.open)
+        self.assertEqual(self.control.active_digest, second["published"])
+        self.client.inject = lambda *args: None
+        self.assertEqual((await self.call("rollback.info", "RECOVERY_INFO"))["point_id"],
+                         second["rollback"]["point_id"])
+        await self.call("rollback.execute", "ROLLED_BACK")
+
+    async def test_lost_reverse_ack_isolates(self):
+        self.serve()
+        await self.publish()
+        sent = self.svc.request
+
+        async def lost(path, state, action, body):
+            reply = await sent(path, state, action, body)
+            if action == "v3.rollback.execute":
+                self.assertFalse(self.gate.open)
+                raise asyncio.IncompleteReadError(b"", 1)
+            return reply
+
+        with patch.object(self.svc, "request", lost):
+            reply = await self.call("rollback.execute", "COMMIT_UNKNOWN", request_id="lost")
+        self.assertTrue(reply["isolated"])
+        self.assertFalse(self.gate.open)
+        self.assertTrue((await self.call("rollback.execute", "COMMIT_UNKNOWN", request_id="lost"))["replayed"])
+        self.assertFalse(self.gate.open)
+
+    async def test_missing_commit_proof_isolates(self):
+        self.serve()
+        await self.stage()
+        sent = self.svc.request
+
+        async def incomplete(path, state, action, body):
+            reply = await sent(path, state, action, body)
+            if action == "v3.commit":
+                self.assertFalse(self.gate.open)
+                reply = json.loads(json.dumps(reply))
+                reply["transaction"]["after"].pop()
+            return reply
+
+        with patch.object(self.svc, "request", incomplete):
+            reply = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx)
+        self.assertTrue(reply["isolated"])
+        self.assertTrue(self.control.quarantined)
+        self.assertFalse(self.gate.open)
+
+    async def test_data_mismatch_does_not_call_rollback(self):
+        self.serve()
+        sample = await self.call("baseline", "BASELINE_RECORDED", inputs=self.inputs)
+        await self.stage()
+        from vllm_ascend_hotreload.live import transaction
+        async def mismatch(*args, terminations, **kwargs):
+            terminations.append(dict(length=2, finish_reason="length"))
+            return [(9988, 9999)]
+        with patch.object(transaction, "_batch", mismatch):
+            observed = await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["output.tokens"],
+                                       inputs=self.inputs, baseline_id=sample["baseline_id"])
+        self.assertEqual(observed["observations"][0]["result"], "OUTPUT_MISMATCH")
+        self.assertFalse(self.gate.open)
+        await self.call("commit", "COMMITTED", tx_id=self.tx)
+        await self.call("baseline", "NO_BASELINE", inputs=self.inputs, reuse=True)
+        await self.call("rollback.execute", "ROLLED_BACK")
+
+    async def test_input_v2_early_stop_and_scope(self):
+        from types import SimpleNamespace as NS
+        from vllm_ascend_hotreload.atomic.protocol import Invalid
+        self.serve()
+        req = dict(schema="hr.input/2", sampling=dict(temperature=0, ignore_eos=False),
+                   waves=[{"id": "long", "prompts": [[101, 195]], "count": 9}])
+
+        async def stop(prompt, params, request_id):
+            self.assertEqual(params.max_tokens, 9)
+            self.assertFalse(params.ignore_eos)
+            yield NS(finished=True, outputs=[NS(token_ids=[113], finish_reason="stop")])
+        with patch.object(self.client, "generate", stop):
+            row = await self.call("collect", "OBSERVED", checks=["output.tokens", "timing"], inputs=req)
+        self.assertEqual(row["observations"][0]["actual"], [113])
+        self.assertEqual(row["observations"][0]["finish_reason"], "stop")
+        self.assertFalse(row["instrumented"])
+        self.assertTrue(self.gate.open)
+        req["sampling"]["temperature"] = 1
+        with self.assertRaises(Invalid):
+            await self.api.call("collect", checks=["timing"], inputs=req)
+        with self.assertRaises(Invalid):
+            await self.api.call("apply", plan_id="p", baseline_id="b")
+        with self.assertRaises(Invalid):
+            await self.api.call("collect", checks=["graph.replay"])
+
+    async def test_scoped_logits_and_numeric_comparison(self):
+        import torch
+        self.serve()
+        model = self.client.vllm_config.model_config
+        model.get_vocab_size = lambda: 300
+        req = dict(schema="hr.input/2", sampling=dict(temperature=0, ignore_eos=True),
+                   waves=[dict(prompts=[[101, 195]], count=1)])
+        opts = dict(positions=[0], vocab_ids=[4, 198], inputs=req, max_bytes=16)
+        values = torch.zeros((1, 300))
+        for w in self.client.workers:
+            w.step = lambda index, w=w: w.model_runner.model.compute_logits(values)
+        base = await self.call("baseline", "BASELINE_RECORDED", **opts)
+        values[0, 198] = 2.5
+        seen = await self.call("collect", "OBSERVED", checks=["output.logits", "output.tokens"],
+                               baseline_id=base["baseline_id"], **opts)
+        self.assertEqual([r["max_abs"] for r in seen["observations"] if r["check"] == "output.logits"], [2.5, 2.5])
+        self.assertEqual(seen["observations"][-1]["result"], "MATCH")
+        for w in self.client.workers:
+            self.assertNotIn("compute_logits", vars(w.model_runner.model))
+        opts["max_bytes"] = 8
+        await self.call("collect", "BUDGET_EXCEEDED", checks=["output.logits"], **opts)
+        self.assertTrue(self.gate.open)
+
+    async def test_capture_restore_and_rollback_tickets(self):
+        self.serve((1, 2))
+        await self.stage()
+        arm = await self.call("arm", "OBSERVER_ARMED", tx_id=self.tx, on="abort", checks=["graph.capture"])
+        await self.call("abort", "ABORTED", tx_id=self.tx, observe_id=arm["observe_id"])
+        restored = await self.call("collect", "OBSERVED", checks=["graph.capture"])
+        self.assertTrue(restored["complete"], restored["missing"])
+        self.assertTrue(all(r["capture_window"] == arm["observe_id"] for r in restored["observations"]))
+        await self.publish(2)
+        point = (await self.call("rollback.status", "RECOVERY_STATUS"))["point_id"]
+        arm = await self.call("arm", "OBSERVER_ARMED", point_id=point, on="rollback",
+                              checks=["graph.capture"], ranks=[0])
+        await self.call("rollback.execute", "ROLLED_BACK", point_id=point, observe_id=arm["observe_id"])
+        observed = await self.call("collect", "OBSERVED", checks=["graph.capture"])
+        self.assertEqual({(r["rank"], r["result"]) for r in observed["observations"]},
+                         {(0, "HIT"), (1, "NOT_RECORDED")})
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_leaked_observer_never_opens(self):
+        self.serve()
+        await self.stage()
+
+        def leak(action, rows):
+            if action == "tool-close":
+                rows[0]["probe_active"] = True
+        self.client.inject = leak
+        reply = await self.call("collect", "QUARANTINED", tx_id=self.tx, checks=["python.execution"],
+                                inputs=self.inputs)
+        self.assertTrue(reply["isolated"])
+        self.assertFalse(self.gate.open)
+
+    async def test_checkpoint_failure_keeps_existing_rollback_point(self):
+        self.serve()
+        self.portable()
+        root = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="v0")
+        await self.publish(1)
+        await self.publish(2)
+        parent = await self.call("rollback.status", "RECOVERY_STATUS")
+
+        def reject(action, rows):
+            if action == "install":
+                rows[0].update(ok=False, error="injected")
+        self.client.inject = reject
+        await self.call("checkpoint.restore", "NOT_APPLIED", checkpoint_id=root["checkpoint_id"])
+        self.assertEqual(self.control.epoch, 2)
+        self.assertEqual((await self.call("rollback.status", "RECOVERY_STATUS"))["point_id"], parent["point_id"])
+        self.client.inject = lambda *args: None
+        self.assertTrue(self.gate.open)
+        await self.call("rollback.execute", "ROLLED_BACK", point_id=parent["point_id"])
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_unix_cli_v3(self):
+        import os
+        import sys
+        from vllm_ascend_hotreload.managed.ipc import CONTROL, directory, listen
+        self.serve()
+        self.portable()
+
+        async def hr(expected, *args):
+            proc = await asyncio.create_subprocess_exec(sys.executable, "-B", "-m",
+                "vllm_ascend_hotreload.managed.quick", "--protocol", "3", *args, "--target", "dev",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(proc.communicate(), 30)
+            self.assertEqual(proc.returncode, 0, (out[:900], err[:500]))
+            row = json.loads(out)
+            self.assertEqual(row["code"], expected)
+            self.assertEqual(row["schema"], SCHEMA)
+            return row
+
+        with patch.dict(os.environ, ASCEND_HOTRELOAD_HOME=str(self.root / "home")):
+            async with await listen(directory("dev", create=True) / CONTROL, self.svc.handle):
+                cp = await hr("CHECKPOINT_CREATED", "checkpoint", "create", "--name", "known-good")
+                self.source(1)
+                d = await hr("DIFF_READY", "diff")
+                p = await hr("PLANNED", "resolve", "--diff", d["diff_id"])
+                t = await hr("CANDIDATE_INSTALLED", "apply", "--plan", p["plan_id"], "--lease-ms", "10000")
+                await hr("OBSERVED", "verify", "--check", "binding", "--tx", t["tx_id"])
+                await hr("COMMITTED", "commit", "--tx", t["tx_id"])
+                await hr("LAST_REPORT", "verify", "--last")
+                await hr("PREFLIGHT", "rollback", "--dry-run")
+                await hr("CHECKPOINT_RESTORED", "checkpoint", "restore", "--id", cp["checkpoint_id"])
+                await hr("ROLLED_BACK", "rollback")
+                self.assertTrue(self.gate.open)
+                self.assertEqual(self.client.calls["generate"], 0)
+
+    def protect(self):
+        """One synthetic receiver mapping, real Worker checkpoint, bindings, bytes and controller."""
+        from dataclasses import replace
+        from types import SimpleNamespace as NS
+        import numpy as np
+
+        self.serve()
+        self.client.workers = self.client.workers[:1]
+        self.control.tp = 1
+        self.client.vllm_config.parallel_config.tensor_parallel_size = 1
+        discover = self.svc.discover
+
+        async def single():
+            members = await discover()
+            members[0][1]["topology"] = {"tp": 1}
+            return members
+
+        self.svc.discover = single
+        worker = self.rows[0]
+        runner = worker.runner
+        runner.ids = np.array([7, 11, 13], dtype=np.int32)
+        cfg = runner.vllm_config
+        cfg.model_config = NS(enforce_eager=True)
+        cfg.scheduler_config = NS(async_scheduling=False)
+        cfg.cache_config = NS(enable_prefix_caching=False)
+        cfg.speculative_config = None
+        cfg.parallel_config = NS(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1)
+        classify = worker._classify
+
+        def fields(spec, *, resolved=None, trial=None):
+            plan = classify(spec, resolved=resolved)
+            if trial is not None:
+                trial.update(sites={"runner.step": NS(owner=runner, in_model=False)}, recipe={},
+                             effects=[("runner.step", "array", "ids")])
+            return replace(plan, actions=plan.actions+("check_trial_state",))
+
+        worker._classify = fields
+        return runner
+
+    async def test_protected_data_rollback_uses_latest_bytes(self):
+        runner = self.protect()
+        original = runner.ids
+        await self.stage()
+        original[:] = 9
+        await self.call("abort", "ABORTED", tx_id=self.tx)
+        self.assertEqual(original.tolist(), [7, 11, 13])
+        await self.stage()
+        original[:] = 55
+        await self.call("commit", "COMMITTED", tx_id=self.tx)
+        self.assertEqual(original.tolist(), [7, 11, 13])
+        original[:] = [1, 3, 5]
+        await self.call("rollback.preflight", "PREFLIGHT")
+
+        def changed(action, rows):
+            if action == "install":
+                original[:] = 12
+        self.client.inject = changed
+        row = await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertTrue(row["integrity"]["checkpoint"])
+        self.assertIs(original, runner.ids)
+        self.assertEqual(original.tolist(), [1, 3, 5])
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_protected_data_rebind_cannot_reopen(self):
+        runner = self.protect()
+        await self.stage()
+        runner.ids = runner.ids.copy()
+        row = await self.call("abort", "QUARANTINED", tx_id=self.tx)
+        self.assertTrue(row["isolated"])
+        self.assertFalse(self.gate.open)
+
+    async def test_checkpoint_mismatch_and_read_lease(self):
+        self.serve()
+        self.portable()
+        row = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="pin")
+        key = row["checkpoint_id"]
+        with self.svc.atomic.library.pin():
+            await self.call("checkpoint.release", "CHECKPOINT_BUSY", name="pin", if_current=key)
+        with patch.object(sources, "package_roots", return_value={"vllm_ascend": "/wrong/origin"}):
+            await self.call("checkpoint.update", "SOURCE_UNAVAILABLE", name="pin", if_current=key)
+        self.assertEqual((await self.call("checkpoint.info", "CHECKPOINT_INFO", name="pin"))["checkpoint_id"], key)
+        self.assertTrue(self.gate.open)
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_competing_writer_does_not_quarantine_the_deciding_owner(self):
+        self.serve()
+        await self.stage()
+        sent = self.svc.request
+        pending = []
+
+        async def conflict(path, state, action, body):
+            if action == "v3.commit":
+                pending.append((await self.api.call("commit", tx_id=self.tx, request_id="other"))["code"])
+            return await sent(path, state, action, body)
+
+        with patch.object(self.svc, "request", conflict):
+            await self.call("commit", "COMMITTED", tx_id=self.tx, request_id="owner")
+        self.assertEqual(pending, ["TX_BUSY"])
+        self.assertTrue(self.gate.open)
+        self.assertFalse(self.control.quarantined)
+
+    async def test_evidence_loss_does_not_consume_undo_right(self):
+        self.serve((1, 2))
+        await self.publish(1)
+        await self.stage(2)
+        await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["graph.replay"], inputs=self.inputs)
+        self.control._atomic.observations = None
+        await self.call("abort", "ABORTED", tx_id=self.tx)
+        await self.call("last", "NO_REPORT")
+        total = self.client.calls["generate"]
+        await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(total, self.client.calls["generate"])
+        self.assertTrue(self.gate.open)
+
+    async def test_republish_after_consumed_rollback_keeps_only_one_point(self):
+        self.serve()
+        self.no_verifier()
+        first = await self.publish(1)
+        await self.publish(2)
+        await self.call("rollback.execute", "ROLLED_BACK")
+        third = await self.publish(3)
+        self.assertEqual(third["rollback"]["parent_id"], first["published"])
+        await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(self.control.active_digest, first["published"])
+        await self.call("rollback.execute", "NO_HISTORY")
+        self.assertTrue(self.gate.open)

@@ -94,6 +94,9 @@ async def execute(op, args):
 
 
 def main(argv):
+    if "--protocol=3" in argv or any(v == "--protocol" and n == "3" for v, n in zip(argv, argv[1:])):
+        from ..atomic.cli import main as atomic_main
+        return atomic_main(argv)
     started = time.monotonic()
     op = "parse"
     try:
