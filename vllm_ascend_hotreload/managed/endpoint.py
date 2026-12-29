@@ -129,7 +129,7 @@ class ManagedEndpoint:
             return {**self.info, "instance": self.instance, "pid": os.getpid(),
                     "operation": progress_snapshot(c),
                     "code": ("READ_ONLY" if not c else "RECOVERY_REQUIRED" if c.quarantined
-                             else "BUSY" if c.lock.locked() else "READY"),
+                             else "BUSY" if c.lock.locked() or getattr(c, "_waiting_release", None) else "READY"),
                     "revision": c.epoch if c else None,
                     "requests": c.gate.requests if c else None,
                     "admission": c.gate.snapshot() if c else None,

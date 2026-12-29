@@ -245,6 +245,7 @@ def _slot_evidence(groups, facts, old, result):
                 direct = _direct_targets(f, s, undo)
             require(all(kernels[name] for name in direct if name in kernels), "unwitnessed live kernel")
             items[key] = dict(capture=capture, kernels=kernels, recorded_kernels=recorded,
+                              capture_events=[event for event in events if event["capture"]],
                               direct=direct, source_tx=verification["plan"]["tx"])
     return collection
 

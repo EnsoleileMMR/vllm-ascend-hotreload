@@ -125,9 +125,12 @@ def project(op, selection, before, after, *, window_id, candidate=None, doc=None
                         else:
                             item = _kernel(proof, name, hits, known)
                         if name in spec["graphs"]:
+                            # The restored parent may have been recaptured. Never substitute
+                            # old installation counters for the current physical programs.
                             stats = row["active"]["stats"]
-                            captured = [e for e in stats.get("joint", stats).get("observations", ())
-                                        if e["capture"] and e["symbol"] == name]
+                            events = (stats.get("joint", stats).get("observations", ()) if candidate
+                                      else ref.get("capture_events", ()))
+                            captured = [e for e in events if e["capture"] and e["symbol"] == name]
                             item["capture"] = dict(events=captured, source="install" if candidate else "archive",
                                                    specializations=ref.get("recorded_kernels", {}).get(name))
                             if any(type(e["parameters"].get(k)) is not int or e["parameters"][k] != v
@@ -154,10 +157,11 @@ def project(op, selection, before, after, *, window_id, candidate=None, doc=None
                 rows.append(dict(check="output", wave=index, prompt=seq, baseline_id=baseline_id,
                                  expected=goal, actual=actual, first_diff_index=diff, result=code))
     for entry in rows:
-        if entry["result"] in {"NOT_OBSERVED", "NOT_HIT", "NOT_INSTALLED", "EVIDENCE_MISSING", "NO_BASELINE"}:
+        if entry["result"] in {"NOT_OBSERVED", "NOT_HIT", "NOT_INSTALLED", "EVIDENCE_MISSING", "NO_BASELINE",
+                              "CAPTURED_ONLY"}:
             missing.append({k: v for k, v in entry.items() if k in
                             ("role", "rank", "check", "object", "descriptor", "wave", "prompt", "result")})
-    return result(op, "BASELINE_RECORDED" if op == "baseline" else "OBSERVED",
+    return result(op, "BASELINE_RECORDED" if op == "baseline" else "OBSERVED", mode="LIGHT",
                   selection=sorted(checks), window_id=window_id, participants=ids, observations=rows,
                   objects=sorted(objects | requested), missing=missing, complete=not missing,
                   baseline_id=baseline_id, source="live", reference=reference)

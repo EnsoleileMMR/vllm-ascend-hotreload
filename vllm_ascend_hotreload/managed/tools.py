@@ -26,6 +26,36 @@ def _wrap(op, reply):
                   **{k: v for k, v in reply.items() if k not in ("code", "action", "schema")})
 
 
+async def _isolate(ctl, path, state):
+    """An uncertain decision cannot be followed by another write or a speculative inverse."""
+    try:
+        answer = await ctl.request(path, state, "v2.isolate", {})
+        return answer.get("code") == "QUARANTINED"
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+            ValueError, TypeError, AttributeError, RuntimeError):
+        return None  # no reply is not a confirmed state
+
+
+async def release(ctl, path, state, engine):
+    """Open only after the durable publication receipt and all-rank proof agree."""
+    rid = engine["request_id"]
+    item = ctl.records.get(rid)
+    require(item and item["result"]["code"] in ("COMMITTED", "ROLLED_BACK")
+            and engine.get("release_pending") and digest(item["result"]["evidence"]) == digest(engine),
+            "missing durable controller decision", "COMMIT_UNKNOWN")
+    guard = dict(tx_id=rid, revision=engine["epoch"], proof_id=engine["verification"]["proof_id"])
+    response = await ctl.request(path, state, "v2.release", guard)
+    if (response.get("code") != "RELEASED" or response.get("gate_open") is not True
+            or any(response.get(k) != v for k, v in guard.items())
+            or response.get("release_pending") is not False):
+        raise RuntimeError("unconfirmed release")
+    timing = {k: response[k] for k in ("admission_closed_ns", "executor_fence_s", "release_pending")}
+    engine.update(timing)
+    item["result"]["evidence"].update(timing)
+    ctl.records.save(rid, item["fingerprint"], item["result"])
+    return timing
+
+
 def _current(ctl, state):
     active = state.get("active_definition") or state.get("rollback_target")
     if not active:
@@ -158,15 +188,19 @@ async def _decision(ctl, path, state, op, data):
         code = reply["code"]
         if code == "COMMITTED":
             if not _confirmed(engine, plan, rid):
-                await ctl.request(path, state, "v2.isolate", {})
-                return result(op, "COMMIT_UNKNOWN", isolated=True, tx_id=rid)
+                return result(op, "COMMIT_UNKNOWN", isolated=await _isolate(ctl, path, state), tx_id=rid)
             ctl.history.append(dict(revision=engine["epoch"], request_id=rid, outcome=code, change=plan["spec"]))
             reply.update(proof_id=engine["verification"]["proof_id"], decision="commit",
                          evidence_ids=engine["light"].get("evidence_ids", ()))
-        elif code in ("QUARANTINED", "RECOVERY_REQUIRED", "UNAVAILABLE"):
-            return result(op, "COMMIT_UNKNOWN", tx_id=rid, isolated=True, reason=reply.get("reason"))
+        elif code not in ("EVIDENCE_REQUIRED", "CONSTRAINT_CONFLICT", "STALE_TX", "LEASE_EXPIRED",
+                          "RESTORED_AFTER_ERROR", "INSUFFICIENT_BUDGET", "TX_BUSY", "NOT_OWNER"):
+            return result(op, "COMMIT_UNKNOWN", tx_id=rid, isolated=await _isolate(ctl, path, state),
+                          reason=reply.get("reason"), decision=reply.get("decision"))
         ctl.records.save(rid, fingerprint, dict(intent, code=code, revision=reply.get("revision", state["revision"]),
                                                 evidence=engine))
+        if code == "COMMITTED":
+            timing = await release(ctl, path, state, engine)
+            reply.update(gate_open=True, **timing)
         ctl.uncertain = None
     if reply["code"] in ("COMMITTED", "ABORTED", "LEASE_EXPIRED", "RESTORED_AFTER_ERROR"):
         ctl._staged = None
@@ -218,7 +252,7 @@ async def _dispatch(ctl, path, state, op, data):
             from .. import rollback
             preflight = await ctl.request(path, state, "v2.rollback.preflight", {
                 "request_id": data["request_id"], "expected_revision": state["revision"]})
-            return await rollback.execute(ctl, transfer, state, data, preflight)
+            return await rollback.execute(ctl, path, transfer, state, data, preflight)
         raise Invalid("unsupported action", "UNSUPPORTED_PROTOCOL")
     finally:
         if not ctl.uncertain and transfer.path is not None:
@@ -283,11 +317,24 @@ async def handle(ctl, msg):
                         reply[k] = v
                 return reply
             except (Invalid, Rejected) as exc:
+                if ctl.uncertain and op in ("commit", "rollback.execute"):
+                    return result(op, "COMMIT_UNKNOWN", tx_id=ctl.uncertain, reason=str(exc),
+                                  isolated=await _isolate(ctl, path, state), **meta)
                 return result(op, exc.code, reason=str(exc), **meta)
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                    ValueError, KeyError, TypeError, RuntimeError) as exc:
+                if ctl.uncertain and op in ("commit", "rollback.execute"):
+                    return result(op, "COMMIT_UNKNOWN", tx_id=ctl.uncertain, reason=type(exc).__name__,
+                                  isolated=await _isolate(ctl, path, state), **meta)
+                return result(op, "UNAVAILABLE", reason=type(exc).__name__, **meta)
         if op in READ:
             return await invoke()
         require(not ctl.lock.locked(), "busy controller", "TX_BUSY")
         async with ctl.lock:
+            if ctl.uncertain:
+                return result(op, "RECOVERY_REQUIRED", tx_id=ctl.uncertain,
+                              isolated=True if state["code"] == "RECOVERY_REQUIRED" else None,
+                              reason="earlier decision unconfirmed", **meta)
             records.save(rid, fingerprint, result(op, "IN_PROGRESS", **meta))
             reply = await invoke()
             records.save(rid, fingerprint, reply)

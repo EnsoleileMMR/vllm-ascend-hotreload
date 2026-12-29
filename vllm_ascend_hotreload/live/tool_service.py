@@ -12,6 +12,12 @@ from ..verifier import application, archive, tools
 def status(c, data):
     slot = getattr(c, "_candidate", None)
     selected = data.get("tx_id")
+    pending = getattr(c, "_waiting_release", None)
+    if pending and (not selected or pending.tx_id == selected):
+        return result("status", "STATUS", tx_id=pending.tx_id, revision=pending.epoch, gate_open=False,
+                      state="QUARANTINED" if c.quarantined else "DECIDED", isolated=bool(c.quarantined),
+                      published=tools.content(c), decision="rollback" if pending.reverse else "commit",
+                      release_pending=True)
     if selected and (not slot or slot.tx_id != selected):
         previous = getattr(c, "_previous_tx", {})
         require(previous.get("tx_id") == selected, "unknown transaction", "STALE_TX")
@@ -63,6 +69,16 @@ async def _drive(c, slot):
     try:
         _, engine = await c.handle("apply", slot.body)
         answer = _reply(c, slot, engine)
+        if slot.last_report or answer.get("integrity"):
+            book = tools.store(c)
+            previous = book.reports.get(slot.last_report)
+            # Keep the original observation immutable. Annotate the latest
+            # view with the actual disposition, including voluntary discard.
+            summary = previous.read() if previous else dict(action="abort", tested=slot.candidate, observations=[])
+            summary.update(decision=answer["code"], active=None if c.quarantined else archive.version(c),
+                           integrity=answer.get("integrity"), tx_id=slot.tx_id,
+                           isolated=bool(c.quarantined), gate_open=c.gate.open, mode="LIGHT")
+            book.latest = (c.light_archive.recent, archive.Record.seal(summary))
     except (Exception, asyncio.CancelledError) as exc:
         logging.getLogger(__name__).exception("Could not confirm candidate lifecycle")
         isolate(c, exc)
@@ -79,6 +95,10 @@ async def install(c, data):
         bid = next((key for key, ref in reversed(book.samples.items())
                     if ref.read()["plan_id"] == data["plan_id"]), None)
     reference = book.reference(bid)
+    try:
+        c.light_archive.read(c)
+    except (ValueError, KeyError, AttributeError, TypeError) as exc:
+        raise Invalid("cannot authenticate the parent archive", "EVIDENCE_MISSING") from exc
     require(reference["subject"] == archive.version(c) and reference["plan_id"] == data["plan_id"],
             "reference belongs to another publication", "STALE_EVIDENCE")
     require(c.gate.open and not c.lock.locked() and not c.quarantined and not getattr(c, "_candidate", None),
@@ -102,6 +122,9 @@ async def _layout(c, body):
 
 async def _dispatch(c, op, data):
     slot = getattr(c, "_candidate", None)
+    if op == "release":
+        from .release_barrier import release
+        return release(c, data)
     if op == "isolate":
         isolate(c, "controller could not confirm the publication decision")
         return result(op, "QUARANTINED", isolated=True)
@@ -115,6 +138,7 @@ async def _dispatch(c, op, data):
     if op == "recorded":
         return tools.recorded(c, data, slot)
     require(not c.quarantined, "service is isolated", "QUARANTINED")
+    require(not getattr(c, "_waiting_release", None), "awaiting final release", "TX_BUSY")
     require(data.get("expected_revision", c.epoch) == c.epoch, "changed revision", "STALE_REVISION")
     if op in ("commit", "abort", "collect") and data.get("tx_id"):
         require(slot, "no pending candidate", "STALE_TX")
@@ -122,6 +146,13 @@ async def _dispatch(c, op, data):
     require(not slot and not c.lock.locked(), "another transaction owns the service", "TX_BUSY")
     if op == "install":
         return await install(c, data)
+    if op == "reverse":
+        c._tool_reverse = data["request_id"]
+        try:
+            _, engine = await c.handle("rollback", data)
+            return engine
+        finally:
+            c._tool_reverse = None
     async with c.lock:
         if op == "layout":
             return await _layout(c, data)
@@ -133,7 +164,7 @@ async def _dispatch(c, op, data):
 
 async def handle(c, op, body):
     try:
-        if op not in ("install", "layout", "isolate"):
+        if op not in ("install", "layout", "isolate", "reverse", "release"):
             validate(op, {k: v for k, v in body.items() if k not in ("owner", "checkpoint")})
         return await _dispatch(c, op, body)
     except Invalid as exc:

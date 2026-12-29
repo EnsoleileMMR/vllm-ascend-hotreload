@@ -219,7 +219,7 @@ class Controller:
         except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             return {"code": "UNAVAILABLE", "reason": "no verification acknowledgement"}
 
-    async def _dispatch(self, msg, transfer, *, staged=None):
+    async def _dispatch(self, msg, transfer, *, staged=None, defer_rollback=False):
         action = msg["action"]
         members = await self.discover()
         if not members:
@@ -558,7 +558,8 @@ class Controller:
                     await self.companion.isolate(path)
                 raise
         else:
-            reply = await self.request(path, state, action, body)
+            route = "v2.reverse" if defer_rollback and action == "rollback" else action
+            reply = await self.request(path, state, route, body)
         code = reply["code"]
         want = {"trial": "TRIAL_RESTORED", "apply": "COMMITTED", "rollback": "ROLLED_BACK",
                 "limits-reference": "REFERENCE", "restart-reference": "REFERENCE"}[action]

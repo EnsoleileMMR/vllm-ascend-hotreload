@@ -28,6 +28,24 @@ def _graph(row):
             "entries": digest(state.get("entries"))}
 
 
+def matching_replays(graph, expected, terminal=None):
+    """Compare actual per-descriptor receipts. Totals or missing keys are not proof."""
+    from .session import _graphs
+
+    labels = set(_graphs(graph))
+    dispatch = graph.get("replays")
+    values = [dispatch, expected]
+    if graph.get("kind") == "full":
+        values.append(graph.get("terminal_replays"))
+        if terminal is not None:
+            values.append(terminal)
+    return bool(labels) and all(
+        isinstance(counts, dict) and set(counts) == labels
+        and all(type(value) is int and value > 0 for value in counts.values())
+        and counts == dispatch for counts in values
+    )
+
+
 def _identity(row):
     if (row["ok"] is not True or type(row["rank"]) is not int or type(row["pid"]) is not int
             or row["pid"] <= 0 or type(row["epoch"]) is not int):
@@ -180,8 +198,7 @@ def _execution(result, engine, groups):
                     or r["rebuilt"] != must_rebuild or set(r["graphs"]) != (set(_graphs(graph)) if must_rebuild else set())
                     or must_rebuild and set(r.get("capture_graphs", r["graphs"])) != set(
                         _capture_graphs(graph, participants[role, rank]))
-                    or must_rebuild and (r["replays"] != graph["replays"] or graph.get("kind") == "full"
-                                          and graph["replays"] != graph["terminal_replays"])
+                    or must_rebuild and not matching_replays(graph, r["replays"])
                     or plan["spec"]["kind"] == "python" and
                     not set(_roots(plan["spec"], role)).issubset(r["required"])):
                 return False
@@ -196,6 +213,7 @@ def _execution(result, engine, groups):
         return False
     from .adapters.triton import obligations
     from .session import _capture_graphs, _graphs, _roots
+    replay = {tuple(r["key"][:2]): r["replay"] for r in proof["evidence"]["records"] if r["key"][2] == "graph"}
     required = set()
     for identity, participant in participants.items():
         role, rank = identity
@@ -205,7 +223,7 @@ def _execution(result, engine, groups):
         labels = _graphs(graph) if participant["rebuild"] else ()
         if labels:
             required.add((*identity, "graph", "replay", labels, ()))
-            if graph.get("kind") == "full" and graph["replays"] != graph["terminal_replays"]:
+            if not matching_replays(graph, replay.get(identity)):
                 return False
         if labels:
             labels = _capture_graphs(graph, participant)
@@ -269,8 +287,7 @@ def confirm_recovery(engine):
                     or item["rebuilt"] != (wanted and plan["building"])
                     or set(item["graphs"]) != (set(_graphs(graph)) if wanted else set())
                     or wanted and set(item.get("capture_graphs", item["graphs"])) != set(_capture_graphs(graph, owner))
-                    or wanted and (item["replays"] != graph["replays"] or graph.get("kind") == "full"
-                                   and graph["terminal_replays"] != graph["replays"])
+                    or wanted and not matching_replays(graph, item["replays"])
                     or plan["spec"]["kind"] == "python" and
                     not set(_roots(plan["spec"], role)).issubset(item["required"])):
                 return False

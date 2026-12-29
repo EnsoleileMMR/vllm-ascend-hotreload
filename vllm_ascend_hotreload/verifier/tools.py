@@ -3,7 +3,7 @@ from collections import OrderedDict
 from time import monotonic, perf_counter_ns, time_ns
 from uuid import uuid4
 
-from . import active, archive, baseline, observations, workloads
+from . import active, archive, baseline, light, observations, workloads
 from .model import digest
 from ..live import transaction as tx, definition_history
 from vllm_ascend_hotreload.tools.protocol import require, Invalid
@@ -200,16 +200,17 @@ def _reference(c, slot, data, batch, doc):
         return None
     key = data["baseline_id"]
     entry = slot.baseline if slot and slot.baseline["id"] == key else store(c).reference(key)
-    require(entry["deployment"] == archive.deployment(c) and entry["actual"]["waves"] == [w.key for w in batch],
+    samples = dict(zip(entry["actual"]["waves"], entry["actual"]["ids"]))
+    require(entry["deployment"] == archive.deployment(c) and all(w.key in samples for w in batch),
             "reference input or deployment changed", "STALE_EVIDENCE")
     if slot:
         require(entry["subject"] == slot.parent and entry["plan_id"] == slot.plan_id,
                 "reference has a different parent or plan", "STALE_EVIDENCE")
     elif entry["subject"] != archive.version(c):
         cases = archive.requests(doc) if doc else {}
-        require(doc and all(w.key in cases and digest(cases[w.key]["ids"]) == digest(entry["actual"]["ids"][i])
-                            for i, w in enumerate(batch)), "unrelated baseline", "STALE_EVIDENCE")
-    return entry
+        require(doc and all(w.key in cases and digest(cases[w.key]["ids"]) == digest(samples[w.key])
+                            for w in batch), "unrelated baseline", "STALE_EVIDENCE")
+    return dict(entry, actual=light.sample(batch, [samples[w.key] for w in batch]))
 
 
 async def collect(c, op, data, *, slot=None):

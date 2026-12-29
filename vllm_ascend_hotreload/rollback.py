@@ -92,7 +92,7 @@ def integrity(engine):
                               or check.get("recovery") == "PASS" and check.get("clean") is True))
 
 
-async def execute(controller, transfer, state, data, precheck):
+async def execute(controller, path, transfer, state, data, precheck):
     """Only an explicit rollback request reaches the existing journalled inverse transaction."""
     require(precheck["code"] == "PREFLIGHT" and precheck.get("available"),
             "unavailable parent", precheck["code"])
@@ -103,11 +103,33 @@ async def execute(controller, transfer, state, data, precheck):
     rid = uuid4().hex
     outcome = await controller._dispatch({"action": "rollback", "request_id": rid,
                                           "expected_revision": state["revision"], "max_level": "L2",
-                                          "on_busy": "drain"}, transfer)
+                                          "on_busy": "drain"}, transfer, defer_rollback=True)
     engine = outcome.get("evidence", {})
     code = outcome["code"]
+    current = None
+    if code == "ROLLED_BACK":
+        from .managed.tools import release
+        controller.uncertain = rid
+        await release(controller, path, state, engine)
+        controller.uncertain = None
+    elif code == "REJECTED" and "restored" in engine:
+        from .verifier.application import confirm_recovery
+        if (engine.get("request_id") == rid and engine.get("instance") == state["instance"]
+                and engine.get("epoch") == state["revision"] and confirm_recovery(engine)):
+            code = "RESTORED_AFTER_ERROR"
+            current = precheck["published"]
+        else:
+            code = "RECOVERY_REQUIRED"
+            controller.uncertain = rid
+    if code == "RECOVERY_REQUIRED":
+        from .managed.tools import _isolate
+        fenced = await _isolate(controller, path, state)
+        return result("rollback.execute", code, tx_id=rid, isolated=fenced, reason=engine.get("reason"))
     return result("rollback.execute", code, tx_id=rid, revision=outcome.get("revision") or state["revision"],
                   parent_id=precheck["parent_id"], publication_id=precheck["publication_id"],
                   integrity=integrity(engine), reason=engine.get("reason", outcome.get("reason")),
                   objects=precheck["objects"], restored_revision=outcome.get("restored_revision"),
-                  isolated=code == "RECOVERY_REQUIRED", cleanup=engine.get("light", {}).get("cleanup"))
+                  published=current, resident=current, isolated=False,
+                  gate_open=True if code in ("ROLLED_BACK", "RESTORED_AFTER_ERROR") else None,
+                  cleanup=engine.get("light", {}).get(
+                      "recovery_cleanup" if code == "RESTORED_AFTER_ERROR" else "cleanup"))

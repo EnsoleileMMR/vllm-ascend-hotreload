@@ -1,5 +1,6 @@
 """Protocol 2 end-to-end tests with two real Python owners and CPU graph doubles."""
 import asyncio
+from copy import deepcopy
 from unittest.mock import patch
 import unittest
 from uuid import uuid4
@@ -232,6 +233,207 @@ class Tools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(recovered["integrity"]["participants"]), 2)
         self.assertTrue(recovered["integrity"]["restored"])
 
+    async def test_disjoint_observations_one_real_replay_per_graph(self):
+        self.serve((1, 2))
+        await self.stage()
+        for index in (1, 0):
+            inputs = dict(self.inputs, waves=[self.inputs["waves"][index]])
+            observed = await self.call("collect", "OBSERVED", checks=["graph", "output"],
+                                       inputs=inputs, descriptors=[str(index+1)], tx_id=self.tx,
+                                       baseline_id=self.baseline_id)
+            self.assertTrue(observed["complete"])
+            if index == 1:
+                refused = await self.call("commit", "EVIDENCE_REQUIRED", tx_id=self.tx)
+                self.assertEqual([m["waves"] for m in refused["missing"] if m["check"] == "output"], [[0]])
+                self.assertEqual([m["target"] for m in refused["missing"] if m["check"] == "graph"], ["1", "1"])
+        await self.call("commit", "COMMITTED", tx_id=self.tx)
+        self.assertFalse(self.control.light_archive.issue)
+        await self.call("rollback.execute", "ROLLED_BACK")
+
+    async def test_disconnect_after_commit_never_inverts_decision(self):
+        self.serve()
+        await self.stage()
+        await self.verify()
+        if self.control._candidate.recheck:
+            await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["output"],
+                            inputs=self.inputs, baseline_id=self.baseline_id)
+        send = self.svc.request
+
+        async def lost(path, state, action, body):
+            reply = await send(path, state, action, body)
+            if action == "v2.commit":
+                raise asyncio.IncompleteReadError(b"", 1)
+            return reply
+
+        with patch.object(self.svc, "request", lost):
+            result = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx, request_id="unknown-commit")
+        self.assertTrue(result["isolated"])
+        self.assertEqual(self.control.epoch, 1)
+        self.assertFalse(self.gate.open)
+        self.assertEqual(self.client.calls["abort"], 0)
+        replay = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx, request_id="unknown-commit")
+        self.assertTrue(replay["replayed"])
+        await self.call("rollback.execute", "RECOVERY_REQUIRED")
+        self.assertEqual(self.control.epoch, 1)
+
+    async def test_unobserved_worker_counts_cannot_be_overwritten_by_the_journal(self):
+        self.serve((1, 2))
+        await self.stage()
+        await self.verify(graph=True)
+        if self.control._candidate.recheck:
+            await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["output"],
+                            inputs=self.inputs, baseline_id=self.baseline_id)
+
+        def different(action, rows):
+            if action == "status" and "active_slots" in rows[1]:
+                graph = rows[1]["graph"]
+                graph["replays"]["1"] += 1
+                graph["terminal_replays"]["1"] += 1
+
+        self.client.inject = different
+        reply = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx)
+        self.assertTrue(reply["isolated"])
+        self.assertFalse(self.gate.open)
+        self.assertEqual(self.control.epoch, 0)
+
+    async def test_controller_checks_dispatch_and_program_against_each_record(self):
+        from vllm_ascend_hotreload.verifier import application
+
+        self.serve((1, 2))
+        committed = await self.publish(graph=True)
+        original = self.svc.records.get(committed["tx_id"])["result"]["evidence"]
+        self.assertTrue(application.confirm(original))
+        for missing in (True, False):
+            forged = deepcopy(original)
+            graph = forged["workers"][1]["graph"]
+            for label in ("replays", "terminal_replays"):
+                if missing:
+                    graph[label].pop("1")
+                else:
+                    graph[label]["1"] += 1
+            self.assertFalse(application.confirm(forged))
+
+    def test_equal_totals_do_not_certify_descriptors(self):
+        from vllm_ascend_hotreload.verifier.application import matching_replays
+
+        actual = {"1": 1, "2": 2}
+        graph = dict(kind="full", shapes=[1, 2], replays=actual, terminal_replays=actual)
+        self.assertTrue(matching_replays(graph, actual, actual))
+        for counts in ({}, {"1": 3}, {"1": 2, "2": 1}, {"1": True, "2": 2}, dict(actual, extra=0)):
+            self.assertFalse(matching_replays(graph, counts, actual))
+            self.assertFalse(matching_replays(graph, actual, counts))
+            self.assertFalse(matching_replays(dict(graph, terminal_replays=counts), actual, actual))
+
+    async def test_no_traffic_between_worker_and_controller_decision(self):
+        self.serve()
+        sent = self.svc.request
+        seen = []
+
+        async def gate(path, state, action, body):
+            if action == "v2.release":
+                self.assertFalse(self.gate.open)
+                self.assertEqual(body, self.control._waiting_release.guard())
+                saved = self.svc.records.get(body["tx_id"])["result"]
+                self.assertTrue(saved["evidence"]["release_pending"])
+                seen.append(saved["code"])
+            return await sent(path, state, action, body)
+
+        with patch.object(self.svc, "request", gate):
+            committed = await self.publish()
+            self.assertFalse(committed["release_pending"])
+            self.assertTrue((await self.call("last", "LAST_REPORT"))["report"]["gate_open"])
+            await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(seen, ["COMMITTED", "ROLLED_BACK"])
+        self.assertTrue(self.gate.open)
+
+    async def test_rollback_failure_keeps_current_and_retains_parent(self):
+        self.serve((1, 2))
+        await self.publish(graph=True)
+        await self.publish(2, graph=True)
+        info = await self.call("rollback.info", "RECOVERY_INFO")
+
+        def stale(action, rows):
+            if action == "collect":
+                rows[1]["observation_tx"] = "stale"
+
+        self.client.inject = stale
+        row = await self.call("rollback.execute", "RESTORED_AFTER_ERROR")
+        self.assertTrue(row["integrity"]["restored"] and row["gate_open"] and self.gate.open)
+        self.assertEqual(row["published"], info["published"])
+        self.assertEqual(row["revision"], 2)
+        self.client.inject = lambda *args: None
+        self.assertEqual((await self.call("rollback.preflight", "PREFLIGHT"))["parent_id"], info["parent_id"])
+        await self.call("rollback.execute", "ROLLED_BACK", parent_id=info["parent_id"])
+
+    async def test_lost_reverse_ack_keeps_gate_closed(self):
+        self.serve()
+        await self.publish()
+        sent = self.svc.request
+
+        async def lost(path, state, action, body):
+            reply = await sent(path, state, action, body)
+            if action == "v2.reverse":
+                self.assertFalse(self.gate.open)
+                raise asyncio.IncompleteReadError(b"", 1)
+            return reply
+
+        with patch.object(self.svc, "request", lost):
+            row = await self.call("rollback.execute", "COMMIT_UNKNOWN")
+        self.assertTrue(row["isolated"])
+        self.assertFalse(self.gate.open)
+        self.assertEqual(self.control.epoch, 2)
+
+    async def test_unreachable_controller_never_releases_a_decided_revision(self):
+        from vllm_ascend_hotreload.live.release_barrier import _expired
+
+        self.serve()
+        await self.publish()
+        sent = self.svc.request
+
+        async def unreachable(path, state, action, body):
+            if action in ("v2.release", "v2.isolate"):
+                raise ConnectionResetError()
+            return await sent(path, state, action, body)
+
+        with patch.object(self.svc, "request", unreachable):
+            row = await self.call("rollback.execute", "COMMIT_UNKNOWN")
+        self.assertIsNone(row["isolated"])
+        self.assertFalse(self.gate.open)
+        status = await self.call("status", "STATUS")
+        self.assertEqual((status["state"], status["decision"]), ("DECIDED", "rollback"))
+        pending = self.control._waiting_release
+        pending.timer.cancel()
+        _expired(self.control, pending)
+        self.assertTrue(self.control.quarantined)
+        self.assertFalse(self.gate.open)
+        await self.call("rollback.execute", "RECOVERY_REQUIRED")
+
+    async def test_incomplete_recovery_never_opens_gate(self):
+        self.serve()
+        await self.stage()
+        with patch("vllm_ascend_hotreload.verifier.application.confirm_recovery", return_value=False):
+            await self.call("abort", "QUARANTINED", tx_id=self.tx)
+        self.assertTrue(self.control.quarantined)
+        self.assertFalse(self.gate.open)
+
+    async def test_cached_write_survives_the_revision_advance(self):
+        self.serve()
+        await self.stage()
+        await self.verify()
+        if self.control._candidate.recheck:
+            await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["output"],
+                            inputs=self.inputs, baseline_id=self.baseline_id)
+        args = dict(request_id="publish-once", tx_id=self.tx)
+        first = await self.call("commit", "COMMITTED", **args)
+        receipt = await self.call("commit", "COMMITTED", **args)
+        self.assertTrue(receipt["replayed"])
+        self.assertEqual(first["proof_id"], receipt["proof_id"])
+        self.assertEqual(self.control.epoch, 1)
+        self.assertEqual((await self.call("last", "LAST_REPORT"))["report"]["decision"], "COMMITTED")
+        await self.call("rollback.execute", "ROLLED_BACK", request_id="rollback-once")
+        replay = await self.call("rollback.execute", "ROLLED_BACK", request_id="rollback-once")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.control.epoch, 2)
 
 class Grammar(unittest.TestCase):
     def test_separate_v2_and_legacy_contracts(self):

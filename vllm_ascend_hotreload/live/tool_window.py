@@ -1,5 +1,6 @@
 """Short, scoped management windows on sealed bindings, including a staged install."""
 from contextlib import ExitStack
+from collections import Counter
 from pathlib import Path
 
 from .active_window import _Entries, _retired, describe, programs
@@ -105,11 +106,13 @@ class Window:
         self.credit = self.pending_tx is not None and data.get("credit") is True
         self.stack = ExitStack()
         self.probes = {}
+        self.previous_graph = None
 
     def start(self, owner, data, slots):
         entries = _entries(owner, data)
         selected = [select(s, data["checks"], data.get("objects")) for s in slots]
         if owner.role == "worker" and data.get("watch_graph"):
+            self.previous_graph = (Counter(owner.graphs.replays), Counter(owner.graphs.program_replays))
             self.stack.enter_context(owner.graphs.replay_probe())
         shared = _Entries(self.stack) if sum(bool(n) and p.kind != "triton"
                                               for n, (_, p) in zip(selected, entries)) > 1 else None
@@ -134,6 +137,18 @@ class Window:
             proofs[str(i)] = dict(proof, fallback=bool(probe.fallback or probe.executor_probe))
         return proofs
 
+    def close_graph(self, owner):
+        if self.previous_graph is None:
+            return
+        # Snapshot this call's deltas before restoring the enclosing transaction's
+        # counters. Never let an experiment outside the pinned recipe earn credit.
+        dispatch, terminal = self.previous_graph
+        if self.credit:
+            dispatch.update(owner.graphs.replays)
+            terminal.update(owner.graphs.program_replays)
+        owner.graphs.replays = dispatch
+        owner.graphs.program_replays = terminal
+
 
 def observe(owner, phase, data):
     if not owner.managed or not data.get("window_id"):
@@ -155,4 +170,6 @@ def observe(owner, phase, data):
         raise RuntimeError("stale observation")
     proofs = win.finish()
     del owner._active_window
-    return dict(inspect(owner, data), observed_tx=win.key, live_proofs=proofs, synced=True)
+    answer = dict(inspect(owner, data), observed_tx=win.key, live_proofs=proofs, synced=True)
+    win.close_graph(owner)
+    return answer

@@ -1271,6 +1271,11 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         _healthy(c, await ranks(c, "status"))
         await _confirm_drain(c)
         await trial_state.reset(c, "abort_final", finish=True)
+        if ("restored" in out and (getattr(c, "_candidate", None)
+                                   or getattr(c, "_tool_reverse", None) == out["request_id"])):
+            from ..verifier.application import confirm_recovery
+            if not confirm_recovery(out):
+                raise Uncertain("restoration proof is incomplete before admission") from exc
         c.journal.record("rejected", out["request_id"], epoch=c.epoch)
         await _release(c)
         reopen()
@@ -1387,7 +1392,11 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         c.pending_publication = (spec, out, fenced_at)
         return
     await _publish(c, spec, out, undo)
-    reopen()
+    if getattr(c, "_candidate", None) or getattr(c, "_tool_reverse", None) == out["request_id"]:
+        from .release_barrier import hold
+        hold(c, out, fenced_at)
+    else:
+        reopen()
 
 
 async def _publish(c, spec, out, undo):
@@ -1400,6 +1409,8 @@ async def _publish(c, spec, out, undo):
     c.epoch += 1
     if hasattr(c, "light_archive"):
         c.light_archive.advance(c, out, undo)
+        if getattr(c, "_candidate", None) and c.light_archive.issue:
+            raise Uncertain("committed revision lacks a consistent evidence archive")
     c.journal.record("resumed", out["request_id"], epoch=c.epoch)
 
 
@@ -1458,7 +1469,7 @@ def _can_publish(c, spec):
 
 async def handle(c, action, body):
     from . import definition_history
-    if c.lock.locked() or getattr(c, "pending_publication", None):
+    if c.lock.locked() or getattr(c, "pending_publication", None) or getattr(c, "_waiting_release", None):
         return 409, {"code": "BUSY", "epoch": c.epoch}
     async with c.lock:
         info = {"instance": c.instance, "epoch": c.epoch}

@@ -34,6 +34,7 @@ class Slot:
         self.graphs = {}
         self.recheck = False
         self.actual = self.clean_sample = None
+        self.sampled, self.unwrapped = {}, {}
         self.evidence = []
         self.last_report = None
         self.decision = None
@@ -50,7 +51,7 @@ class Slot:
     def accepts(self, batch):
         # A different experiment remains observable without changing the
         # transaction's frozen admission proof.
-        return bool(batch and [w.key for w in batch] == self.baseline["actual"]["waves"])
+        return bool(batch and all(w.key in self.baseline["actual"]["waves"] for w in batch))
 
     def check_current(self, groups):
         if (self.parent != archive.version(self.c) or self.c.gate.open
@@ -102,17 +103,29 @@ class Slot:
                         instrumented = True
                         self.recheck = True
                         self.clean_sample = None
+                        self.unwrapped.clear()
         if "output" in report["selection"] and report["baseline_id"] == self.baseline["id"]:
-            if output["output"] == self.baseline["actual"]["output"]:
-                self.seen.add(("api", 0, "output", self.baseline["id"]))
-                self.actual = output
+            def assemble(samples):
+                if all(w.key in samples for w in self.waves):
+                    return light.sample(self.waves, tuple(samples[w.key] for w in self.waves))
+                return None
+            for w, ids in zip(batch, output["ids"]):
+                if digest(ids) != digest(self.wanted[w.key]):
+                    self.conflicts.add("OUTPUT_MISMATCH")
+                    continue
+                self.sampled[w.key] = ids
                 if not instrumented:
-                    self.clean_sample = output
-            else:
-                self.conflicts.add("OUTPUT_MISMATCH")
+                    self.unwrapped[w.key] = ids
+            self.actual = assemble(self.sampled)
+            self.clean_sample = assemble(self.unwrapped)
+            if self.actual:
+                self.seen.add(("api", 0, "output", self.baseline["id"]))
 
     def missing(self):
         gaps = [dict(role=a, rank=b, check=k, target=d) for a, b, k, d in sorted(self.required - self.seen)]
+        for gap in gaps:
+            if gap["check"] == "output":
+                gap["waves"] = [i for i, w in enumerate(self.waves) if w.key not in self.sampled]
         if self.recheck and not self.clean_sample:
             gaps.append(dict(check="output", condition="unwrapped"))
         return gaps
@@ -165,6 +178,8 @@ class StagedRun(light.Run):
             if not required <= actual:
                 raise tx.Refused("recovery reference lacks required decode sizes", outcome="INCOMPLETE_BASELINE")
         self.expected = tuple(tuple(tuple(ids) for ids in wave) for wave in saved["actual"]["ids"])
+        slot.waves = self.waves
+        slot.wanted = dict(zip(saved["actual"]["waves"], self.expected))
         self.out["validation"] = {"basis": "parent_tokens"}
         if self.spec["site"].startswith("definitions."):
             self.out["validation"]["snapshot"] = self.spec["site"].split(".")[1]
@@ -194,8 +209,9 @@ class StagedRun(light.Run):
             for r, seal in zip(current[role], sealed[role]):
                 row = dict(r, **{k: seal[k] for k in ("observation_tx", "recheck", "synced")})
                 if role == "worker" and plans[role]["recapture"]:
-                    hits, terminal = slot.graphs[r["rank"]]
-                    row["graph"] = dict(row["graph"], replays=dict(hits), terminal_replays=dict(terminal))
+                    hits, terminal = slot.graphs.get(r["rank"], ({}, {}))
+                    if not application.matching_replays(row["graph"], hits, terminal):
+                        raise tx.Uncertain("worker and transaction replay journals disagree")
                 final[role].append(row)
         self.out["after"] = slot.actual
         try:
