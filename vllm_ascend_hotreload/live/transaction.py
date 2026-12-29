@@ -769,8 +769,15 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             session = None
             if instrumented:
                 try:
-                    session = verification.Session(data["tx"], old, digest, plans, initial, built, workload.waves,
-                                                   custom=work.checks["id"] if work else None, started=started)
+                    # Explicit L0 coverage spans both windows. Attribute them
+                    # independently below, including zero hits in either.
+                    sample = workload.waves
+                    custom = work.checks["id"] if work else None
+                    if work and work.coverage:
+                        sample = {"canary": sample, "workload": custom}
+                        custom = None
+                    session = verification.Session(data["tx"], old, digest, plans, initial, built, sample,
+                                                   custom=custom, started=started)
                 except (ValueError, KeyError, TypeError, IndexError) as exc:
                     raise Refused("incomplete verifier plan: " + str(exc)) from exc
             start = tick()

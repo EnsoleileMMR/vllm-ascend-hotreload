@@ -158,7 +158,7 @@ class Receipts(unittest.IsolatedAsyncioTestCase):
                 for n in rank.capture_shapes:
                     manager._capture_stream(Batch(n))
                     manager.graphs[Batch(n)] = Program(rank.model_runner.model.forward(torch.tensor([n])))
-                rank.participant.graphs.rebuilds += 1
+                rank.participant.graphs._finish_capture()
 
             rank.participant.graphs.recapture = recapture
             if not shapes:

@@ -692,7 +692,14 @@ class LiveScheduler(Scheduler):
         changed["restoration"]["workers"][1]["graph"]["replays"]["2"] = 0
         self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="light")
+    async def test_light_target_only_refresh_replays_both_models(self):
+        await self._target_and_draft(light=True)
+
     async def test_target_only_refresh_replays_both_target_and_draft_on_each_worker(self):
+        await self._target_and_draft(light=False)
+
+    async def _target_and_draft(self, *, light):
         from types import SimpleNamespace as NS
 
         from vllm_ascend_hotreload.live.graph import Graphs
@@ -740,11 +747,20 @@ class LiveScheduler(Scheduler):
                 self.assertEqual(len(graph["replays"]), 4)
                 self.assertEqual(set(row["recordings"]), {
                     k for k, desc in graph["descriptors"].items() if desc["owner"] == "target"})
+        if light:
+            from vllm_ascend_hotreload.verifier import application
+            self.assertTrue(application.confirm(trial["evidence"], trial=True))
+            for row in trial["evidence"]["restoration"]["verification"]["execution"]["rows"]:
+                self.assertEqual(len(row["graphs"]), 4)
+                self.assertEqual(len(row["capture_graphs"]), 2)
         broken = deepcopy(trial["evidence"])
         graph = broken["workers"][0]["graph"]
         key = next(k for k, desc in graph["descriptors"].items() if desc["owner"] == "draft")
         graph["replays"].pop(key)
-        self.assertFalse(ref.verified(broken, trial["plan"], "trial"))
+        if light:
+            self.assertFalse(application.confirm(broken, trial=True))
+        else:
+            self.assertFalse(ref.verified(broken, trial["plan"], "trial"))
         undo = await service.handle({"action": "rollback", "request_id": "undo"})
         self.assertEqual(undo["code"], "ROLLED_BACK", str(undo)[:500])
         self.assert_clean()
@@ -771,7 +787,14 @@ class LiveScheduler(Scheduler):
             rank.participant.run = run
         return service
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="light")
+    async def test_light_cached_executor_proves_restored_launch(self):
+        await self._cached_executor(light=True)
+
     async def test_cached_executor_rebuilds_and_restores_under_graph_transaction(self):
+        await self._cached_executor(light=False)
+
+    async def _cached_executor(self, *, light):
         from tests.test_joint_revision import EXECUTOR, Kernel, Program
         self.stack.enter_context(patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True))
         startup = EXECUTOR.replace("+= 1", "+= 0").encode() + BEFORE.replace(
@@ -789,11 +812,18 @@ class LiveScheduler(Scheduler):
         trial = await service.handle({**msg, "action": "trial", "request_id": "direct"})
         self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:1200])
         self.assertEqual(trial["plan"]["source"]["executor_sites"], ["model.plan.forward"])
-        self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
-        for field in ("compiled_programs", "executor_specializations"):
-            bad = deepcopy(trial["evidence"])
-            bad["workers"][1]["active"]["stats"]["joint"].pop(field)
-            self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
+        if light:
+            from vllm_ascend_hotreload.verifier import application
+            self.assertTrue(application.confirm(trial["evidence"], trial=True))
+            for row in trial["evidence"]["restoration"]["verification"]["execution"]["rows"]:
+                self.assertTrue(any(e["capture"] and e["site"].endswith("@executor")
+                                    for e in row["proof"]["observations"]))
+        else:
+            self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
+            for field in ("compiled_programs", "executor_specializations"):
+                bad = deepcopy(trial["evidence"])
+                bad["workers"][1]["active"]["stats"]["joint"].pop(field)
+                self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
         for h, parent in zip(holders, parents):
             self.assertIs(h._compiled_cache, parent)
         keep = await service.handle({"action": "apply", "trial_id": "direct", "request_id": "keep"})

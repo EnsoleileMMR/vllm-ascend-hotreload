@@ -141,6 +141,10 @@ def _freeze_base(parent, child):
         new.guards = _direct_guards(new)
         old.guards = _direct_guards(old)
         old.slots.entries = {k: (owner, name, now, now) for k, (owner, name, _, now) in old.slots.entries.items()}
+        # Once anchored, a compiled holder must not pin the grandparent's
+        # inverse specialization table. The child still owns its own undo log.
+        for route in old.executors.sites.values():
+            route.previous = {}
         old.replacements.clear()
         old.prior = None
         old.leaves.clear()

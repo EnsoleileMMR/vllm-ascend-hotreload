@@ -72,6 +72,7 @@ class Restored:
             import torch
             self.capture = torch.npu.is_current_stream_capturing
         self.kernels = KernelWindow(self.capture)
+        self.executor_probe = False
         self.reverting = reverting
         self.patch = patch
         self.plan = plan
@@ -141,11 +142,55 @@ class Restored:
                     continue
                 self._expect(symbol, symbol in joint.in_graph)
                 self.kernels.add(symbol, obj, _parameters(joint, symbol, self.reverting))
+            if getattr(joint, "executors", None):
+                self._watch_executors(joint, active)
         self.stack.callback(self.kernels.close)
         self.kernels.start()
         if not self.expected or (self.plan.recapture and not self.graphs
                                  and not getattr(self.plan, "decode_layers", 0)):
             raise ValueError("no observable parent path")
+
+    def _watch_executors(self, joint, active):
+        """A compiled holder bypasses JIT.run. Observe the restored cache itself."""
+        from copy import copy
+        from .bindings import Slots, read
+
+        owner = getattr(active, "joint", None)
+        hooks = owner.probes if owner else Slots()
+        if hooks.entries or hooks.written:
+            raise RuntimeError("executor observer already present")
+
+        def listener(route, label):
+            symbol = route.symbol
+
+            def record(program):
+                capturing = bool(self.capture and self.capture())
+                self.kernels.counts[symbol] += 1
+                self.kernels.captures[symbol] += int(capturing)
+                self.kernels.events.record(symbol, route.fresh, (), {}, program, capturing, caller=label)
+            return record
+
+        def close():
+            hooks.write(False)
+            joint.executors.unwatch(hooks, joint.roots)
+            if not hooks.owned() or hooks.written:
+                raise RuntimeError("restored executor observer escaped")
+            hooks.entries.clear()
+
+        for label, row in joint.executors.sites.items():
+            module, _, name = row.symbol.rpartition(".")
+            kernel = getattr(joint.live[module], name)
+            route = copy(row)
+            if self.reverting:
+                route.previous, route.cache = row.cache, row.previous
+            route.fresh = kernel
+            if (row.symbol not in self.kernels.expected or read(row.holder, "kernel") is not kernel
+                    or read(row.holder, "_compiled_cache") is not route.cache):
+                raise RuntimeError("wrong restored executor binding")
+            route.probe(hooks, listener(route, label))
+        self.stack.callback(close)
+        self.executor_probe = True
+        hooks.write(True)
 
     def _observe(self, receivers):
         def hit(owner):

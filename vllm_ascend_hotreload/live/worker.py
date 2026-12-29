@@ -388,7 +388,7 @@ class Participant:
 
     def _collect(self, recovery=False):
         start = time.perf_counter_ns()
-        recheck = bool(self.parent_probe and self.parent_probe.fallback)
+        recheck = bool(self.parent_probe and (self.parent_probe.fallback or self.parent_probe.executor_probe))
         window = (getattr(self.parent_probe, "window", None) if self.parent_probe
                   else getattr(self.pending, "entry_window", None))
         parent = self._finish_observation()
