@@ -981,3 +981,85 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.calls["generate"], 3)
         self.assertEqual(result["cost"]["requests"], 0)
         self.assertEqual(result["verification"]["inference_requests"], 3)
+
+    async def test_checkpoint_does_not_need_volatile_samples_or_old_receipts(self):
+        self.serve((1, 2))
+        self.portable()
+        ref = await self.call("baseline", "BASELINE_RECORDED", inputs=self.inputs)
+        zero = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="stable",
+                               reference_id=ref["baseline_id"])
+        self.no_verifier()
+        retired = set()
+        for n in range(1, 6):
+            step = await self.publish(n)
+            if n < 4:
+                retired.add(step["tx_id"])
+            if n == 3:
+                middle = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="middle")
+        self.source(77)
+        local = self.file.read_bytes()
+        state = self.svc.atomic
+        self.control._atomic.observations = None
+        state.cache.clear()
+        state.diffs.clear()
+        state.plans.clear()
+        self.assertFalse(retired.intersection(self.control.receipts))
+        records = self.svc.records
+        get = records.get
+
+        def current_only(rid):
+            if rid in retired:
+                raise AssertionError("read expired record")
+            return get(rid)
+
+        self.enterContext(patch.object(records, "get", side_effect=current_only))
+        await self.call("last", "NO_REPORT")
+        reply = await self.call("checkpoint.restore", "CHECKPOINT_RESTORED", checkpoint_id=zero["checkpoint_id"])
+        self.assertEqual(reply["rollback"]["parent_id"], step["published"])
+        self.assertEqual(reply["verification"]["state"], "UNVERIFIED")
+        self.assertEqual(reply["cost"]["freeze_ns"], 0)
+        self.assertEqual(set(reply["cost"]["rank_recapture_ns"]), {"rebuild"})
+        await self.call("rollback.execute", "ROLLED_BACK")
+        await self.call("rollback.execute", "NO_HISTORY")
+        self.assertEqual(self.control.active_digest, step["published"])
+        again = await self.call("checkpoint.restore", "CHECKPOINT_RESTORED",
+                                name="middle", if_current=middle["checkpoint_id"])
+        self.assertEqual(again["running_content_id"], middle["content_id"])
+        self.assertEqual(again["rollback"]["parent_id"], step["published"])
+        self.assertEqual(self.file.read_bytes(), local)
+        await self.call("last", "NO_REPORT")
+        intact = await self.call("checkpoint.info", "CHECKPOINT_INFO", name="stable")
+        self.assertEqual(intact["reference_id"], ref["baseline_id"])
+        self.assertIsNone(self.control._atomic.observations)
+        self.assertEqual(self.client.calls["generate"], 3)
+        self.assertTrue(self.gate.open)
+
+    async def test_checkpoint_write_failure_after_name_change_is_atomic(self):
+        self.serve()
+        self.portable()
+        self.no_verifier()
+        old = await self.call("checkpoint.create", "CHECKPOINT_CREATED", name="anchor")
+        current = await self.publish(1)
+        dbs = self.svc.atomic.library
+        key = old["checkpoint_id"]
+        with dbs.connect(write=True) as db:
+            db.execute("""CREATE TRIGGER stop_drop BEFORE DELETE ON copies
+                          BEGIN SELECT RAISE(ABORT, 'write failure'); END""")
+        # Failed UPDATE already wrote the new blobs, descriptor and name in
+        # the SQL transaction. Failed release removed the name in that transaction.
+        for op in ("checkpoint.update", "checkpoint.release"):
+            await self.call(op, "CHECKPOINT_CORRUPT", name="anchor", if_current=key)
+            intact = await self.call("checkpoint.info", "CHECKPOINT_INFO", name="anchor")
+            self.assertEqual(intact["checkpoint_id"], key)
+            self.assertEqual(intact["storage"]["unique_source_bytes"], old["storage"]["unique_source_bytes"])
+            with dbs.connect() as db:
+                self.assertEqual(db.execute("SELECT id FROM copies").fetchall(), [(key,)])
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            pre = await self.call("rollback.preflight", "PREFLIGHT")
+            self.assertEqual(pre["point_id"], current["rollback"]["point_id"])
+            self.assertTrue(self.gate.open)
+        with dbs.connect(write=True) as db:
+            db.execute("DROP TRIGGER stop_drop")
+        refreshed = await self.call("checkpoint.update", "CHECKPOINT_UPDATED", name="anchor", if_current=key)
+        self.assertEqual(refreshed["origin"]["version"], current["published"])
+        self.assertEqual(self.client.calls["generate"], 0)
