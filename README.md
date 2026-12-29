@@ -1,6 +1,6 @@
 # vLLM-Ascend Hot Reload
 
-**用 `hr try` 试跑修改，确认新版确实执行、短样本输出一致并恢复原版。需要评测性能时显式指定 `--benchmark 3`，整版验收用 `hr verify`。**
+**用 `hr try` 试跑修改，确认新版确实执行、短样本输出一致并恢复原版。需要评测性能时显式指定 `--benchmark 3`。`hr verify` 主动验证内存中正在运行的版本，`hr verify --last` 只读取最近一次报告。**
 
 这是面向 Agent 和推理优化开发者的 vLLM / vLLM-Ascend 热加载工具。它把同一次优化涉及的 Python 调用方、Triton 内核、Ascend C 扩展和 ACLGraph 放进同一个更新计划，尽量复用已加载的模型和设备资源。
 
@@ -45,7 +45,7 @@
 | `hr reload` | 验证并发布当前修改，或用 `--trial ID` 保留已验证候选 | 成功时运行新版 |
 | `hr rollback` | 撤销一次运行时发布，保留磁盘源码 | 成功时回到上一版 |
 
-只想查看计划时使用 `hr reload --dry-run`。完整原则见[产品设计与验收指标](docs/PRINCIPLES.zh-CN.md)。
+查看计划用 `hr reload --dry-run`。检查当前版本用 `hr verify --target dev`，会短暂暂停接单。只查结果用 `hr verify --target dev --last`，不中断推理。`--full` 可以展开证据，详见[主动验证](docs/VERIFIER.zh-CN.md#检查当前内存版本)。完整原则见[产品设计与验收指标](docs/PRINCIPLES.zh-CN.md)。
 
 ## 架构演进
 

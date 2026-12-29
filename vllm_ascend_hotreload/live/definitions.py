@@ -311,7 +311,7 @@ class Definitions:
         if not self._owned():
             raise RuntimeError("definition owner changed while removing probes")
 
-    def observe_restored(self, stack, active, *, reverting):
+    def observe_restored(self, stack, active, *, reverting, only=None):
         """Observe restored bodies on interpreters without a free PEP 669 slot.
 
         An instance wrapper could bypass a saved bound method or shadow the
@@ -326,7 +326,11 @@ class Definitions:
         pins = dict(zip(active.changes, active.pins)) if active else {}
         probes = {}
         observations = []
+        selected = {fn for fn, member in zip(self.bodies, self.members)
+                    if only is None or member.site in only}
         for fn, (prior, installed) in self.changes.items():
+            if fn not in selected:
+                continue
             code = prior if reverting else installed
             if fn.__code__ is not code:
                 raise RuntimeError("restored code identity changed")
@@ -343,6 +347,8 @@ class Definitions:
             factory = types.SimpleNamespace(identity=identity, source=source, code=code)
             probes[fn] = _Probe(fn, factory, bound, device=device)
         for fn, member in zip(self.bodies, self.members):
+            if fn not in selected:
+                continue
             if _receiver(member.target) is not fn:
                 raise RuntimeError("different restored receiver")
             observed = _Member(member.target, member.site)

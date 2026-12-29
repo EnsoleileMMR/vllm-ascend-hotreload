@@ -14,13 +14,18 @@ class Wave:
     prompts: tuple[tuple[int, ...], ...]
     count: int
     scores: bool = False
+    seed: int | None = None
 
     @property
     def key(self):
-        return digest({"wave": asdict(self), "temperature": 0, "ignore_eos": True})
+        recipe = asdict(self)
+        if self.seed is None:
+            recipe.pop("seed")
+        return digest({"wave": recipe, "temperature": 0, "ignore_eos": True})
 
     def validate(self, limit, vocab, active, step):
-        if (type(self.count) is not int or not 1 <= self.count <= 3 or type(self.scores) is not bool
+        if (self.seed is not None and (type(self.seed) is not int or not 0 <= self.seed < 2**31)
+                or type(self.count) is not int or not 1 <= self.count <= 3 or type(self.scores) is not bool
                 or not 1 <= len(self.prompts) <= active or sum(map(len, self.prompts)) > step
                 or any(not prompt or len(prompt) + self.count > limit or
                        any(type(t) is not int or not 0 <= t < vocab for t in prompt) for prompt in self.prompts)):

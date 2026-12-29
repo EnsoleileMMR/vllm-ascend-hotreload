@@ -26,7 +26,7 @@ _ALLOWED = {
     "limits-reference": _WRITE | {"prior"},
     "restart-reference": _WRITE,
     "boot-check": set(), "verification-state": set(), "verification-explore": {"wave", "sites"},
-    "verification-weights": set(),
+    "verification-weights": set(), "verify-active": {"detail"}, "verify-last": {"detail"},
 }
 
 
@@ -35,6 +35,8 @@ def _validate(msg):
     if not isinstance(action, str) or action not in _ALLOWED:
         return "INVALID_ACTION"
     if msg.keys() - {"action"} - _ALLOWED[action] or ("site" in msg and "worktree" not in msg):
+        return "INVALID_FIELDS"
+    if "detail" in msg and type(msg["detail"]) is not bool:
         return "INVALID_FIELDS"
     modes = msg.keys() & {"auto_resolve", "restart_equivalent"}
     if modes and (len(modes) != 1 or msg[next(iter(modes))] is not True or "worktree" not in msg
@@ -97,6 +99,9 @@ class Controller:
 
     @tx_metrics.controller
     async def handle(self, msg):
+        if isinstance(msg.get("action"), str) and msg["action"].startswith("v2."):
+            from vllm_ascend_hotreload.managed.tools import handle
+            return await handle(self, msg)
         if "session" in msg:
             if msg["session"] != self.folder.name:
                 return {"code": "STALE_SESSION", "reason": "deployment was relaunched, check status and re-plan"}
@@ -125,6 +130,10 @@ class Controller:
                 return {**receipt, "replayed": True}
             if action == "receipt":
                 return {"code": "UNKNOWN_REQUEST"}
+        if action == "verify-last":
+            # Read the last immutable record even while a write owns the gate
+            # or after quarantine. This never touches the worker collective.
+            return await self._verify(msg, await self.discover())
         reserved = self.companion and self.companion.active
         if action == "status":
             registry = await self.discover()
@@ -161,6 +170,8 @@ class Controller:
         if self.lock.locked():
             return {"code": "BUSY"}
         async with self.lock:
+            if action == "verify-active":
+                return await self._verify(msg, await self.discover())
             try:
                 from .definition_plan import Delivery
                 transfer = Delivery(self.workspace)
@@ -192,7 +203,23 @@ class Controller:
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 return {"code": "RECOVERY_REQUIRED" if self.uncertain else "UNAVAILABLE", "request_id": rid}
 
-    async def _dispatch(self, msg, transfer):
+    async def _verify(self, msg, members):
+        if len(members) != 1 or members[0][1].get("code") == "API_ONLY":
+            return {"code": "UNSUPPORTED" if members else "STARTING",
+                    "reason": "active LIGHT requires a single managed API"}
+        path, state = members[0]
+        if not state.get("instance"):
+            return {"code": "UNAVAILABLE"}
+        action = msg["action"]
+        if action == "verify-active" and state["code"] != "READY":
+            return {"code": state["code"], "reason": "service is not ready for a verification window"}
+        try:
+            reply = await self.request(path, state, action, {"detail": msg.get("detail", False)})
+            return {**reply, "session": self.folder.name}
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            return {"code": "UNAVAILABLE", "reason": "no verification acknowledgement"}
+
+    async def _dispatch(self, msg, transfer, *, staged=None):
         action = msg["action"]
         members = await self.discover()
         if not members:
@@ -511,6 +538,11 @@ class Controller:
                 if isinstance(path, FrontendGroup):
                     path.verify_publication = verify
                     path.verify_pending = lambda result: verified(result, publication, action, previous, pending=True)
+        if staged is not None:
+            if action != "apply" or isinstance(path, FrontendGroup) or not verify:
+                raise Rejected("UNSUPPORTED", "candidate requires a single verified API")
+            self.transactions_started += 1
+            return await self.request(path, state, "v2.install", dict(staged, body=body))
         intent = {"code": "IN_PROGRESS", "request_id": rid, "base_revision": expected}
         self.records.save(rid, fingerprint, intent)
         self.transactions_started += 1

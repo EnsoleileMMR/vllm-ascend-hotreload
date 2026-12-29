@@ -137,14 +137,29 @@ class ManagedEndpoint:
                     **snapshot(c)}
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
+        if isinstance(action, str) and action.startswith("v2."):
+            from ..live.tool_service import handle
+            if msg.get("instance") != self.instance or type(msg.get("body")) is not dict:
+                return {"code": "STALE_INSTANCE"}
+            return await handle(c, action[3:], msg["body"])
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
                           "limits-reference", "restart-reference", "boot-check", "verification-state", "verification-explore",
-                          "verification-weights"):
+                          "verification-weights", "verify-last", "verify-active"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}
         if type(msg.get("body")) is not dict:
             return {"code": "INVALID_REQUEST"}
+        if action in ("verify-active", "verify-last"):
+            from ..verifier.active import verify, last
+            body = msg["body"]
+            if set(body) - {"detail"} or type(body.get("detail", False)) is not bool:
+                return {"code": "INVALID_FIELDS"}
+            if action == "verify-last":
+                if hasattr(c, "_tool_evidence"):
+                    from ..verifier.tools import last
+                return last(c, detail=body.get("detail", False))
+            return await verify(c, detail=body.get("detail", False))
         if action == "verification-weights":
             if not c.audit or msg["body"]:
                 return {"code": "UNSUPPORTED", "reason": "full byte audit disabled or invalid request"}

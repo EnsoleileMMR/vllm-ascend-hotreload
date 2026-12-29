@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import inspect
 from types import SimpleNamespace
 
+from .bindings import declaration_owner
 from .entry_window import EntryWindow
 from .kernel_window import KernelWindow
 from .sites import Binding
@@ -17,6 +18,30 @@ def _parameters(joint, symbol, reverting):
     previous = prior.recipe.get("parameters", {}).get(symbol, {}) if prior else {}
     original = joint.recipe.get("original_parameters", {}).get(symbol, {})
     return {**original, **previous}
+
+
+def python_helpers(joint):
+    """Use the retained recipe, including module and class-qualified names."""
+    if not joint or not getattr(joint, "helpers", None):
+        return
+    for module, change in joint.recipe["modules"].items():
+        for key, spec in change["definitions"].items():
+            symbol = module + "." + key
+            if symbol in joint.helpers and spec["kind"] == "python" and spec["source"]:
+                yield symbol, module, key, spec["source"]
+
+
+def helper_binding(joint, module, key):
+    owner, field = declaration_owner(joint.live[module], key)
+    raw = vars(owner)[field]
+    fn = raw.__func__ if isinstance(raw, (staticmethod, classmethod)) else raw
+    if not inspect.isfunction(fn):
+        raise ValueError("missing published Python helper")
+    return owner, fn
+
+
+def _live_joint(joint, reverting):
+    return getattr(joint, "prior", None) if reverting else joint
 
 
 def requirements(patch, plan, *, reverting):
@@ -42,6 +67,11 @@ def requirements(patch, plan, *, reverting):
                 graphs.append(member.site)
     joint = getattr(patch, "joint", None)
     if joint:
+        live = _live_joint(joint, reverting)
+        for symbol, *_ in python_helpers(live):
+            required.append(symbol)
+            if symbol in live.in_graph:
+                graphs.append(symbol)
         for symbol in joint.launches:
             module, _, name = symbol.rpartition(".")
             if reverting and name not in vars(joint.live[module]):
@@ -85,11 +115,13 @@ class Restored:
         if graph:
             self.graphs.append(key)
 
-    def start(self, active=None):
+    def start(self, active=None, *, entries=None, only=None):
         patch = self.patch
         joint = getattr(patch, "joint", None)
         if self.plan.kind == "triton":
             for name in patch.required:
+                if only is not None and name not in only:
+                    continue
                 wrapper = patch._launchers[name].target
                 if self.reverting:
                     kernel = wrapper.resolve()
@@ -104,12 +136,21 @@ class Restored:
         else:
             members = getattr(patch, "members", (patch,))
             by_code = {}
-            self.stack.callback(self.window.close)
-            monitor = self.window.claim()
+            if entries is None:
+                self.stack.callback(self.window.close)
+                monitor = self.window.claim()
+            else:
+                # A standalone check can observe several independent patches
+                # in one rank. The outer window owns their shared callback.
+                self.window = entries.window
+                monitor = entries.enabled
             fallback = not monitor and hasattr(patch, "observe_restored")
             if fallback:
-                self.fallback = patch.observe_restored(self.stack, active, reverting=self.reverting)
+                self.fallback = patch.observe_restored(self.stack, active, reverting=self.reverting,
+                                                       **({"only": only} if only is not None else {}))
             for member in members:
+                if only is not None and member.site not in only:
+                    continue
                 target = member.target
                 self._expect(member.site, self.plan.recapture and target.in_model)
                 if fallback:
@@ -131,10 +172,29 @@ class Restored:
                     self.fallback.append(spy)
                     self.stack.callback(spy.restore)
                     spy.install()
+            # A future active check needs the helper's own per-program
+            # recording from the restored recipe, not a root's scalar count.
+            live = _live_joint(joint, self.reverting)
+            for symbol, module, key, source in python_helpers(live):
+                if only is not None and symbol not in only:
+                    continue
+                self._expect(symbol, symbol in live.in_graph)
+                _, fn = helper_binding(live, module, key)
+                if monitor:
+                    if id(fn.__code__) in by_code:
+                        raise ValueError("ambiguous helper code")
+                    by_code[id(fn.__code__)] = fn, {None: symbol}
+                else:
+                    self._helper_probe(fn, symbol, source, module, key)
             for fn, owners in by_code.values():
-                self.window.add(fn, fn.__code__, None not in owners, self._observe(owners))
+                if entries is None:
+                    self.window.add(fn, fn.__code__, None not in owners, self._observe(owners))
+                else:
+                    entries.watch(fn, owners, self._observe(owners))
         if joint:
             for symbol in joint.launches:
+                if only is not None and symbol not in only:
+                    continue
                 module, _, name = symbol.rpartition(".")
                 obj = getattr(joint.live[module], name, None)
                 if obj is None and self.reverting:
@@ -142,15 +202,15 @@ class Restored:
                     continue
                 self._expect(symbol, symbol in joint.in_graph)
                 self.kernels.add(symbol, obj, _parameters(joint, symbol, self.reverting))
-            if getattr(joint, "executors", None):
-                self._watch_executors(joint, active)
+            if getattr(joint, "executors", None) and self.kernels.expected:
+                self._watch_executors(joint, active, only)
         self.stack.callback(self.kernels.close)
         self.kernels.start()
-        if not self.expected or (self.plan.recapture and not self.graphs
+        if not self.expected or (only is None and self.plan.recapture and not self.graphs
                                  and not getattr(self.plan, "decode_layers", 0)):
             raise ValueError("no observable parent path")
 
-    def _watch_executors(self, joint, active):
+    def _watch_executors(self, joint, active, only=None):
         """A compiled holder bypasses JIT.run. Observe the restored cache itself."""
         from copy import copy
         from .bindings import Slots, read
@@ -178,6 +238,8 @@ class Restored:
             hooks.entries.clear()
 
         for label, row in joint.executors.sites.items():
+            if only is not None and row.symbol not in only:
+                continue
             module, _, name = row.symbol.rpartition(".")
             kernel = getattr(joint.live[module], name)
             route = copy(row)
@@ -191,6 +253,26 @@ class Restored:
         self.stack.callback(close)
         self.executor_probe = True
         hooks.write(True)
+
+    def _helper_probe(self, fn, symbol, source, module, key):
+        # Fallback for an unavailable PEP 669 tool. Use only the pinned
+        # in-memory definition. Its aliases continue to call the same function.
+        from .definitions import Definitions, _Member, _Probe
+        code = fn.__code__
+        spec = SimpleNamespace(identity={"qualname": key, "module": module}, source=source, code=code)
+        member = _Member(SimpleNamespace(in_model=True), symbol)
+        probe = _Probe(fn, spec, False, device=self.plan.recapture)
+        probe.add(member)
+        self.fallback.append(member)
+        self.stack.callback(member.restore)
+        member.install()
+        probe.install()
+        try:
+            fn.__code__ = probe.code
+        except BaseException:
+            probe.remove()
+            raise
+        self.stack.callback(Definitions._close_restored, fn, probe, code, None)
 
     def _observe(self, receivers):
         def hit(owner):

@@ -30,6 +30,9 @@ class Controller:
         self.rollback_consumed = False
         self.pending_publication = None
         self.light_points = {}
+        if self.managed and self.history_policy == "single" and group is None:
+            from ..verifier.archive import Registry
+            self.light_archive = Registry()
         self.full_points = {}
         self.host = None
         self.schedule_generation = 0

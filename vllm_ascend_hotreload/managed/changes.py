@@ -283,6 +283,16 @@ def _kind(fn):
     return "python"
 
 
+def _branch_refs(expr, target, universe):
+    if isinstance(expr, ast.IfExp):
+        yield from _branch_refs(expr.body, target, universe)
+        yield from _branch_refs(expr.orelse, target, universe)
+    else:
+        ref = target(expr)
+        if ref in universe:
+            yield ref
+
+
 def _names(module, key, statements, universe, *, saved=()):
     """Resolve direct globals, imported helpers, self methods and launch syntax."""
     refs, launches = set(), set()
@@ -301,20 +311,12 @@ def _names(module, key, statements, universe, *, saved=()):
             parent, field = module.imports.get(obj, (None, None))
             if parent:
                 return ".".join(x for x in (parent, field, expr.attr) if x)
-    def branches(expr):
-        if isinstance(expr, ast.IfExp):
-            yield from branches(expr.body)
-            yield from branches(expr.orelse)
-        else:
-            ref = target(expr)
-            if ref in universe:
-                yield ref
 
     parts = [child for stmt in statements for child in ast.walk(stmt)]
     selected = {}
     for part in parts:
         if isinstance(part, ast.Assign) and len(part.targets) == 1 and isinstance(part.targets[0], ast.Name):
-            selected.setdefault(part.targets[0].id, set()).update(branches(part.value))
+            selected.setdefault(part.targets[0].id, set()).update(_branch_refs(part.value, target, universe))
     for part in parts:
         if part in saved:
             continue
@@ -325,7 +327,7 @@ def _names(module, key, statements, universe, *, saved=()):
         if isinstance(part, ast.Call):
             f = part.func
             if isinstance(f, ast.Subscript) or isinstance(f, ast.Attribute) and f.attr == "run":
-                launches.update(branches(f.value))
+                launches.update(_branch_refs(f.value, target, universe))
                 if isinstance(f.value, ast.Name):
                     launches.update(selected.get(f.value.id, ()))
             elif isinstance(f, ast.Name) and f.id in module.warmup:
@@ -337,7 +339,7 @@ def _names(module, key, statements, universe, *, saved=()):
                   and len(part.args) >= 2 and key):
                 # A device launch passed through an injected (kernel, grid, ...)
                 # dispatcher still needs positive evidence from the inner run().
-                launches.update(branches(part.args[0]))
+                launches.update(_branch_refs(part.args[0], target, universe))
                 if isinstance(part.args[0], ast.Name):
                     launches.update(selected.get(part.args[0].id, ()))
     return refs, launches

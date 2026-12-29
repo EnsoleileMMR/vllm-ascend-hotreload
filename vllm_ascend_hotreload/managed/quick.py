@@ -13,16 +13,25 @@ from .discovery import _candidates, discover
 from .planner import Rejected
 
 _ACTION = {"try": "trial", "reload": "apply", "rollback": "rollback"}
-_SUCCESS = {"TRIAL_RESTORED", "COMMITTED", "ROLLED_BACK", "NOOP", "PLANNED", "DEPLOYMENTS"}
+_SUCCESS = {"TRIAL_RESTORED", "COMMITTED", "ROLLED_BACK", "NOOP", "PLANNED", "DEPLOYMENTS",
+            "PASS", "BASELINE_ESTABLISHED", "LAST_REPORT"}
 _TRANSPORT = (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError)
 
 
 def parse(argv):
     if not argv or argv == ["--json"]:
         return None
-    parser = _JsonParser(prog="hr", description=__doc__, allow_abbrev=False)
+    parser = _JsonParser(prog="hr", description=__doc__, allow_abbrev=False,
+                         epilog="Agent tools: diff, resolve, apply, commit, abort, status. "
+                                "Use hr --protocol 2 verify --help or hr --protocol 2 rollback --help.")
     subs = parser.add_subparsers(dest="action", required=True)
-    subs.add_parser("verify", help="collect or audit FULL acceptance evidence")
+    verify = subs.add_parser("verify", allow_abbrev=False, help="check the active service with LIGHT",
+                             epilog="Select observations with --binding --execution --kernel --graph "
+                                    "--ranks --resources --output. See hr --protocol 2 verify --help.")
+    verify.add_argument("--target", help="required if more than one local controller exists")
+    verify.add_argument("--last", action="store_true", help="read only the last completed verification report")
+    verify.add_argument("--full", action="store_true", help="include detailed evidence, still LIGHT")
+    verify.add_argument("--json", action="store_true", help="JSON is the default")
     start = subs.add_parser("serve", allow_abbrev=False, help="start native vLLM with an edit workspace",
                             usage="hr serve [--name NAME] [--workspace DIR] [options] -- vllm serve MODEL ...")
     serve_arguments(start, quick=True)
@@ -310,6 +319,10 @@ async def execute(args):
             return {"code": "AMBIGUOUS_TARGET" if names else "NO_TARGET", "targets": names,
                     "hint": "use --target NAME" if names else "start hr serve"}
         target = names[0]
+    if args.action == "verify":
+        # No status, workspace, plan, request journal or routing via a write RPC.
+        action = "verify-last" if args.last else "verify-active"
+        return {"target": target, **await request(target, action, detail=args.full)}
     status = await request(target, "status")
     if not status.get("session"):
         return {"code": status.get("code", "UNAVAILABLE"), "target": target}
@@ -365,9 +378,14 @@ async def execute(args):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] == "verify":
-        from ..verifier.full.runner import main as full
-        return full(argv[1:])
+    from vllm_ascend_hotreload.tools import cli as tools_cli
+    if tools_cli.selected(argv):
+        return tools_cli.main(argv)
+    # Keep the upstream explicitly configured, offline CLI disjoint from
+    # live observations. Never treat its arguments as an inference request.
+    if argv[:1] == ["verify"] and any(v.split("=", 1)[0] == "--config" for v in argv[1:]):
+        from ..verifier.full.runner import main as offline
+        return offline(argv[1:])
     args = parse(argv)
     start = time.monotonic()
     try:
@@ -376,13 +394,14 @@ def main(argv=None):
         elif args.action == "serve":
             return asyncio.run(launch(args, quick=True))
         else:
-            args.request_id = args.request_id or uuid.uuid4().hex
+            if args.action != "verify":
+                args.request_id = args.request_id or uuid.uuid4().hex
             result = asyncio.run(execute(args))
     except (OSError, ValueError, Rejected, asyncio.TimeoutError, asyncio.IncompleteReadError,
             asyncio.LimitOverrunError) as exc:
         code = "INVALID_INPUT" if isinstance(exc, ValueError) else "UNAVAILABLE"
         result = {"code": getattr(exc, "code", code), "reason": str(exc) or type(exc).__name__}
-        if args is not None and args.action != "serve" and not getattr(args, "dry_run", False):
+        if args is not None and args.action not in ("serve", "verify") and not getattr(args, "dry_run", False):
             result["request_id"] = args.request_id
     result["seconds"] = round(time.monotonic() - start, 3)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

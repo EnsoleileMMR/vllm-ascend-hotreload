@@ -16,7 +16,7 @@ from types import CellType, CodeType, FunctionType, ModuleType
 from uuid import uuid4
 
 from ..managed.source import _compile_body, _installed_node, _tree_hash
-from .bindings import _MISSING, Slots as _Slots, read as _read, references
+from .bindings import _MISSING, Slots as _Slots, declaration_owner as _owner, read as _read, references
 from .packages import _pin
 
 
@@ -31,14 +31,6 @@ def _module(name):
     if not isinstance(mod, ModuleType):
         raise ValueError("dependency not loaded: " + name)
     return mod
-
-
-def _owner(module, name):
-    parent, _, key = name.rpartition(".")
-    owner = vars(module).get(parent) if parent else module
-    if parent and not isinstance(owner, type):
-        raise ValueError("missing class " + parent)
-    return owner, key
 
 
 def _jit_body(kernel):

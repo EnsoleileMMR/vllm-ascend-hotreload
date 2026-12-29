@@ -21,6 +21,35 @@ hr rollback --target dev --request-id revert-01 --full
 
 `--full` 只控制输出。若需要短性能筛选，用另一个请求 ID 显式运行 `hr try --benchmark 3`。要得到完整验收结论，请使用独立 FULL 流程。要重试同一操作，请使用原始参数、同一目标、`--session`、`--expected-revision` 与相同的 `--request-id`。不要通过换 ID 重试未知状态的写入。
 
+## 检查当前内存版本
+
+```bash
+hr verify --target dev
+hr verify --target dev --full
+hr verify --target dev --last
+hr verify --target dev --last --full
+```
+
+输出默认为 JSON。仅有一个本地托管服务时可省略 `--target`。上面前两行各发起一次独立验证。只想在首次验证后看详细证据时，用最后一行即可。
+
+| 命令 | 服务操作 | 结果 |
+|---|---|---|
+| `hr verify` | 与发布串行，暂停接单并排空，临时观察实际执行，复用已验配方和发布前短 Token。验证清理状态、版本和回退权后恢复接单 | `PASS`、`BASELINE_ESTABLISHED`、`FAIL` 或 `INCONCLUSIVE` |
+| `hr verify --last` | 只读取当前会话最近完成的一次 try、reload、rollback 或 verify 报告。无关闸、推理及 Worker 验证 RPC，不覆盖上次结果 | `LAST_REPORT` 或 `NO_REPORT` |
+| 加 `--full` | 展开同一结果的 `report.evidence` | 不切换验证模式，不追加推理或压力测试 |
+
+主动验证直接检查进程中的函数、接收实例、JIT 内核、实参及图程序。工作区有未发布的编辑时，检查目标仍是内存中的稳定版本。它不安装修改、主动重捕图、提交或自动回滚。服务开启前缀缓存时复用事务的排空与本地前缀清理协议。排队超限、设备故障及进程退出不在零损失保证范围内。
+
+确认新版本提交后，服务按当前仍生效的目标记录每个 Rank 的身份、绑定、程序代次、逐图录制证据、实参及已核验的父版短请求。只保留当前和直接父版档案，内容为带摘要的纯数据。回滚后更新物理图身份。试跑和失败恢复只更新当前版证据，保留原退路。普通推理没有验证回调。独立验证不依赖短期请求缓存，不使用当前候选自行生成的新答案作为正确性基线。无法归属的执行目标和缺失的必要证据不能判通过。
+
+主动验证按已核验的请求顺序执行。发布时同一配方既触发 Prefill 调用又触发图回放的对象，本次需要两种证据。详细报告中的 `required_direct` 列出必须重新命中的函数和 Kernel。仅在原始记录证实该路径只走图时，允许用对应图的真实回放证明，单独列入 `replay_only`。恢复时核对录制阶段的 Kernel 特化，避免用意外变化的二进制覆盖已有预期。首次操作如果是试跑或被拒绝的候选，V0 在复验成功后沿用写入前的短 Token，结果仍标为 `BASELINE_ESTABLISHED`。
+
+首次检查未发布版本 V0 且没有可信基线时，运行两次固定短请求，返回 `BASELINE_ESTABLISHED`。这只说明服务可推理且样本结果可重复。已发布版本缺少可信档案时返回 `INCONCLUSIVE`，不会自动自采新基线。明确发现错误参数、内核或 Token 时返回 `FAIL`。无法确认清理、版本或恢复权，或推理结果错误时，服务保持隔离。请保留现场并检查 `hr verify --last --full`，再按故障处理流程恢复。收到 `BUSY` 表示有其他管理操作占用服务。该命令面向单个托管 API、单级回滚、受支持的 L0/L1 及关联 L2。其他部署可能返回 `UNSUPPORTED`。
+
+自动化请同时检查退出码、`code` 和 `report.status`。主动验证返回 `PASS` 或 `BASELINE_ESTABLISHED` 时退出码为 0。后者不证明原生模型等价。查询返回 `LAST_REPORT` 时退出码为 0，仅表示成功读到报告。报告可能记录失败或隔离。`report.tested` 表示被测代码，`report.active` 表示验证结束时已确认的活动版本。`active_matches` 与 `tested_matches` 分别表示这两者是否仍对应当前服务。试跑恢复和失败恢复后，候选通常已经退出。写入中或隔离时匹配状态为 null。没有报告时返回 `NO_REPORT`，进程重启后不借用旧会话报告。
+
+显式带 `--config` 的原有离线命令仍路由到原模块。其余旧参数不会被静默解释为主动推理。
+
 ## 验证一次修改
 
 Diff 冻结输入，Resolver 提供改动目标与图依赖。Executor 负责关闭接入、排空、安装、重捕、提交或逆向恢复。Verifier 负责选择样本、核对每个参与者的执行证据和输出、确认清理及恢复结果。对无法确认的状态，Executor 隔离服务。
@@ -97,7 +126,7 @@ Diff 冻结输入，Resolver 提供改动目标与图依赖。Executor 负责关
 export ASCEND_HOTRELOAD_VERIFIER='{"accuracy":{"mode":"tolerant","atol":0.00001,"rtol":0.00001},"budget":{"seconds":180,"recovery_seconds":180,"requests":256,"tokens":65536}}'
 ```
 
-容差只用于支持该策略的数值验收。生成 Token 始终要求完全一致。浮点检查使用逐值 `abs(actual-reference) <= atol + rtol*abs(reference)`，拒绝非有限值。单独的 `hr verify` 从验收配置读取策略。
+容差只用于支持该策略的数值验收。生成 Token 始终要求完全一致。浮点检查使用逐值 `abs(actual-reference) <= atol + rtol*abs(reference)`，拒绝非有限值。独立的 LIGHT 命令沿用短样本的精确 Token 判定。
 
 缓存命中要求模型和采样配置、运行栈、实例、父版本、参与进程、图入口与代次、资源、调度设置、样本和副本数一致。每条凭据最多使用 32 次或 600 秒。一次已核实恢复会产生新的凭据。首次没有参考时先采集父版，候选输出永远不能作为自己的基线。发布时清空可复用缓存，保留独立的不可淘汰恢复点。拒绝并恢复时清空缓存。过期后重新采样若与已知父版输出冲突，则中止。
 
@@ -112,17 +141,17 @@ export ASCEND_HOTRELOAD_VERIFIER='{"accuracy":{"mode":"tolerant","atol":0.00001,
 ```bash
 CONFIG=/path/to/benchmarks/acceptance/a5.json
 OUT=/absolute/path/to/new-result
-hr verify --config "$CONFIG" --check
-hr verify --config "$CONFIG" --check-aisbench
+python -m vllm_ascend_hotreload.verifier.full.runner --config "$CONFIG" --check
+python -m vllm_ascend_hotreload.verifier.full.runner --config "$CONFIG" --check-aisbench
 # 仅在全新 FULL 试验服务中执行。图模式用 --mode graph
-hr verify --config "$CONFIG" --output "$OUT" --functions \
+python -m vllm_ascend_hotreload.verifier.full.runner --config "$CONFIG" --output "$OUT" --functions \
     --target dev --mode eager --workspace "$EDIT_ROOT"
 # 完成两个模式及各角色采集后运行
-hr verify --config "$CONFIG" --output "$OUT"
+python -m vllm_ascend_hotreload.verifier.full.runner --config "$CONFIG" --output "$OUT"
 ```
 
 AISBench 优先使用 `--executable` 或 `AIS_BENCH_BIN`，也可从 PATH、注册的控制台入口或受支持的安装位置查找，并通过帮助选项校验接口。安装在另一容器时，在能访问同一推理端点和结果目录的评测环境执行。没有可比结果时返回未完成。
 
-角色采集的具体调用见 [A5 串行驱动](../benchmarks/a5_full.py)。`--capture` 读取角色元数据并生成 `accuracy.json`，`--performance` 在评测环境执行，`--seal` 在推理容器验证测后状态。只有 `hr verify --config ... --output ...` 的离线汇总才会生成整版 `report.json` 和 `report.md`。单独的配置检查、对象采集或性能采集成功只代表对应步骤完成。
+角色采集的具体调用见 [A5 串行驱动](../benchmarks/a5_full.py)。`--capture` 读取角色元数据并生成 `accuracy.json`，`--performance` 在评测环境执行，`--seal` 在推理容器验证测后状态。只有 `python -m vllm_ascend_hotreload.verifier.full.runner --config ... --output ...` 的离线汇总才会生成整版 `report.json` 和 `report.md`。单独的配置检查、对象采集或性能采集成功只代表对应步骤完成。
 
 A5 样例的三个对照各需两种模式通过。每个角色每次完成 120 条测量请求，额外预热 4 条，共测 3 次。对 QPS 和输出 Token 吞吐的下降限制为 5%，TTFT 与 TPOT 增长限制为 10%，三项 P99 增长限制为 20%。主指标的对照漂移上限为 10%。阈值在配置中预先固定，按重复结果的中位数判定。任一稳定超限即失败，缺结果或基线漂移过大时需要重测。

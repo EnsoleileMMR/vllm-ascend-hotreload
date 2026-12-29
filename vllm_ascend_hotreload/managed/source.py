@@ -32,26 +32,26 @@ def _tree_hash(node):
     return _hash(ast.dump(node, include_attributes=False).encode())
 
 
+def _collect_functions(body, functions, owner=""):
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            _collect_functions(node.body, functions, owner + node.name + ".")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            key = owner + node.name
+            functions[key] = None if key in functions else copy.deepcopy(node)
+            # Preserve the entire signature, decorators, annotations, imports,
+            # class members and module-level code in the structural check.
+            if functions[key] is not None:
+                node.body = [ast.Pass()]
+
+
 def _read_functions(text):
     try:
         tree = ast.parse(text, filename="<working-tree>")
     except (SyntaxError, ValueError, RecursionError) as exc:
         raise Rejected("INVALID_SOURCE", f"cannot parse candidate at line {getattr(exc, 'lineno', '?')}") from exc
     functions = {}
-
-    def walk(body, owner=""):
-        for node in body:
-            if isinstance(node, ast.ClassDef):
-                walk(node.body, owner + node.name + ".")
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                key = owner + node.name
-                functions[key] = None if key in functions else copy.deepcopy(node)
-                # Preserve the entire signature, decorators, annotations, imports,
-                # class members and module-level code in the structural check.
-                if functions[key] is not None:
-                    node.body = [ast.Pass()]
-
-    walk(tree.body)
+    _collect_functions(tree.body, functions)
     return functions, _tree_hash(tree)
 
 
