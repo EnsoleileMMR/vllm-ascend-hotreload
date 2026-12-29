@@ -274,6 +274,52 @@ class Lifecycle(TestCase):
         self.assertIn({"reason": "CAPTURE_DEPENDENCY", "observed_in": "capture_model"},
                       self.lookup(worker)["diagnostics"])
 
+    def test_light_recapture_tracks_preparation_without_changing_retirement(self):
+        from contextlib import nullcontext
+        from tests.test_graph_runtime import Descriptor, manager
+        from vllm_ascend_hotreload.live.worker import Participant
+
+        class Program:
+            pass
+
+        worker = self.boot()
+        runner = worker.model_runner
+        self.assertEqual(self.lookup(worker)["process"]["level"], "L0")
+        runner.vllm_config = NS(compilation_config=NS(mode=NS(value=0)))
+        desc = Descriptor(4)
+        owner = runner.cudagraph_manager = manager(desc)
+        owner.graphs[desc] = Program()
+        owner.release_graphs = lambda: owner.graphs.clear()
+        probe = NS(capture_calls=0)
+
+        def rebuild():
+            # The helper first runs during recapture, before the recording stream.
+            registry(runner.helper)
+            owner._capture_stream(desc)
+            probe.capture_calls += 1
+            owner.graphs[desc] = Program()
+
+        runner.capture_model = rebuild
+        graphs = Participant(worker).graphs
+        graphs.fence = lambda: None
+        modules = {
+            "torch": NS(npu=NS(synchronize=lambda: None)),
+            "vllm.config": NS(set_current_vllm_config=nullcontext),
+            "vllm_ascend.worker.sentinel": NS(graph_recovery=NS(_renew_graph_pool=lambda r: None)),
+            "vllm_ascend.device_allocator.sleep_mem_optimized": NS(
+                AclGraphSleepWakeupManager=lambda *_: NS(sleep=lambda: None)),
+        }
+        with patch.dict(sys.modules, modules):
+            with graphs.recordings(probe, light=True) as hits:
+                graphs.recapture()
+            self.assertEqual(hits, dict.fromkeys(graphs.labels, 1))
+            self.assertFalse(graphs.retirement["full_gc"])
+            self.assertIn({"reason": "CAPTURE_DEPENDENCY", "observed_in": "capture_model"},
+                          self.lookup(worker)["diagnostics"])
+            graphs.recapture()
+            self.assertTrue(graphs.retirement["full_gc"])
+            self.assertTrue(graphs.snapshot()["ready"])
+
     def test_missing_boundary_and_lost_profiler_are_reported(self):
         worker = Worker(self.module.Runner())
         with lifecycle.observe(worker, "init_device"):
