@@ -54,6 +54,15 @@ h verify --check ranks --check resources --check cleanup
 B=$(h verify --baseline --input request.json | jq -er '.baseline_id')
 ```
 
+未打补丁的启动版本以及已撤销回到该版本的服务，可显式检查某个已登记的 Python 接收实例。将 `SITE` 设为实际路径，例如在对应的 Qwen4 模型上使用 `model.language_model.model.forward`。
+
+```bash
+h verify --source base --object "$SITE" --check python.binding
+h verify --source base --object "$SITE" --check python.execution --check output.tokens --input request.json
+```
+
+绑定结果为 `OBSERVED`，标注 `origin=LIVE_BASE` 和 `patch_installed=false`。可用同一进程、同一 Rank 的前后 identity 比对物理恢复，结合实际命中和输出另行判断效果。未登记的名称不会得到命中证明。此选择不能用于候选或已有补丁的运行版。
+
 下例由调用者选择。先准备新的 `D`、`P`，在 resolve 结果的 `objects` 选对象，`layout.ranks[].descriptors` 选图。每个 wave 按原样提交一次，不因未命中重试。选择 Rank 仅限制取证和报告，TP 推理仍由必要参与方协同执行。
 
 ```bash

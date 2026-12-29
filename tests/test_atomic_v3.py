@@ -710,3 +710,34 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         await slot._expired(handle)
         self.assertTrue(self.gate.open)
         self.assertIsNone(self.control._atomic.slot)
+
+    async def test_explicit_base_receiver_before_and_after_abort(self):
+        self.serve()
+        fields = dict(source="base", objects=["model.forward"])
+        binding = await self.call("collect", "OBSERVED", checks=["python.binding"], **fields)
+        self.assertEqual(binding["cost"]["requests"], 0)
+        self.assertEqual([r["result"] for r in binding["observations"]], ["OBSERVED"] * 2)
+        self.assertTrue(all(not r["patch_installed"] for r in binding["observations"]))
+        known = [r["identity"] for r in binding["observations"]]
+        before = await self.call("collect", "OBSERVED", checks=["python.execution"], inputs=self.inputs, **fields)
+        self.assertEqual([r["result"] for r in before["observations"]], ["HIT"] * 2)
+        await self.stage(2)
+        await self.call("abort", "ABORTED", tx_id=self.tx)
+        after = await self.call("collect", "OBSERVED", checks=["python.execution"], inputs=self.inputs, **fields)
+        self.assertEqual([r["identity"] for r in after["observations"]], known)
+        self.assertTrue(all(r["result"] == "HIT" and r["origin"] == "LIVE_BASE" for r in after["observations"]))
+        await self.publish(3)
+        await self.call("collect", "NOT_APPLICABLE", checks=["python.execution"], inputs=self.inputs, **fields)
+        await self.call("rollback.execute", "ROLLED_BACK")
+        back = await self.call("collect", "OBSERVED", checks=["python.execution"], inputs=self.inputs, **fields)
+        self.assertEqual([r["identity"] for r in back["observations"]], known)
+        self.assertTrue(self.gate.open)
+
+    async def test_base_scope_unknown_has_no_credit(self):
+        self.serve()
+        answer = await self.call("collect", "OBSERVED", source="base", objects=["model.missing"],
+                                 checks=["python.binding"])
+        self.assertFalse(answer["complete"])
+        self.assertEqual([r["result"] for r in answer["observations"]], ["NOT_INSTALLED"] * 2)
+        self.assertEqual(self.client.calls["generate"], 0)
+        self.assertTrue(self.gate.open)

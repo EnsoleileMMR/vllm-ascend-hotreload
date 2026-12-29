@@ -70,6 +70,8 @@ def _options(data, spec):
     if spec:
         types.add("numeric")
     options = dict(ranks=data.get("ranks"), numeric=spec, watch_retired="triton.retired" in checks, atomic=True)
+    if data.get("source") == "base":
+        options["base_observation"] = list(data["objects"])
     return dict(data, checks=sorted(types)), options, bool(types - {"resources"})
 
 
@@ -142,6 +144,9 @@ async def observe(c, op, data, *, slot=None):
         if data.get("reuse"):
             return await book.reuse(c, data)
         data = dict(data, checks=["output.tokens"] + (["output.logits"] if "positions" in data else []))
+    if data.get("source") == "base":
+        require(not slot and not c.code_stack and c.active_digest == "base",
+                "current subject is not the unpatched version", "NOT_APPLICABLE")
     require(all(r < c.tp for r in data.get("ranks", ())), "rank outside deployment")
     dynamic = "inputs" in data
     fenced = dynamic and not slot

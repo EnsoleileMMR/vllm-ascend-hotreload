@@ -129,9 +129,13 @@ def objects(checks, row, selected):
             kind = "triton" if name in spec["parameters"] else "python"
             common = dict(object=name, kind=kind, site=slot["site"], digest=slot["digest"],
                           identity=slot["identities"][name])
+            base = slot.get("origin") == "LIVE_BASE"
+            if base:
+                common.update(origin="LIVE_BASE", patch_installed=False)
             for check in sorted(checks):
                 if check == "binding" or check == kind + ".binding":
-                    yield dict(common, check=check, result="MATCH", declared=spec["parameters"].get(name))
+                    yield dict(common, check=check, result="OBSERVED" if base else "MATCH",
+                               declared=spec["parameters"].get(name))
                 elif check == "python.execution" and kind == "python":
                     count = proof.get("calls", {}).get(name)
                     yield dict(common, check=check, result=_hit(count), count=count, source="direct",

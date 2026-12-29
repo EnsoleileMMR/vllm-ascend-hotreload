@@ -125,7 +125,12 @@ def validate(op, data):
         require("objects" not in data or checks - {"resources", "cleanup", "ranks", "timing",
                 "output.tokens", "output.logits"}, "object check required")
         source = data.get("source", "capture" if op == "arm" else "direct")
-        require(source in ("capture", "direct"), "unsupported source")
+        require(source in ("capture", "direct", "base"), "unsupported source")
+        if source == "base":
+            require(op == "collect" and "tx_id" not in data and data.get("objects")
+                    and checks & {"python.execution", "python.binding", "binding"}
+                    and not checks & (KERNEL | {"triton.binding", "graph.capture"}),
+                    "base observations require explicit named Worker Python sites")
         if source == "capture":
             require(checks <= STATIC | {"triton.params", "triton.artifact"} and checks & (KERNEL | {"graph.capture"}),
                     "invalid capture selection")
@@ -134,7 +139,7 @@ def validate(op, data):
             require(source == "capture" and checks <= {"graph.capture", "triton.params", "triton.artifact"}
                     and data.keys() & {"plan_id", "tx_id", "point_id"} == {key}, "invalid arm target")
         elif op == "collect":
-            require((source == "direct" and bool(checks & DYNAMIC)) == ("inputs" in data),
+            require((source != "capture" and bool(checks & DYNAMIC)) == ("inputs" in data),
                     "dynamic checks need explicit inputs, static observations do not")
             require("baseline_id" not in data or checks & {"output.tokens", "output.logits"},
                     "comparison requires output")

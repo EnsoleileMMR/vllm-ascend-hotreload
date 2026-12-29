@@ -21,6 +21,9 @@ def _entries(owner, data):
         return [(owner.active, owner.plan)]
     if owner.tx or owner.stage != "clean" or owner.pending:
         raise RuntimeError("no stable view")
+    if data.get("atomic") and data.get("base_observation"):
+        from ..atomic.base import entries
+        return entries(owner, data["base_observation"])
     return programs(owner)
 
 
@@ -59,6 +62,9 @@ def inspect(owner, data):
         row["checkpoint_binding"] = guard.inspect(owner)
     if data.get("resources"):
         row["measurement"] = memory(owner, row)
+    if data.get("atomic") and data.get("base_observation"):
+        from ..atomic.base import describe as describe_base
+        return dict(row, active_slots=[describe_base(p) for p, _ in rows])
     return dict(row, active_slots=[describe(p, plan) for p, plan in rows])
 
 

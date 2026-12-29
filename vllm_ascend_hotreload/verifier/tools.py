@@ -138,8 +138,9 @@ def _payload(slot, role, resources=False):
     return params
 
 
-async def inventory(c, slot=None, *, resources=False):
-    return {role: await call(c, "status", _payload(slot, role, resources))
+async def inventory(c, slot=None, *, resources=False, base=None):
+    extra = {"atomic": True, "base_observation": base} if base else {}
+    return {role: await call(c, "status", dict(_payload(slot, role, resources), **extra))
             for role, call in _roles(c, slot).items()}
 
 
@@ -172,8 +173,9 @@ async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, ch
     spans = {"open_ns": 0, "close_ns": 0, "inventory_ns": 0, "inference_ns": 0}
     started = perf_counter_ns()
     resources = "resources" in checks
+    selection = (window_options or {}).get("base_observation")
     if not probe:
-        before = await inventory(c, slot, resources=resources and not batch)
+        before = await inventory(c, slot, resources=resources and not batch, base=selection)
         spans["inventory_ns"] = perf_counter_ns() - started
     try:
         if probe:
@@ -229,7 +231,7 @@ async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, ch
                         raise tx.Uncertain("invalid probe window or cleanup")
     if not probe:
         started = perf_counter_ns()
-        after = await inventory(c, slot, resources=resources) if batch else before
+        after = await inventory(c, slot, resources=resources, base=selection) if batch else before
         spans["inventory_ns"] += perf_counter_ns() - started
     check(c, after, doc, slot)
     if identity(before) != identity(after):
