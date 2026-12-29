@@ -929,3 +929,55 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         validate(op, dict(other, request_id="op"))
         with self.assertRaises(Invalid):
             validate(op, dict(other, request_id="op", dry_run=True))
+
+    async def test_cost_accounting_is_outside_plan_and_worker_decision(self):
+        self.serve()
+        self.no_verifier()
+        planned = await self.plan(1)
+        self.assertNotIn("cost", planned["plan"])
+        self.assertEqual(planned["plan_id"], (await self.plan(1))["plan_id"])
+        applied = await self.stage(None)
+        for reply in (planned, applied):
+            cost = reply["cost"]
+            self.assertGreaterEqual(cost["management_ns"], cost["freeze_ns"])
+            self.assertGreater(cost["freeze_ns"], 0)
+            self.assertGreater(cost["runtime_plan_ns"], 0)
+        self.assertNotIn("admission_closed_ns", applied["cost"])
+        published = await self.call("commit", "COMMITTED", tx_id=self.tx)
+        retired = await self.call("rollback.execute", "ROLLED_BACK")
+        for reply in (published, retired):
+            cost = reply["cost"]
+            self.assertGreater(cost["management_ns"], 0)
+            self.assertEqual(cost["admission_closed_ns"], reply["admission_closed_ns"])
+            self.assertEqual(cost["transaction_phases_ns"], reply["timings_ns"])
+            self.assertGreater(reply["timings_ns"]["drain"], 0)
+            self.assertIsNone(cost["triton_compile_ns"])
+            self.assertEqual(cost["rank_recapture_ns"], {})
+            self.assertEqual(cost["requests"], 0)
+            self.assertNotIn("cost", reply["transaction"])
+        self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_graph_cost_distinguishes_rank_spans_and_request_totals(self):
+        self.serve((1, 2))
+        applied = await self.stage()
+        before = applied["cost"]["rank_recapture_ns"]
+        self.assertEqual(set(before), {"rebuild"})
+        report = await self.call("collect", "OBSERVED", tx_id=self.tx, checks=["graph.replay", "output.tokens"],
+                                 inputs=self.inputs)
+        counts = report["cost"]
+        self.assertEqual([counts[k] for k in ("waves_submitted", "requests", "input_tokens",
+                                              "generated_tokens", "extra_requests")], [2, 3, 6, 6, 0])
+        self.assertGreater(counts["projection_ns"], 0)
+        prior = await self.call("last", "LAST_REPORT")
+        self.assertEqual(prior["cost"]["requests"], 0)
+        self.assertEqual(prior["report"]["evidence_id"], report["evidence_id"])
+        result = await self.call("abort", "ABORTED", tx_id=self.tx)
+        spans = result["cost"]["rank_recapture_ns"]
+        self.assertEqual(spans["rebuild"], before["rebuild"])
+        self.assertEqual(set(spans), {"rebuild", "abort"})
+        for phase, times in spans.items():
+            self.assertEqual(len(times), 2)
+            self.assertTrue(all(0 < ns <= result["timings_ns"][phase] for ns in times))
+        self.assertEqual(self.client.calls["generate"], 3)
+        self.assertEqual(result["cost"]["requests"], 0)
+        self.assertEqual(result["verification"]["inference_requests"], 3)

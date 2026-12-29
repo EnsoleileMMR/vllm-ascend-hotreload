@@ -1,5 +1,6 @@
 """Worktree to structural contract. Only the current and parent own source bytes."""
 from collections import OrderedDict
+from time import perf_counter_ns
 
 from ..managed import definition_plan
 from ..managed.planner import Plan, digest, Rejected
@@ -31,13 +32,21 @@ class Book:
         return None
 
 
+async def freeze(ctl, cost):
+    start = perf_counter_ns()
+    snapshot = await _freeze(ctl)
+    cost["freeze_ns"] = perf_counter_ns() - start
+    return snapshot
+
+
 async def diff(ctl, state, data):
     book = ctl.atomic
+    cost = dict(freeze_ns=0, requests=0, extra_requests=0)
     if "spec" in data:
         meta = {"spec": data["spec"]}
         changes = [{"spec_digest": digest(data["spec"])}]
     else:
-        snapshot = await _freeze(ctl)
+        snapshot = await freeze(ctl, cost)
         active = book.source(state)
         old = {v["path"]: v for v in (active or {}).get("source", {}).get("files", ())}
         new = {v["path"]: v for v in snapshot.report()["files"]}
@@ -45,10 +54,10 @@ async def diff(ctl, state, data):
                         target=new[p]["target"] if p in new else old[p]["base"])
                    for p in sorted(old.keys() | new.keys()) if old.get(p) != new.get(p)]
         if not changes:
-            return result("diff", "NO_CHANGE", changes=[])
+            return result("diff", "NO_CHANGE", changes=[], cost=cost)
         meta = {"snapshot": snapshot.id}
     key = book.pin(book.diffs, dict(instance=state["instance"], revision=state["revision"], **meta))
-    return result("diff", "DIFF_READY", diff_id=key, changes=changes, **meta)
+    return result("diff", "DIFF_READY", diff_id=key, changes=changes, cost=cost, **meta)
 
 
 def pinned(store, state, key):
@@ -59,15 +68,22 @@ def pinned(store, state, key):
     return item
 
 
-async def prepare(ctl, path, state, change, level, delivery, *, frozen=None, restoring=False):
+async def prepare(ctl, path, state, change, level, delivery, *, frozen=None, restoring=False, cost=None):
+    # Keep observations outside the signed, reproducible plan.
+    if cost is None:
+        cost = {}
+    cost.update(freeze_ns=0, source_targets_ns=0)
     prior = ctl.atomic.source(state)
     if "snapshot" in change:
         if frozen is None:
-            frozen = await _freeze(ctl)
+            frozen = await freeze(ctl, cost)
         require(frozen.id == change["snapshot"], "source changed after diff", "STALE_WORKSPACE")
 
         async def lookup(identity):
-            return await ctl.request(path, state, "source_targets", identity)
+            start = perf_counter_ns()
+            targets = await ctl.request(path, state, "source_targets", identity)
+            cost["source_targets_ns"] += perf_counter_ns() - start
+            return targets
 
         proposal = await definition_plan.resolve(ctl.workspace,
             {"worktree": str(ctl.workspace.root), "auto_resolve": True, "atomic": True},
@@ -83,7 +99,9 @@ async def prepare(ctl, path, state, change, level, delivery, *, frozen=None, res
                 ("definitions.", "engine.", "api.", "scheduler.", "sample.token_ranks", "sample.log_softmax")),
                 "use a complete Python/Triton worktree for definition changes", "UNSUPPORTED")
     require(not ctl.atomic.current or source and prior, "overlapping independent publication", "UNSUPPORTED")
+    start = perf_counter_ns()
     runtime = await ctl.request(path, state, "plan", spec)
+    cost["runtime_plan_ns"] = perf_counter_ns() - start
     require(runtime["code"] == "OK", runtime.get("reason", "planning refused"), runtime["code"])
     body = runtime["plan"]
     plan = Plan.inputs(state, spec, body, level, source=source)
@@ -106,7 +124,8 @@ async def resolve(ctl, path, state, data, transfer):
     book = ctl.atomic
     diff_id = data["diff_id"]
     change = pinned(book.diffs, state, diff_id)
-    plan, _ = await prepare(ctl, path, state, change, data.get("max_level", "L2"), transfer)
+    cost = dict(requests=0, extra_requests=0)
+    plan, _ = await prepare(ctl, path, state, change, data.get("max_level", "L2"), transfer, cost=cost)
     layout = await ctl.request(path, state, "v3.layout", {"recapture": plan["runtime"]["recapture"]})
     require(layout["code"] == "LAYOUT", "live layout unavailable", layout["code"])
     key = book.pin(book.plans, plan)
@@ -120,4 +139,4 @@ async def resolve(ctl, path, state, data, transfer):
     # not advertise V2-only probe or canary steps as actions in a V3 transaction.
     public = dict(plan, runtime=dict(plan["runtime"], actions=actions))
     return result("resolve", "PLANNED", plan_id=key, diff_id=diff_id, plan=public, layout=layout,
-                  levels=plan["runtime"]["levels"], objects=objects, actions=actions)
+                  levels=plan["runtime"]["levels"], objects=objects, actions=actions, cost=cost)

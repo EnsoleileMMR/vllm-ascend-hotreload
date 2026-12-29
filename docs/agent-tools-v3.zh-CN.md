@@ -191,7 +191,16 @@ asyncio.run(inspect_service())
 
 其它调用包括 `executor.apply(plan_id)`、`executor.commit(tx_id, dry_run=True)`、`executor.abort(tx_id)`、`verifier.arm(checks, plan_id=...)`、`verifier.collect(checks, tx_id=..., inputs=...)`、`verifier.baseline(inputs=...)`、`verifier.last()`、`rollback.preflight()`、`rollback.rollback(point_id=...)` 以及 `rollback.checkpoints.create/update/list/info/preflight/restore/startup_spec/release`。每个方法都是可独立调用的异步工具。无内置优化策略。
 
-## 6　故障与恢复
+## 6　耗时和请求计数
+
+V3 的时间字段以纳秒为单位。部分阶段重叠，不能相加作为总耗时。
+
+- `cost.management_ns` 覆盖控制端处理本次 diff、resolve、apply、commit、abort、rollback 或 restore 的时间。它包含相应的 `freeze_ns`、`source_targets_ns` 和 `runtime_plan_ns`，不含调用端启动、实例发现及外层回执读写。完整 Loop 应由调用端从开始准备变更到收到最终应答单独计时。
+- `cost.transaction_phases_ns` 与 `timings_ns` 给出本事务累计的排空、准备、安装、构图及决议等阶段。apply 与后续 commit/abort 会重复显示已发生的阶段。终态 `admission_closed_ns` 包含等待 Agent 选择下一步的时间。关闸中的 apply 不提前报告最终暂停时长。
+- `cost.rank_recapture_ns` 按阶段列出 Worker Rank 顺序的重捕时间，包含图退役与同步，已计入对应阶段。各 Rank 并行。Eager 没有重捕时返回空对象。不能独立分离的 Triton 编译时间以 `triton_compile_ns: null` 表示。
+- `cost.requests` 只计算本次工具主动提交的推理，`verification.inference_requests` 汇总本候选内的取证请求。取证另列实际输入与生成 Token 数、探针开关、请求和证据整理耗时。读取旧报告或复用样本不重复计入。各项均来自现有管理面操作，不为统计发起额外推理或设备同步。
+
+## 7　故障与恢复
 
 写操作可显式传 `--request-id`，不同操作使用不同 ID。跨命令可绑定 `--session` 和 `--expected-revision`。丢失应答先使用 `h status --request-id R` 和 `h status --tx T` 查询事实。相同请求 ID 的幂等回执是历史结果，不代表当前版本仍相同。遇到 `COMMIT_UNKNOWN`、`RECOVERY_REQUIRED`、`QUARANTINED` 或身份无法确认时，不盲目重试写入、反向切换或强制打开入口。保持隔离并核查控制端持久决议、实例身份和各 Rank 状态。
 

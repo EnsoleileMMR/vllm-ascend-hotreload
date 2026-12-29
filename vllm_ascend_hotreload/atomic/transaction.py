@@ -118,6 +118,7 @@ class Candidate:
         self.waited, self.timer = 0., None
         self.calls, self.windows, self.reports = 0, 0, []
         self.timings = {}
+        self.recapture_ns = {}
         self.decided, self.preparing = False, False
         self.captures = []
         self.candidate = None
@@ -180,9 +181,19 @@ class Candidate:
     async def phase(self, action):
         t = perf_counter_ns()
         try:
-            return await tx.ranks(self.c, action, self.options.copy())
+            rows = await tx.ranks(self.c, action, self.options.copy())
+            if any("recapture_ns" in r for r in rows):
+                self.recapture_ns[action] = [r.get("recapture_ns") for r in rows]
+            return rows
         finally:
             self.timings[action] = self.timings.get(action, 0) + perf_counter_ns() - t
+
+    def cost(self):
+        # One read of the existing RPC results. Parallel rank spans overlap,
+        # and the recapture span includes retirement and synchronization.
+        return dict(requests=0, extra_requests=0, transaction_phases_ns=self.timings.copy(),
+                    rank_recapture_ns=self.recapture_ns.copy(),
+                    triton_compile_ns=None)
 
     def check_current(self, groups):
         c = self.c
@@ -194,7 +205,9 @@ class Candidate:
     async def begin(self):
         c = self.c
         c._atomic_mode = True
+        t = perf_counter_ns()
         self.settings = await tx._drain(c)
+        self.timings["drain"] = perf_counter_ns() - t
         c._atomic.slot = self
         c.journal.record("begin", self.tx_id, spec=self.spec, undo=self.undo, epoch=c.epoch)
         try:
@@ -249,7 +262,7 @@ class Candidate:
             return await self.commit()
         self.renew()
         return result("apply", "CANDIDATE_INSTALLED", **self.view(), participants=self.built,
-                      cost={"requests": 0}, cleanup={"confirmed": True, "open_windows": 0})
+                      cost=self.cost(), cleanup={"confirmed": True, "open_windows": 0})
 
     async def ready(self):
         rows = await tx.ranks(self.c, "status")
@@ -336,7 +349,7 @@ class Candidate:
                       published=self.parent, resident=self.parent, gate_open=True,
                       cleanup={"confirmed": True}, integrity=self.integrity(after),
                       verification=self.verification(), timings_ns=self.timings,
-                      admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns, **verified)
+                      admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns, cost=self.cost(), **verified)
 
     def integrity(self, rows):
         return dict(participants=rows, managed_state_restored=True, restored=True, cleanup_confirmed=True,
@@ -362,7 +375,7 @@ class Candidate:
         return result(op, code, tx_id=self.tx_id, reason=reason, released=False, release_pending=True,
                       revision=epoch, gate_open=False, published=self.parent, resident=actual,
                       transaction=receipt, receipt_id=self.guard["receipt_id"], point=self.new_point,
-                      scratch=self.out.get("trial_buffers"),
+                      scratch=self.out.get("trial_buffers"), cost=self.cost(),
                       integrity=self.integrity(rows) if self.undo or not self.decided else None,
                       cleanup={"confirmed": True}, verification=self.verification(), timings_ns=self.timings)
 

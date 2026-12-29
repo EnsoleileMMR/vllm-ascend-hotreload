@@ -1,4 +1,6 @@
 """Rank-local V3 writes. The only entry to capture observation is an explicit arm ticket."""
+from time import perf_counter_ns
+
 from ..live.definitions import Definitions
 from ..live.sites import Binding
 from ..verifier.model import digest
@@ -15,7 +17,13 @@ def _bind(owner, patch):
         raise ValueError("use a complete managed Python/Triton worktree for atomic installation")
 
 
-def _record(owner, arm, reverting):
+def _recapture(graphs, elapsed):
+    start = perf_counter_ns()
+    graphs.recapture()
+    elapsed["recapture_ns"] = perf_counter_ns() - start
+
+
+def _record(owner, arm, reverting, elapsed):
     """Read boundary deltas only. A missing hit cannot alter graph construction."""
     from ..live.restored import Restored, requirements
     graphs, patch = owner.graphs, owner.pending or owner.before
@@ -26,7 +34,7 @@ def _record(owner, arm, reverting):
     if arm.get("objects"):
         names.intersection_update(arm["objects"])
     if not names:
-        graphs.recapture()
+        _recapture(graphs, elapsed)
         return {"window": arm["id"], "captures": {}, "result": "NOT_INSTALLED"}
     probe = Restored(patch, owner.plan, reverting=reverting)
     boundaries = []
@@ -49,7 +57,7 @@ def _record(owner, arm, reverting):
     try:
         probe.start(owner.active, only=names)
         with graphs._observe(True, observe):
-            graphs.recapture()
+            _recapture(graphs, elapsed)
     finally:
         probe.close()
     proof = probe.snapshot()
@@ -76,14 +84,15 @@ def _record(owner, arm, reverting):
 def rebuild(owner, data, *, reverting=False):
     graphs = owner.graphs
     arm = data.get("capture")
+    elapsed = data.get("_elapsed", {})
     owner.capture_hits, owner.recordings = 0, None
     graphs.members = {}
     graphs._atomic_rebuild = True
     graphs._light_retire = True
     try:
         if arm and (not arm.get("ranks") or owner.worker.rank in arm["ranks"]):
-            return _record(owner, arm, reverting)
-        graphs.recapture()
+            return _record(owner, arm, reverting, elapsed)
+        _recapture(graphs, elapsed)
     finally:
         graphs._atomic_rebuild = False
         graphs._light_retire = False
@@ -113,14 +122,19 @@ def transition(owner, action, data):
         if owner.stage != "installed":
             raise RuntimeError("transaction out of order")
         owner.stage = "building"
-        event = rebuild(owner, data, reverting=owner.pending is None) if owner.plan.recapture else None
+        elapsed = {}
+        event = rebuild(owner, dict(data, _elapsed=elapsed),
+                        reverting=owner.pending is None) if owner.plan.recapture else None
         owner.collected = True
         owner.stage = "built"
         row = owner.status()
+        row.update(elapsed)
         if event is not None:
             row["capture_event"] = dict(event, graph_id=digest(row["graph"]["entries"]),
                                         generation=row["graph"]["rebuilds"])
         return row
-    result = owner._switch(action, data)
+    elapsed = {}
+    result = owner._switch(action, dict(data, _elapsed=elapsed))
+    result.update(elapsed)
     owner._atomic_tx = None
     return result

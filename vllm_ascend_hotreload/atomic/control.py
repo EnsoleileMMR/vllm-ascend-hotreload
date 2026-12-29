@@ -1,6 +1,7 @@
 """Trusted local client boundary and durable V3 decision coordinator."""
 import asyncio
 import logging
+from time import perf_counter_ns
 from uuid import uuid4
 
 from ..managed.definition_plan import Delivery
@@ -180,9 +181,13 @@ async def dispatch(ctl, path, state, op, data):
         if op == "apply":
             plan = planning.pinned(book.plans, state, data["plan_id"])
             change = {"snapshot": plan["source"]["snapshot"]} if plan["source"] else {"spec": plan["spec"]}
-            fresh, snap = await planning.prepare(ctl, path, state, change, plan["max_level"], transfer)
+            cost = {}
+            fresh, snap = await planning.prepare(ctl, path, state, change, plan["max_level"], transfer, cost=cost)
             require(fresh == plan, "target changed after planning", "STALE_PLAN")
-            return await install(ctl, path, state, data, plan, snap)
+            answer = await install(ctl, path, state, data, plan, snap)
+            if "cost" in answer:
+                answer["cost"].update(cost)
+            return answer
         raise Invalid("unsupported tool", "UNSUPPORTED_PROTOCOL")
     finally:
         transfer.close()
@@ -192,11 +197,15 @@ async def guarded_baseline(ctl, path, state, data, plan):
     require(not data.get("reuse"), "mutable sample", "UNSUPPORTED_STATE")
     transfer = Delivery(ctl.workspace)
     try:
+        cost = {}
         fresh, _ = await planning.prepare(ctl, path, state, {"snapshot": plan["source"]["snapshot"]},
-                                          plan["max_level"], transfer)
+                                          plan["max_level"], transfer, cost=cost)
         require(fresh == plan, "target changed after planning", "STALE_PLAN")
-        return await ctl.request(path, state, "v3.baseline", dict(data, scratch={
+        answer = await ctl.request(path, state, "v3.baseline", dict(data, scratch={
             "spec": plan["spec"], "runtime": plan["runtime"]}))
+        if "cost" in answer:
+            answer["cost"].update(cost)
+        return answer
     finally:
         transfer.close()
 
@@ -243,7 +252,14 @@ async def handle(ctl, msg):
 
         async def invoke():
             try:
+                start = perf_counter_ns()
                 answer = await dispatch(ctl, path, state, op, data)
+                if "cost" in answer and op in ("diff", "resolve", "apply", "commit", "abort",
+                                                "rollback.execute", "checkpoint.restore"):
+                    cost = answer["cost"]
+                    cost["management_ns"] = perf_counter_ns() - start
+                    if "admission_closed_ns" in answer:
+                        cost["admission_closed_ns"] = answer["admission_closed_ns"]
                 code = answer.pop("code")
                 for key in ("action", "schema"):
                     answer.pop(key, None)

@@ -111,7 +111,7 @@ async def restore(ctl, path, state, data, key, doc, snapshot):
     try:
         try:
             plan, snap = await planning.prepare(ctl, path, state, {"snapshot": snapshot.id},
-                "L2", delivery, frozen=snapshot, restoring=True)
+                "L2", delivery, frozen=snapshot, restoring=True, cost=info["cost"])
         except (Invalid, Rejected) as exc:
             if exc.code in {"STALE_REVISION", "UNAVAILABLE", "QUARANTINED", "TX_BUSY", "STALE_INSTANCE"}:
                 raise
@@ -135,6 +135,7 @@ async def restore(ctl, path, state, data, key, doc, snapshot):
         if reply["code"] != "COMMITTED":
             return dict(reply, checkpoint_id=key)
         rows = reply["transaction"]["after"]
+        info["cost"].update(reply["cost"])
         return dict(reply, code="CHECKPOINT_RESTORED", running_content_id=doc["content_id"],
                     integrity=dict(managed_state_restored=True, graph_ready=all(r["graph_ready"] for r in rows),
                                    ranks_confirmed=[r["rank"] for r in rows], data="NOT_APPLICABLE",

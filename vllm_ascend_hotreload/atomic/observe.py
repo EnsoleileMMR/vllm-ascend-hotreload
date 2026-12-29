@@ -95,9 +95,12 @@ async def _measure(c, op, data, slot, book, settings):
     confirmed(subject == archive.version(c), "subject changed during observation")
     facts = stamp(after["worker"])
     captures = slot.captures if slot else c._atomic.captures
+    start = perf_counter_ns()
     rows = evidence.project(data, before, after, captures, output, ref, spans, driver, instrumented)
     missing = evidence.missing(rows)
+    spans["projection_ns"] = perf_counter_ns() - start
     measured = sum(len(w.prompts) for w in batch)
+    generated = sum(len(ids) for wave in output["ids"] for ids in wave) if output else 0
     tested = slot.candidate if slot else c.active_digest
     key = data.get("baseline_id")
     if op == "baseline":
@@ -116,7 +119,8 @@ async def _measure(c, op, data, slot, book, settings):
         token_digest=output["tokens"] if output and "output.tokens" in data["checks"] else None,
         input_digest=digest(data["inputs"]) if batch else None, terminations=driver.terminations,
         cleanup=dict(confirmed=True, open_windows=0, confirmed_ranks=[r["rank"] for r in facts]),
-        cost=dict(waves_submitted=len(batch), requests=measured, extra_requests=0, **spans))
+        cost=dict(waves_submitted=len(batch), requests=measured, extra_requests=0, generated_tokens=generated,
+                  input_tokens=sum(sum(map(len, w.prompts)) for w in batch), **spans))
     if data.get("detail"):
         report["raw"] = [{k: row[k] for k in ("rank", "pid", "epoch", "live_proofs", "local_spans",
                           "active_slots", "graph") if k in row} for row in after["worker"]]
