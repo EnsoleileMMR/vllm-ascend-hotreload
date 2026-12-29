@@ -28,17 +28,21 @@ def _check_decision(state, pending, reply, *, undo):
     target = pending["prior"] if recovered else pending["target"]
     point = reply["point"]
     if (reply["code"] != expected or d["code"] != expected or reply["release_pending"] is not True
+            or reply["released"] is not False or reply["resident"] != target
+            or reply["published"] != pending["prior"]
             or reply["gate_open"] is not False or d["instance"] != state["instance"]
             or d["expected_revision"] != state["revision"] or reply["revision"] != rev or d["revision"] != rev
             or d["tx_id"] != pending["tx_id"] or reply["tx_id"] != d["tx_id"]
             or d["plan_id"] != pending["plan_id"] or d["prior_version"] != pending["prior"]
             or d["version"] != target or d["point_digest"] != digest(point)
             or d["decision"] != ("restore" if recovered else "rollback" if undo else "commit")
-            or digest(d) != reply["receipt_id"] or not reply["cleanup"]["confirmed"]
+            or digest(d) != reply["receipt_id"] or reply["cleanup"]["confirmed"] is not True
             or len(start) != state["topology"]["tp"] or len(start) != len(end)):
         raise RuntimeError("inconsistent transaction decision")
     if not recovered and not undo:
         if (point["version"] != target or point["parent_id"] != pending["prior"]
+                or point["plan_id"] != pending["plan_id"] or point["revision"] != rev
+                or point["recapture"] is not pending["plan"]["runtime"]["recapture"]
                 or point["publication_id"] != pending["tx_id"] or point["participants"] != start
                 or point["spec"] != pending["plan"]["spec"]
                 or digest(point["runtime"]) != digest(pending["plan"]["runtime"])):
@@ -46,7 +50,9 @@ def _check_decision(state, pending, reply, *, undo):
     elif not recovered and point is not None:
         raise RuntimeError("reverse did not consume rollback point")
     if undo or recovered:
-        if not reply["integrity"]["managed_state_restored"] or reply["integrity"]["participants"] != end:
+        integrity = reply["integrity"]
+        if (integrity["managed_state_restored"] is not True or integrity["restored"] is not True
+                or integrity["cleanup_confirmed"] is not True or integrity["participants"] != end):
             raise RuntimeError("missing restoration acknowledgment")
     for i, (a, b) in enumerate(zip(start, end)):
         if (a["rank"] != i or a["role"] != "worker" or a["stage"] != "clean" or b["stage"] != "clean"
@@ -127,7 +133,8 @@ async def decide(ctl, path, state, op, data):
         raise RuntimeError("decision persistence mismatch")
     ack = await ctl.request(path, state, "v3.release", guard)
     if (ack["code"] != "RELEASED" or ack.get("gate_open") is not True or ack.get("release_pending") is not False
-            or any(ack.get(k) != v for k, v in guard.items()) or ack["published"] != reply["transaction"]["version"]):
+            or any(ack.get(k) != v for k, v in guard.items()) or ack["published"] != reply["transaction"]["version"]
+            or ack["resident"] != ack["published"]):
         raise RuntimeError("release unconfirmed")
     entry["release_pending"] = False
     ctl.records.save(rid, fp, entry)
@@ -210,6 +217,19 @@ async def guarded_baseline(ctl, path, state, data, plan):
         transfer.close()
 
 
+def _save_reply(book, rid, fp, reply):
+    # This is the caller's retry ledger. Its IN_PROGRESS entry has already
+    # been fsynced. The separate decision record remains mandatory before
+    # release. A late disk error here cannot change either the decision or
+    # an isolation result, and must never invite a second write.
+    try:
+        book.records.save(rid, fp, reply)
+    except OSError:
+        logging.getLogger(__name__).exception("V3 reply could not be persisted for %s", rid)
+        return dict(reply, receipt_durable=False, receipt_warning="REPLY_PERSISTENCE_UNCONFIRMED")
+    return reply
+
+
 async def handle(ctl, msg):
     op = msg["action"][3:]
     data = {k: v for k, v in msg.items() if k not in ("action", "owner", "session", "inferred_revision")}
@@ -280,8 +300,7 @@ async def handle(ctl, msg):
             acquired = True
             book.records.save(rid, fp, result(op, "IN_PROGRESS", **meta))
             reply = await invoke()
-            book.records.save(rid, fp, reply)
-            return reply
+            return _save_reply(book, rid, fp, reply)
     except (Exception, asyncio.CancelledError) as exc:
         if acquired and ctl.uncertain and op in ("commit", "rollback.execute", "checkpoint.restore"):
             fenced = None
@@ -291,9 +310,7 @@ async def handle(ctl, msg):
                 pass
             reply = result(op, "COMMIT_UNKNOWN", tx_id=ctl.uncertain, isolated=fenced,
                            gate_open=False if fenced else None, reason=type(exc).__name__, **meta)
-            if rid:
-                book.records.save(rid, fp, reply)
-            return reply
+            return _save_reply(book, rid, fp, reply)
         if not isinstance(exc, (Invalid, Rejected)):
             logging.getLogger(__name__).exception("V3 operation %s", op)
         return result(op, getattr(exc, "code", "UNAVAILABLE"), reason=str(exc)[:300], **meta)

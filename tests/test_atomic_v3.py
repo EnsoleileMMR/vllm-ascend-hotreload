@@ -1063,3 +1063,187 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         refreshed = await self.call("checkpoint.update", "CHECKPOINT_UPDATED", name="anchor", if_current=key)
         self.assertEqual(refreshed["origin"]["version"], current["published"])
         self.assertEqual(self.client.calls["generate"], 0)
+
+    async def test_inconsistent_undo_cleanup_does_not_release(self):
+        self.serve()
+        self.no_verifier()
+        await self.publish()
+        sent = self.svc.request
+        released = []
+
+        async def corrupt(path, state, action, body):
+            if action == "v3.release":
+                released.append(action)
+            reply = await sent(path, state, action, body)
+            if action == "v3.rollback.execute":
+                reply["integrity"]["cleanup_confirmed"] = False
+            return reply
+
+        with patch.object(self.svc, "request", corrupt):
+            result = await self.call("rollback.execute", "COMMIT_UNKNOWN", request_id="rollback-contradiction")
+        self.assertTrue(result["isolated"])
+        self.assertFalse(self.gate.open)
+        self.assertEqual(released, [])
+
+    async def test_wrong_resident_in_release_ack_isolates(self):
+        self.serve()
+        await self.stage()
+        sent = self.svc.request
+
+        async def corrupt(path, state, action, body):
+            reply = await sent(path, state, action, body)
+            if action == "v3.release":
+                reply["resident"] = "base"
+            return reply
+
+        with patch.object(self.svc, "request", corrupt):
+            result = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx, request_id="wrong-resident")
+        self.assertTrue(result["isolated"])
+        self.assertFalse(self.gate.open)
+        self.assertTrue((await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx,
+                                         request_id="wrong-resident"))["replayed"])
+
+    async def test_no_disk_for_decision_or_unknown_reply(self):
+        self.serve()
+        await self.stage()
+        persisted = self.svc.records.save
+        client_save = self.svc.atomic.records.save
+        writes = []
+
+        def lose_after_prepare(rid, fingerprint, entry):
+            if entry.get("release_pending"):
+                writes.append(entry["code"])
+                raise OSError(28, "decision disk full")
+            return persisted(rid, fingerprint, entry)
+
+        def lose_reply(rid, fingerprint, entry):
+            if entry["code"] == "COMMIT_UNKNOWN":
+                writes.append(entry["code"])
+                raise OSError(28, "receipt disk full")
+            return client_save(rid, fingerprint, entry)
+
+        with patch.object(self.svc.records, "save", lose_after_prepare), patch.object(
+                self.svc.atomic.records, "save", lose_reply):
+            result = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx, request_id="disk-full")
+        self.assertEqual(writes, ["COMMITTED", "COMMIT_UNKNOWN"])
+        self.assertFalse(result["receipt_durable"])
+        self.assertTrue(result["isolated"])
+        self.assertEqual(result["tx_id"], self.tx)
+        self.assertFalse(self.gate.open)
+        replay = await self.call("commit", "IN_PROGRESS", tx_id=self.tx, request_id="disk-full")
+        self.assertTrue(replay["replayed"])
+        self.assertFalse(self.gate.open)
+
+    async def test_reply_persistence_failure_cannot_undo_durable_commit(self):
+        self.serve()
+        self.no_verifier()
+        await self.stage()
+        client_save = self.svc.atomic.records.save
+
+        def no_final_receipt(rid, fingerprint, entry):
+            if entry["code"] == "COMMITTED":
+                raise OSError(28, "receipt disk full")
+            return client_save(rid, fingerprint, entry)
+
+        with patch.object(self.svc.atomic.records, "save", no_final_receipt):
+            result = await self.call("commit", "COMMITTED", tx_id=self.tx, request_id="known-decision")
+        self.assertFalse(result["receipt_durable"])
+        self.assertTrue(self.gate.open)
+        self.assertFalse(self.svc.records.get(self.tx)["result"]["release_pending"])
+        self.assertEqual(result["published"], self.control.active_digest)
+        replay = await self.call("commit", "IN_PROGRESS", tx_id=self.tx, request_id="known-decision")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.control.epoch, 1)
+        await self.call("rollback.execute", "ROLLED_BACK", point_id=result["rollback"]["point_id"])
+        self.assertTrue(self.gate.open)
+
+    async def test_lost_commit_release_ack_isolated_without_reverse(self):
+        self.serve()
+        await self.stage()
+        sent = self.svc.request
+        decisions = []
+
+        async def lost(path, state, action, body):
+            reply = await sent(path, state, action, body)
+            if action in ("v3.commit", "v3.rollback.execute", "v3.abort", "v3.release"):
+                decisions.append(action)
+            if action == "v3.release":
+                self.assertTrue(self.svc.records.get(self.tx)["result"]["release_pending"])
+                raise asyncio.IncompleteReadError(b"", 2)
+            return reply
+
+        with patch.object(self.svc, "request", lost):
+            result = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx, request_id="lost-release")
+            replay = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx, request_id="lost-release")
+        self.assertEqual(decisions, ["v3.commit", "v3.release"])
+        self.assertTrue(replay["replayed"])
+        self.assertFalse(self.gate.open)
+        self.assertTrue(result["isolated"])
+
+    async def test_budget_loss_on_one_rank_preserves_parent_without_new_graphs(self):
+        self.serve((1, 2))
+        self.no_verifier()
+        first = await self.publish()
+        key = first["rollback"]["point_id"]
+        rank = self.rows[1]
+        old = rank.graph_limit
+        with patch.object(rank, "graph_limit", 2):
+            check = await self.call("rollback.preflight", "RECOVERY_BLOCKED", point_id=key)
+            self.assertEqual(check["blockers"], ["GRAPH_BUDGET_RANK_1"])
+            await self.call("rollback.execute", "RECOVERY_BLOCKED", point_id=key)
+            self.assertTrue(self.gate.open)
+            self.assertEqual([r.graphs.rebuilds for r in self.rows], [1, 1])
+        with patch.object(rank, "rss_limit_kb", 1):
+            check = await self.call("rollback.execute", "RECOVERY_BLOCKED", point_id=key)
+            self.assertEqual(check["blockers"], ["RSS_LIMIT_RANK_1"])
+            self.assertEqual([r.graphs.rebuilds for r in self.rows], [1, 1])
+        self.assertEqual(rank.graph_limit, old)
+        self.assertEqual((await self.call("rollback.status", "RECOVERY_STATUS"))["point_id"], key)
+        await self.call("rollback.execute", "ROLLED_BACK", point_id=key)
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [2, 2])
+        self.assertTrue(self.gate.open)
+
+    async def test_last_graph_reserve_for_abort_cannot_be_published(self):
+        self.serve((1, 2))
+        self.no_verifier()
+        await self.stage()
+        with patch.object(self.rows[0], "graph_limit", 2):
+            row = await self.call("commit", "INSUFFICIENT_BUDGET", tx_id=self.tx)
+            self.assertIn("GRAPH_BUDGET_RANK_0", row["blockers"])
+            self.assertFalse(self.gate.open)
+            row = await self.call("abort", "ABORTED", tx_id=self.tx)
+            self.assertTrue(row["integrity"]["managed_state_restored"])
+        self.assertTrue(self.gate.open)
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [2, 2])
+        await self.call("rollback.execute", "NO_HISTORY")
+
+    async def test_held_decision_expiry_cannot_be_released_late(self):
+        self.serve()
+        await self.stage()
+        sent = self.svc.request
+
+        async def late(path, state, action, body):
+            if action == "v3.release":
+                held = self.control._waiting_release
+                self.assertFalse(self.gate.open)
+                held._lost()
+                self.assertTrue(self.control.quarantined)
+            return await sent(path, state, action, body)
+
+        with patch.object(self.svc, "request", late):
+            result = await self.call("commit", "COMMIT_UNKNOWN", tx_id=self.tx)
+        self.assertTrue(result["isolated"])
+        self.assertFalse(self.gate.open)
+
+    async def test_intent_must_be_durable_before_any_install(self):
+        self.serve()
+        self.no_verifier()
+        await self.plan(1)
+        with patch.object(self.svc.atomic.records, "save", side_effect=OSError(28, "no disk")):
+            await self.call("apply", "UNAVAILABLE", plan_id=self.plan_id, request_id="no-intent")
+        self.assertTrue(self.gate.open)
+        self.assertEqual(self.control.epoch, 0)
+        self.assertIsNone(self.control._atomic.slot)
+        self.assertIsNone(self.svc.atomic.pending)
+        self.assertIsNone(self.svc.atomic.records.get("no-intent"))
+        self.assertFalse(self.svc.uncertain)

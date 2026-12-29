@@ -204,6 +204,10 @@ V3 的时间字段以纳秒为单位。部分阶段重叠，不能相加作为�
 
 写操作可显式传 `--request-id`，不同操作使用不同 ID。跨命令可绑定 `--session` 和 `--expected-revision`。丢失应答先使用 `h status --request-id R` 和 `h status --tx T` 查询事实。相同请求 ID 的幂等回执是历史结果，不代表当前版本仍相同。遇到 `COMMIT_UNKNOWN`、`RECOVERY_REQUIRED`、`QUARANTINED` 或身份无法确认时，不盲目重试写入、反向切换或强制打开入口。保持隔离并核查控制端持久决议、实例身份和各 Rank 状态。
 
+控制端先持久化请求意图。提交和回退还需单独持久化事务决议，核对各 Rank 的版本、受管数据、恢复和清理结果后才允许恢复接单。决议不能落盘、证据冲突或放行应答不明时，返回 `COMMIT_UNKNOWN`，并尝试隔离。只有 `isolated=true` 表示已收到隔离确认。
+
+若最后写入客户端回执时磁盘报错，响应附带 `receipt_durable=false` 及 `receipt_warning=REPLY_PERSISTENCE_UNCONFIRMED`。此时保留已经确认的操作结果或隔离结果，按原请求 ID 查询可能仍为 `IN_PROGRESS`。保存原始响应，再用事务 ID 和当前版本核对，切勿用新请求 ID 重放写操作。
+
 CPU 核心回归可在 Linux 和仓库测试依赖环境执行。
 
 ```bash
