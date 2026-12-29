@@ -15,6 +15,8 @@ from tests import test_live_transaction as fixture
 from tests.test_restart_equivalence import git, NAME, PATH
 from tests.test_restart_reference import NATIVE, PROFILE
 from vllm_ascend_hotreload.live import sites
+# Import before the fixture patches sys.modules so mock targets survive test teardown.
+from vllm_ascend_hotreload.managed import evaluator, quick, workload
 from vllm_ascend_hotreload.managed import restart_reference as ref
 from vllm_ascend_hotreload.managed.controller import Controller
 from vllm_ascend_hotreload.managed.endpoint import ManagedEndpoint
@@ -262,7 +264,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ref.verified(damaged, kept["plan"], "apply"))
 
     async def test_trial_coverage_splits_real_signed_entry_counters(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         service = self.deploy("phases")
         self.file.write_bytes(EQUAL)
         msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo),
@@ -303,7 +304,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             self.aliases_are(3)
 
     async def test_diff_trial_binds_original_lines_and_retires_before_unwrapped_measurements(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         from vllm_ascend_hotreload.managed.planner import digest
         service = self.deploy("diff")
         # The empty line and comment disappear in the signed ast.unparse source.
@@ -364,7 +364,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         self.aliases_are(3)
 
     async def test_diff_successor_compares_with_active_parent_instead_of_launch_tree(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         service = self.deploy("successor")
         msg = dict(auto_resolve=True, worktree=str(self.repo))
         body = BEFORE.replace(b"return torch", b"x = 0\n        return torch")
@@ -392,7 +391,6 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         self.aliases_are(3)
 
     async def test_diff_trial_reconciles_each_region_against_the_installed_parent(self):
-        from vllm_ascend_hotreload.managed import evaluator, quick, workload
         service = self.deploy("regions")
         msg = dict(action="trial", auto_resolve=True, worktree=str(self.repo))
         parent = BEFORE.replace(
@@ -447,6 +445,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["code"], "INVALID_COVERAGE", str(result)[:500])
         self.assertEqual(service.transactions_started, 0)
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_trial_and_retained_successors_revert_to_their_real_parent(self):
         service = self.deploy("chain")
         msg = {"worktree": str(self.repo), "auto_resolve": True}
@@ -616,6 +615,7 @@ class LiveScheduler(Scheduler):
             self.assertTrue(all(fn.__func__.__code__ is old for fn, old in zip(self.aliases, saved)))
             self.assert_clean()
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_engine_and_workers_keep_and_revert_same_lineage(self):
         service, msg, prior, original, path, _ = self.scheduler_case()
         first = path.read_bytes()
@@ -690,7 +690,14 @@ class LiveScheduler(Scheduler):
         changed["restoration"]["workers"][1]["graph"]["replays"]["2"] = 0
         self.assertFalse(ref.verified(changed, trial["plan"], "trial"))
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="light")
+    async def test_light_target_only_refresh_replays_both_models(self):
+        await self._target_and_draft(light=True)
+
     async def test_target_only_refresh_replays_both_target_and_draft_on_each_worker(self):
+        await self._target_and_draft(light=False)
+
+    async def _target_and_draft(self, *, light):
         from types import SimpleNamespace as NS
 
         from vllm_ascend_hotreload.live.graph import Graphs
@@ -700,9 +707,9 @@ class LiveScheduler(Scheduler):
         def add_draft(rank):
             runner = rank.model_runner
             main = runner.cudagraph_manager
-            draft = NS(graphs=dict(main.graphs), needs_capture=lambda: True, _graphs_captured=True,
+            draft = NS(graphs={d: fixture.Program(p.output) for d, p in main.graphs.items()}, needs_capture=lambda: True, _graphs_captured=True,
                        _capture_stream=lambda desc: None)
-            draft.run_fullgraph = lambda desc: draft.graphs[desc]
+            draft.run_fullgraph = lambda desc: draft.graphs[desc].replay()
             runner.speculator = NS(model=fixture.Model(), cudagraph_manager=draft)
             graph = rank.participant.graphs = Graphs(runner)
             graph.prepare_recapture = graph.validate_hooks
@@ -716,7 +723,7 @@ class LiveScheduler(Scheduler):
                 for m, model in ((main, runner.model), (draft, runner.speculator.model)):
                     for d in m.graphs:
                         m._capture_stream(d)
-                        m.graphs[d] = model.forward()
+                        m.graphs[d] = fixture.Program(model.forward())
                 graph._finish_capture()
 
             rank.step = step
@@ -738,11 +745,20 @@ class LiveScheduler(Scheduler):
                 self.assertEqual(len(graph["replays"]), 4)
                 self.assertEqual(set(row["recordings"]), {
                     k for k, desc in graph["descriptors"].items() if desc["owner"] == "target"})
+        if light:
+            from vllm_ascend_hotreload.verifier import application
+            self.assertTrue(application.confirm(trial["evidence"], trial=True))
+            for row in trial["evidence"]["restoration"]["verification"]["execution"]["rows"]:
+                self.assertEqual(len(row["graphs"]), 4)
+                self.assertEqual(len(row["capture_graphs"]), 2)
         broken = deepcopy(trial["evidence"])
         graph = broken["workers"][0]["graph"]
         key = next(k for k, desc in graph["descriptors"].items() if desc["owner"] == "draft")
         graph["replays"].pop(key)
-        self.assertFalse(ref.verified(broken, trial["plan"], "trial"))
+        if light:
+            self.assertFalse(application.confirm(broken, trial=True))
+        else:
+            self.assertFalse(ref.verified(broken, trial["plan"], "trial"))
         undo = await service.handle({"action": "rollback", "request_id": "undo"})
         self.assertEqual(undo["code"], "ROLLED_BACK", str(undo)[:500])
         self.assert_clean()
@@ -769,7 +785,14 @@ class LiveScheduler(Scheduler):
             rank.participant.run = run
         return service
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="light")
+    async def test_light_cached_executor_proves_restored_launch(self):
+        await self._cached_executor(light=True)
+
     async def test_cached_executor_rebuilds_and_restores_under_graph_transaction(self):
+        await self._cached_executor(light=False)
+
+    async def _cached_executor(self, *, light):
         from tests.test_joint_revision import EXECUTOR, Kernel, Program
         self.stack.enter_context(patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True))
         startup = EXECUTOR.replace("+= 1", "+= 0").encode() + BEFORE.replace(
@@ -787,11 +810,18 @@ class LiveScheduler(Scheduler):
         trial = await service.handle({**msg, "action": "trial", "request_id": "direct"})
         self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:1200])
         self.assertEqual(trial["plan"]["source"]["executor_sites"], ["model.plan.forward"])
-        self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
-        for field in ("compiled_programs", "executor_specializations"):
-            bad = deepcopy(trial["evidence"])
-            bad["workers"][1]["active"]["stats"]["joint"].pop(field)
-            self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
+        if light:
+            from vllm_ascend_hotreload.verifier import application
+            self.assertTrue(application.confirm(trial["evidence"], trial=True))
+            for row in trial["evidence"]["restoration"]["verification"]["execution"]["rows"]:
+                self.assertTrue(any(e["capture"] and e["site"].endswith("@executor")
+                                    for e in row["proof"]["observations"]))
+        else:
+            self.assertTrue(ref.verified(trial["evidence"], trial["plan"], "trial"))
+            for field in ("compiled_programs", "executor_specializations"):
+                bad = deepcopy(trial["evidence"])
+                bad["workers"][1]["active"]["stats"]["joint"].pop(field)
+                self.assertFalse(ref.verified(bad, trial["plan"], "trial"))
         for h, parent in zip(holders, parents):
             self.assertIs(h._compiled_cache, parent)
         keep = await service.handle({"action": "apply", "trial_id": "direct", "request_id": "keep"})
@@ -809,6 +839,7 @@ class LiveScheduler(Scheduler):
         self.assert_clean()
 
     @unittest.skipUnless(sys.platform == "linux", "private native directory")
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_retained_graph_switches_between_jit_and_native_with_rank_evidence(self):
         from hashlib import sha256
         header = b"import triton\n@triton.jit\ndef launch(x):\n    x[0] += 0\n"
@@ -852,6 +883,7 @@ class LiveScheduler(Scheduler):
             self.assertEqual(result["code"], "ROLLED_BACK", str(result)[:900])
         self.assert_clean()
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_HISTORY="multi")
     async def test_retained_graph_successor_rebuilds_and_verifies_its_actual_parent(self):
         service = self.deploy("graphs-chain", shapes=(1, 2))
         msg = {"worktree": str(self.repo), "auto_resolve": True}

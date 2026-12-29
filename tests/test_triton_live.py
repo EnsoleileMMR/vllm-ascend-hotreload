@@ -272,6 +272,11 @@ class LiveTritonTest(TestCase):
             self.assertNotIn(site, live.active_variants())
             setattr(module, "_ranks_kernel", _Jit())
             self.assertEqual(live.active_variants()[site], ["tile4096", "tile2048"])
+            setattr(module, "_topk_log_softmax_kernel", _Jit())
+            self.assertEqual(live.active_variants()["sample.log_softmax"], [])
+        self.assertFalse(live.in_model("sample.log_softmax"))
+        with self.assertRaisesRegex(ValueError, "unapproved"):
+            live.prepare("sample.log_softmax", "workspace")
         self.assertFalse(live.in_model(site))
         self.assertTrue(live.in_model("gdn.fused_gating"))
         self.assertTrue(live.in_model("qwen4.hc_gate_mix"))

@@ -1,0 +1,143 @@
+{
+  "version": "ascend.light.stability/1",
+  "image": "83d5bc34bcc5a31794c1775474daf5853a1683ed86b2a74899e5debd476f2f22",
+  "model": "Qwen4-35B-A3B-FP8",
+  "tp": 2,
+  "seed": 17,
+  "temperature": 0,
+  "ignore_eos": true,
+  "prefix_cache": false,
+  "device_ids": [
+    2,
+    3
+  ],
+  "modes": [
+    "eager",
+    "graph"
+  ],
+  "actions": [
+    "try",
+    "publish"
+  ],
+  "iterations": 100,
+  "target": "model.language_model.model.forward",
+  "key_base": 71000000,
+  "shapes": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "graph_budget": 256,
+  "history": 1,
+  "history_policy": "single",
+  "executable_versions": 2,
+  "aisbench": {
+    "version": "3.1.20261013",
+    "interface": "VLLMCustomAPI",
+    "client": "DefaultPerfMetricCalculator",
+    "rounds": 2,
+    "warmups": 5,
+    "p95_min_samples": 100,
+    "repeat_moderate": 5,
+    "repeat_limit": 7,
+    "control_repeat_limit": 5,
+    "scenes": {
+      "A": [
+        128,
+        32,
+        1,
+        30
+      ],
+      "B": [
+        2048,
+        32,
+        4,
+        50
+      ],
+      "C": [
+        128,
+        128,
+        8,
+        50
+      ]
+    },
+    "prompt_tokens": [
+      6105,
+      5983,
+      2438,
+      13358
+    ],
+    "fault": {
+      "eager": [
+        "A"
+      ],
+      "graph": [
+        "A",
+        "C"
+      ]
+    },
+    "warmup_order": [
+      "A",
+      "B",
+      "C"
+    ],
+    "pre_and_post": [
+      "0",
+      "100"
+    ],
+    "off_only": true
+  },
+  "thresholds": {
+    "regression_percent": {
+      "qps": 3,
+      "token_s": 3,
+      "ttft_ms": 5,
+      "p95_ms": 5,
+      "tpot_ms": 3
+    },
+    "failure_rate": 0,
+    "exact_token_rate": 1,
+    "recovery_rate": 1,
+    "max_unreleased_graphs": 0,
+    "max_attached_probes": 0,
+    "max_extra_wrappers": 0,
+    "repeat_near_fraction": 0.25,
+    "repeat_spread_fraction": 0.5,
+    "max_worker_rss_mib": 5120,
+    "peak_worker_allocated_delta_mib": 1024,
+    "per_process_delta_mib": {
+      "rss": 512,
+      "pss": 512
+    },
+    "total_delta_mib": {
+      "rss": 1536,
+      "pss": 1536
+    },
+    "per_device_delta_mib": {
+      "allocated": 256,
+      "reserved": 1024,
+      "device_bytes": 2048
+    },
+    "fd_delta": 32,
+    "cache_delta_mib": 128,
+    "source_bytes": 2097152,
+    "code_bytes": 12582912,
+    "late_growth_mib": {
+      "rss": 64,
+      "pss": 64,
+      "allocated": 32,
+      "reserved": 128,
+      "device_bytes": 256,
+      "cache": 16
+    },
+    "extra_trials": 8
+  },
+  "http": {
+    "eager": 128,
+    "graph": 512,
+    "queued": 6
+  },
+  "policy_timestamp_utc": "2026-12-28",
+  "recording": "All retries and samples retained. Unstable comparisons cannot pass. Drift is never subtracted from a regression."
+}

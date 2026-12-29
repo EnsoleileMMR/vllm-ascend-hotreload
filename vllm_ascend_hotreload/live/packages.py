@@ -75,6 +75,10 @@ def build_family(plan, sites, *, standby=None, prior=None, roots=(), diff_covera
     mod = _module(grant)
     methods = getattr(mod, "__rsi_methods__", None)
     definitions = plan.site.startswith("definitions.")
+    if definitions:
+        # Signed definition modules provide factories, never an installed
+        # module-level replace(). Release its globals cycle and source pin.
+        vars(mod).pop("replace", None)
     if definitions and (methods is None or getattr(mod, "__rsi_snapshot__", None) != plan.site.split(".")[1]):
         raise ValueError("missing or incorrect signed snapshot")
     if methods is None:

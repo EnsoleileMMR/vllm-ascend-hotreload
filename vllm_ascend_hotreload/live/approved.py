@@ -251,7 +251,7 @@ def publish(*, store, key, profile, kind, site, file, abi=None):
     return _publish_payload(root, signer, profile, kind, site, data, abi)
 
 
-def _publish_payload(root, signer, profile, kind, site, data, abi):
+def _publish_payload(root, signer, profile, kind, site, data, abi, *, on_create=None):
     scope = _scope(profile, kind, site)
     if not data or len(data) > _LIMIT[kind]:
         raise ValueError("candidate payload outside allowed size")
@@ -265,6 +265,9 @@ def _publish_payload(root, signer, profile, kind, site, data, abi):
     except FileExistsError:
         if _read(path, len(raw)) != raw:
             raise ValueError("conflicting approval")
+    else:
+        if on_create is not None:
+            on_create(path, raw)
     _require_active(root, signer.public_key(), scope, digest)
     return digest
 

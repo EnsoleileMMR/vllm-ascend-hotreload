@@ -21,9 +21,9 @@ class Descriptor:
 
 
 def manager(*descs):
-    graphs = dict.fromkeys(descs)
+    graphs = {d: NS(replay=lambda: None) for d in descs}
     return NS(graphs=graphs, _graphs_captured=True, needs_capture=lambda: True,
-              run_fullgraph=lambda desc: graphs[desc], _capture_stream=lambda desc: desc)
+              run_fullgraph=lambda desc: graphs[desc].replay(), _capture_stream=lambda desc: desc)
 
 
 class Inventory(unittest.TestCase):
@@ -227,6 +227,20 @@ class Inventory(unittest.TestCase):
             self.assertEqual(m.run_fullgraph(replace(d, num_reqs=2)), 42)
         self.assertIs(m.run_fullgraph, original)
         self.assertFalse(g.snapshot()["ready"])
+
+    def test_dispatch_must_replay_its_own_program(self):
+        d = Descriptor(4)
+        other = replace(d, num_reqs=2)
+        for stale in (False, True):
+            m = manager(d, other)
+            original = m.graphs[other].replay
+            m.run_fullgraph = lambda desc: m.graphs[other].replay() if stale else 42
+            g = Graphs(NS(cudagraph_manager=m))
+            with g.replay_probe():
+                m.run_fullgraph(d)
+            self.assertFalse(g.snapshot()["ready"])
+            self.assertIs(m.graphs[other].replay, original)
+            self.assertNotIn(g.inventory.key("target", "full", d), g.replays)
 
     def test_two_breakable_dispatch_keys_with_the_same_descriptor(self):
         d = Descriptor(8, None)

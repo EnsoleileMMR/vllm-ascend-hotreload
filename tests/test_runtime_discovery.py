@@ -196,8 +196,19 @@ direct_register_custom_op(op_name="compute", op_func=run, fake_impl=fake, dispat
         host = discovery.process("api", self.identity, [])
         host["pid"] += 2
         self.assertFalse(definition_plan._foreign_dependency([host, row["process"]], "worker"))
+        successor = dict(self.identity, parent="published", before=self.edit.after,
+                         dispatch_base=self.edit.before)
+        self.assertFalse(source.matches(self.module.run, successor))
+        for role in ("api", "engine"):
+            registered = discovery.process(role, successor, [])
+            self.assertEqual(registered["dispatcher"], schema)
+            self.assertFalse(discovery.discover_definition(self.runner, successor)[0])
+            for corrupt in ({"dispatch_base": None}, {"dispatch_base": self.edit.after},
+                            {"file_hash": "changed"}, {"parent": None}):
+                self.assertNotIn("dispatcher", discovery.process(role, {**successor, **corrupt}, []))
         self.npu.memory_allocated = lambda i: i * 32
         self.assertFalse(discovery.process("api", self.identity, [])["no_device_tensors"])
+        self.assertFalse(discovery.process("api", successor, [])["no_device_tensors"])
 
         class Caller:
             def call(self):
@@ -205,6 +216,7 @@ direct_register_custom_op(op_name="compute", op_func=run, fake_impl=fake, dispat
 
         host = discovery.process("api", self.identity, [("client", Caller())])
         self.assertTrue(host["operator_user"])
+        self.assertTrue(discovery.process("api", successor, [("client", Caller())])["operator_user"])
         plan = classify("python", "definitions.test", "v", in_model=True, graphs=True,
                         compiled=True, dispatched=bool(target.dispatch))
         self.assertTrue(plan.recapture)

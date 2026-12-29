@@ -28,12 +28,12 @@ def write_padding_mask(mask, valid, total):
 ```bash
 hr reload --target exp --dry-run
 hr try --target exp --request-id mask-1
-# 检查 TRIAL_RESTORED、canary_match、coverage 和性能结论后再决定是否保留
+# 检查 TRIAL_RESTORED、canary_match、coverage 和恢复结论后再决定是否保留
 hr reload --target exp --trial mask-1
 hr rollback --target exp
 ```
 
-日常优化直接运行 `hr try` 即可。输出的 `apply` 和 `undo` 是绑定会话与版本的参数数组。加 `--benchmark 0` 只验证功能。加 `--full` 可取得[离线统计](RSI-COVERAGE.zh-CN.md)所需的完整回执。
+日常优化直接运行 `hr try` 即可。输出的 `apply` 和 `undo` 是绑定会话与版本的参数数组。默认只验证功能并复验恢复结果。加 `--benchmark 3` 开启性能测量。加 `--full` 可取得[离线统计](RSI-COVERAGE.zh-CN.md)所需的完整回执。
 
 ## 如何判断是否生效
 
@@ -120,13 +120,13 @@ hr rollback --target exp
 
 ## 在已保留的版本上继续调优
 
-保留上例中的 256 分块版本后，可把 `total + 255`、`// 256` 和 `BLOCK=256` 一起改为 `total + 511`、`// 512` 和 `BLOCK=512`。执行 `hr try`，工具将与当前生效的 256 版本对照并在试验结束时恢复到 256。若保留 512，第一次 `hr rollback` 回到 256，第二次回到启动版本。回滚只改变运行时，编辑区始终由开发者管理。
+保留上例中的 256 分块版本后，可把 `total + 255`、`// 256` 和 `BLOCK=256` 一起改为 `total + 511`、`// 512` 和 `BLOCK=512`。执行 `hr try`，工具将与当前生效的 256 版本对照并在试验结束时恢复到 256。发布 512 后执行 `hr rollback` 回到 256。此时恢复点已消耗，再次请求回滚将得到 `NO_HISTORY`。回滚只改变运行时，编辑区始终由开发者管理。
 
-每轮重新发现对象并核查前一版的代码身份。连续更新需覆盖上一轮的目标，并保持已有绑定和验证语义兼容。联合修改可在满足这些条件时增加目标。涉及重捕时还要保留前一版的捕图范围，并预留撤销所需的重建次数。若无法确认版本关系，先回滚到兼容层。最多保留 16 层，另受源码驻留预算限制。
+每轮重新发现对象并核查前一版的代码身份。连续更新需覆盖上一轮的目标，并保持已有绑定和验证语义兼容。联合修改可在满足这些条件时增加目标。涉及重捕时还要保留前一版的捕图范围，并预留撤销所需的重建次数。若无法确认版本关系，先检查当前回执及 `rollback_target`。默认只保留一个回退点。启动服务时显式设置 `ASCEND_HOTRELOAD_HISTORY=multi` 可启用原有多级策略，仍受 16 层上限、源码驻留和重建预算限制。
 
 反复验证相同版本时，未公开接单、没有执行额外负载且验证回滚成功的图外试跑可以复用独立的 `@triton.jit` 内核。每个 Worker 最多暂存 4 个，只保留单设备且最多 8 个特化的内核。包含 JIT 辅助函数依赖、环境或目标版本变化时重新准备。复用仍走 Triton 的参数特化和实际发射，在 `coverage.reused_jit` 中按 Worker 列出命中的内核。
 
-每轮默认用固定输入的 token 与 logits 摘要验证。允许改变输出时请遵循[独立启动对照](RESTART_EQUIVALENCE.zh-CN.md)，不要放宽校验来消除差异。
+托管服务默认对短请求核对 Token 和每个受影响对象的执行证据。允许改变输出时请遵循[独立启动对照](RESTART_EQUIVALENCE.zh-CN.md)，不要放宽校验来消除差异。
 
 两次图外对照均在 Qwen4-35B-A3B、TP2、启用 AOT 和 `FULL_DECODE_ONLY` 的服务上轮换 4 份分块改动，各执行 1,000 次 `hr try --benchmark 0`。每轮两卡各发射新内核 12 次，去除探针后复核并恢复。下表统计第 4 轮到第 1,000 轮的两卡 Worker 合计资源变化。两次实验分时执行，未测吞吐。
 

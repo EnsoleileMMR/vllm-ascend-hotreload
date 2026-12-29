@@ -149,9 +149,13 @@ def _stages(row, receipt, plan, source, engine):
         row["planned"] = False
     if not plan:
         return
-    expected = Plan.create({**plan, "revision": plan["base_revision"]}, plan["spec"], plan["runtime"],
-                           plan["max_level"], plan["source"], plan.get("logprob_ref"), plan.get("workload"))
-    if not plan["modify"] or expected.as_dict() != plan:
+    reproduced = Plan.inputs({**plan, "revision": plan["base_revision"]}, plan["spec"], plan["runtime"],
+                             plan["max_level"], plan["source"], plan.get("logprob_ref"), plan.get("workload"))
+    if "verification" in plan:
+        from vllm_ascend_hotreload.verifier.planning import contract
+        reproduced["verification"] = contract(reproduced, frozen=plan["verification"])
+    reproduced["plan_id"] = digest(reproduced)
+    if not plan["modify"] or reproduced != plan:
         raise ValueError("invalid plan or digest")
     row.update(discovered=True, planned=True)
     if row["tier"] == "static" or code not in ("TRIAL_RESTORED", "COMMITTED", "REJECTED"):
@@ -213,6 +217,12 @@ def _stages(row, receipt, plan, source, engine):
             row["accuracy"] = None
         elif row["restored"] is True:
             row["restored"] = None
+    if (plan.get("verification") or {}).get("mode") == "LIGHT":
+        from vllm_ascend_hotreload.verifier.application import confirm
+        checked = confirm(engine, trial=trial, contract=plan["verification"])
+        if not checked or source.get("scope") == "complete_worktree" and row.get("accuracy") is not True:
+            raise ValueError("invalid LIGHT evidence")
+        row.update(hit=True, restored=True if trial else None, short_tokens=True, accuracy=None)
     if "workload" in plan:
         from vllm_ascend_hotreload.managed.workload import confirmed
         repeats = len(engine["benchmark"]["before"]["samples"]) if "benchmark" in engine else 0

@@ -117,6 +117,24 @@ class Child(Parent):
             with self.assertRaises(restart.NeedsRebuild):
                 restart.analyze(snapshot(BASE, change))
 
+    def test_persistent_alias_and_out_writes_rejected_before_install(self):
+        for edit in ("a = self.weight.detach()\nb = a.view(-1)\nb.zero_()",
+                     "a = self.weight.data\na[0] = 1",
+                     "q = self.cache\nq.append(42)",
+                     "torch.add(x, x, out=self.buffer)",
+                     "self.weight.detach().copy_(x)",
+                     "torch.nn.init.zeros_(self.projection.weight)",
+                     "getattr(self, 'weight').copy_(x)",
+                     "next(self.parameters()).data.zero_()",
+                     "for name, value in self.named_parameters():\n    value.fill_(2)",
+                     "a, b = x, self.weight\nb.zero_()",
+                     "self.load_state_dict(params)"):
+            with self.subTest(edit=edit):
+                change = NEXT.replace("return x + 5", edit.replace("\n", "\n        ")+"\n        return x + 5")
+                with self.assertRaises(restart.NeedsRebuild) as exc:
+                    restart.analyze(snapshot(BASE, change))
+                self.assertEqual(exc.exception.report["blockers"][0]["code"], "PERSISTENT_WRITE")
+
     def test_cli_requires_complete_scan(self):
         command = ["--target", "dev", "plan", "--worktree", ".", "--restart-equivalent"]
         msg = {"action": "plan", **cli.message(cli.parse(command))}
