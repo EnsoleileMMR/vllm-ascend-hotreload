@@ -28,6 +28,32 @@
 
 日常操作可以用 `hr reload --dry-run` 查看计划。已有适配的单个 Triton 定义可以走签名 JIT 路径。自动模式还会分析[跨文件 Python 与多核联合修改](JOINT.zh-CN.md)。下文的显式 `--restart-equivalent` 保留原有的严格检查。
 
+### Worker 初始化和捕图依据
+
+L0 只改变函数后续的执行。假设 Worker 初始化时调用 `scale(3)` 得到 4 并保存，请求阶段也调用它。如果把 `return x + 1` 改成 `return x + 3`，后续请求会得到 6，先前保存的值仍是 4。独立启动新版时两个值都是 6。即使函数本身没有写任何持久字段，调用方仍可能保留了它的旧结果。
+
+捕图也有类似的依赖。以 vLLM 的 [图管理器](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/worker/gpu/cudagraph_utils.py#L494-L531) 为例，先通过回调准备输入，再录制设备图。[准备输入](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/worker/gpu/cudagraph_utils.py#L920-L938) 会调用 [`BlockTables.get_dummy_slot_mappings`](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/worker/gpu/block_table.py#L280-L289) 取得缓冲区视图。替换返回视图的 Python 函数不会改变旧图已经使用的地址。仅仅知道这个函数也能从 `execute_model` 调用，无法证明只换 Python 代码就足够。
+
+托管的整树 Python 更新在每个 Worker 上[记录实际调用](../vllm_ascend_hotreload/live/lifecycle.py)。规划和执行前的签名复核都要检查这些记录。用 `hr reload --dry-run --full` 查看 `source.blockers[].diagnostics` 及各进程的 `observed_lifecycle`。
+
+| 观察结果 | 对本次修改的处理 |
+|---|---|
+| 初始化时执行过目标函数 | 报告 `INITIALIZER_DEPENDENCY`，已有对象可能保存了旧结果 |
+| 有活动图，捕图期间执行过目标函数，但原有分析没有确认可走图更新路径 | 报告 `CAPTURE_DEPENDENCY`。准备输入可能发生在设备录制之前，不能承诺 L2 的逐图录制校验会通过 |
+| 已确认属于模型前向或图内调度，且没有初始化等阻断项 | 继续原有编译检查和 L2 验证。每张需要重捕的图仍须有录制证据 |
+| 缺少必需的启动记录、没有可用的监测槽位、记录超出上限或观察中断 | 对有现场目标的修改报告 `LIFECYCLE_EVIDENCE_INCOMPLETE`。先核查启动方式和其他监测工具，再用独立实例验证 |
+| 未观察到目标函数 | 保留原有的源码、引用、所有权、编译和图检查，不能单凭未命中授权 L0 |
+
+上述阻断项会保留整份修改，单 Worker 通常返回 `COLD_START_REQUIRED`。不同 Rank 的可更新目标不一致时会拒绝整组计划。可以在独立服务中使用 `--boot-worktree` 验证。框架不会自动重启、清空状态或跳过其中一个修改。
+
+**覆盖范围。** 只在托管 Worker 的构造函数（`worker_constructor`）、`init_device`、`load_model`、`get_kv_cache_spec`、`initialize_from_config` 和编译预热窗口，以及框架发起的重捕中临时记录 Python 调用。编译预热窗口只纳入捕图入口及其下游调用，普通预热不会自动变成图依赖。按模块与限定名保留每阶段首次命中的入口，重捕追加记录。每个 Worker 的初始化和捕图各最多记录 16,384 个不同符号，不保存调用参数、张量、栈帧或返回值，正常请求没有常驻探针。
+
+**接入时机。** 新进程可能在 [`init_worker` 已经执行之后](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/worker/worker_base.py#L323-L405)才加载插件。插件在该模块解析具体 Worker 类时包装其 `__init__`，覆盖调用父类构造函数之前和之后的初始化。类对象、扩展类和其他模块使用的解析函数保持不变。若执行器绕过此入口，缺失的构造记录会阻止现场目标的热更。
+
+**线程和版本。** CPython 3.12 及以上使用 [`sys.monitoring`](https://docs.python.org/3.12/library/sys.monitoring.html) 的空闲槽位 3 或 4，观察同一解释器中各线程的调用，包括预先创建的线程池。窗口内并发的无关调用也可能被保守计入。窗口结束时关闭事件、解除回调并释放槽位。Python 3.10 和 3.11 使用 [`sys.setprofile`](https://docs.python.org/3.11/library/sys.html#sys.setprofile)，只覆盖发起线程，已有 profiler 时保留原工具并报告记录不完整。Python 3.10 只能按模块与短名保守匹配。
+
+**判断边界。** 命中只证明执行过，纯计算、已丢弃的结果和同一方法的其他实例也可能被保守拦截。记录不覆盖接入之前的模块导入、类定义和 `__new__`、跨进程或窗口结束后的异步工作、纯原生调用和未执行的新分支。它也不负责撤销试跑期间写入的状态，或确认 Agent 的请求执行了某一行。启动和重捕需要额外 CPU 时间，常规精度、命中和恢复检查保持不变。
+
 ## 给 Agent 的操作流程
 
 以下示例使用 Bash 和 jq。准备好 `MODEL` 和原生参数数组 `NATIVE_ARGS`。两个服务需要独立的设备资源，也可以在同一批设备上先完成冷启动采样、结束该实验服务，再启动 V1。两次启动使用同一检查点和并行配置。使用不同设备时由调用者在各自终端设置设备可见性。

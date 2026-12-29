@@ -14,7 +14,7 @@ from unittest.mock import patch
 from tests import test_live_transaction as fixture
 from tests.test_restart_equivalence import git, NAME, PATH
 from tests.test_restart_reference import NATIVE, PROFILE
-from vllm_ascend_hotreload.live import sites
+from vllm_ascend_hotreload.live import lifecycle, sites
 # Import before the fixture patches sys.modules so mock targets survive test teardown.
 from vllm_ascend_hotreload.managed import evaluator, quick, workload
 from vllm_ascend_hotreload.managed import restart_reference as ref
@@ -80,10 +80,18 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             self.modules.append(module)
-            runner = rank.model_runner
-            runner.model = module.Model()
-            runner.get_model = lambda r=runner: r.model
-            rank.participant.sites = sites.discover(runner)
+            # The CPU fixture bypasses vLLM's WorkerWrapperBase.
+            with lifecycle.observe(rank, "worker_constructor"):
+                runner = rank.model_runner
+            with lifecycle.observe(rank, "init_device"):
+                runner.get_model = lambda r=runner: r.model
+            with lifecycle.observe(rank, "load_model"):
+                runner.model = module.Model()
+            with lifecycle.observe(rank, "initialize_from_config"):
+                rank.participant.sites = sites.discover(runner)
+            if shapes:
+                with lifecycle.observe(rank, "capture_model"):
+                    runner.model.forward()
             self.aliases.append(runner.model.forward)
         endpoint = ManagedEndpoint()
         endpoint.control = self.control
@@ -670,6 +678,27 @@ class LiveScheduler(Scheduler):
         self.assertIn(apply["code"], {"STALE_PLAN", "COLD_START_REQUIRED"})
         self.assertIs(prior.__func__.__code__, original)
         self.assertEqual(self.client.calls["install"], 0)
+        self.assert_clean()
+
+    async def test_one_rank_consuming_the_target_during_load_blocks_the_whole_plan(self):
+        self.file.write_bytes(EQUAL)
+        service = self.deploy("load", shapes=(1,))
+        preview = await service.handle(self.msg)
+        self.assertEqual(preview["code"], "PLANNED", str(preview)[:500])
+        reason = {"reason": "INITIALIZER_DEPENDENCY", "observed_in": "load_model"}
+        with lifecycle.observe(self.client.workers[0], "load_model"):
+            self.aliases[0]()
+        mixed = await service.handle(self.msg)
+        self.assertEqual(mixed["code"], "OWNER_MISMATCH", str(mixed)[:500])
+        first, = [p for p in mixed["processes"] if p["role"] == "worker" and p["rank"] == 0]
+        self.assertIn(reason, first["diagnostics"])
+        with lifecycle.observe(self.client.workers[1], "load_model"):
+            self.aliases[1]()
+        both = await service.handle(self.msg)
+        self.assertEqual(both["code"], "COLD_START_REQUIRED", str(both)[:500])
+        self.assertIn(reason, both["source"]["blockers"][0]["diagnostics"])
+        self.assertEqual(self.client.calls["install"], 0)
+        self.aliases_are(3)
         self.assert_clean()
 
     async def test_graphs_capture_once_each_way_and_leave_no_probe(self):
