@@ -98,6 +98,9 @@ class Run:
         self.point = None
         self.detail = self.out["light"] = {"model": self.model, "layout": self.layout, "replicas": self.dp,
                                             "cache": [], "waves": [], "supplementary": 0}
+        if self.data.get("verify_inventory"):
+            from .archive import settings_id
+            self.detail["settings_id"] = settings_id(settings)
 
     def _name(self, parent, wave):
         return digest([VERSION, self.model, self.layout, parent, self.owner, self.dp, wave.key])
@@ -134,7 +137,8 @@ class Run:
                 if deadline <= time.monotonic():
                     raise tx.Refused("LIGHT inference deadline exceeded")
                 values = await asyncio.wait_for(tx._batch(
-                    self.c, [list(p) for p in wave.prompts], wave.count, light=True, scores=wave.scores),
+                    self.c, [list(p) for p in wave.prompts], wave.count, light=True, scores=wave.scores,
+                    **({"seed": wave.seed} if wave.seed is not None else {})),
                     timeout=deadline-time.monotonic())
                 if len(values) != self.dp * len(wave.prompts):
                     raise tx.Refused("incomplete replica result")
@@ -229,6 +233,10 @@ class Run:
             self.abort_id = recovery.freeze(prepared, self.groups)
         except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
             raise tx.Refused("cannot pin restoration targets", outcome="NOT_APPLIED") from exc
+        if self.data.get("verify_inventory"):
+            # Consensus was checked during prepare. Keep the tested digest
+            # even when the later recovery proof describes only the parent.
+            self.detail["tested_digest"] = next(iter(prepared.values()))[0]["digest"]
         self.detail["parent_id"] = self.point.recovery_id if self.undo else self.abort_id
 
     def _match(self, values):
@@ -264,6 +272,16 @@ class Run:
         self.out["timings"]["verify"] = time.perf_counter() - tick
         self.out["validation"].update(matches_baseline=True, matches_target=None)
         final = await phase("collect")
+        report, proof = self.proof(plans, digest_id, built, final, check)
+        recheck = any(row["recheck"] for rows in final.values() for row in rows)
+        if recheck:
+            again = await self.infer(self.waves, "unwrapped")
+            self._match(again)
+            self.out["unwrapped"] = sample(self.waves, again)
+        self.finish(digest_id, report, proof, recheck)
+
+    def proof(self, plans, digest_id, built, final, check):
+        """Validate observed runtime facts at a publication barrier, without running requests."""
         started = tx_metrics.clock()
         _validate_windows(built, final, self.data)
         for worker in final.get("worker", ()):
@@ -290,11 +308,9 @@ class Run:
             proof = package(session.plan, evidence, None, clean=True, kind="candidate")
             tx._require(proof["status"] == PASS, "candidate verification: " + str(proof["first_failure"]), outcome="NOT_HIT")
         self.out["judge_ns"] = tx_metrics.clock() - started
-        recheck = any(row["recheck"] for rows in final.values() for row in rows)
-        if recheck:
-            again = await self.infer(self.waves, "unwrapped")
-            self._match(again)
-            self.out["unwrapped"] = sample(self.waves, again)
+        return report, proof
+
+    def finish(self, digest_id, report, proof, recheck):
         self.detail["cleanup"] = "rechecked" if recheck else "identity_verified"
         self.detail["recipes"] = [asdict(w) for w in self.waves]
         report.update(execution=proof, accuracy={"expected": self.out["before"], "actual": self.out["after"]},
@@ -347,10 +363,21 @@ class Run:
                     "graph", "resources", "probe_active", "verification_tx", "observation_tx", "synced", "recheck")
             if plans.get("worker", {}).get("decode_layers"):
                 keys += ("capture_hits", "recordings", "member_recordings")
+            if self.data.get("verify_inventory"):
+                keys += ("active_slots", "recordings", "member_recordings", "capture_hits")
             self.out["recovered_participants"] = {
                 role: [{k: r[k] for k in keys if k in r} for r in group] for role, group in clean.items()}
             if not application.confirm_recovery(self.out):
                 raise tx.Uncertain("partial recovery or wrong parent parameters")
+            if self.data.get("verify_inventory") and set(clean) == {"engine"}:
+                # An EngineCore-only abort contains no worker acknowledgements.
+                # Take the matching read on this failure path only.
+                workers = await tx.ranks(self.c, "status")
+                tx._healthy(self.c, workers)
+                if any(application._graph(a) != application._graph(b)
+                       for a, b in zip(self.initial["worker"], workers)):
+                    raise tx.Uncertain("worker graph changed during scheduler recovery")
+                self.out["workers"] = workers
 
     def committed(self, groups):
         if not self.undo:

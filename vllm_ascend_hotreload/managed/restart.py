@@ -275,6 +275,16 @@ def call_paths(edges, roots):
     return paths
 
 
+def _alias_bindings(dest, expr, origin, bindings, root):
+    if isinstance(dest, ast.Name):
+        bindings.append((dest.id, root(expr)[0], origin))
+    elif isinstance(dest, (ast.Tuple, ast.List)):
+        values = (expr.elts if isinstance(expr, (ast.Tuple, ast.List)) and len(expr.elts) == len(dest.elts)
+                  else [expr] * len(dest.elts))
+        for item, value in zip(dest.elts, values):
+            _alias_bindings(item, value, origin, bindings, root)
+
+
 def _borrowed_writes(node):
     """Conservative check for newly introduced writes through local storage aliases.
 
@@ -309,22 +319,13 @@ def _borrowed_writes(node):
 
     bindings, writes = [], []
 
-    def bind(dest, expr, origin):
-        if isinstance(dest, ast.Name):
-            bindings.append((dest.id, root(expr)[0], origin))
-        elif isinstance(dest, (ast.Tuple, ast.List)):
-            values = (expr.elts if isinstance(expr, (ast.Tuple, ast.List)) and len(expr.elts) == len(dest.elts)
-                      else [expr] * len(dest.elts))
-            for item, value in zip(dest.elts, values):
-                bind(item, value, origin)
-
     for part in ast.walk(node):
         if isinstance(part, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             targets = part.targets if isinstance(part, ast.Assign) else (part.target,)
             for dest in targets:
-                bind(dest, part.value, ast.dump(part))
+                _alias_bindings(dest, part.value, ast.dump(part), bindings, root)
         if isinstance(part, (ast.For, ast.comprehension)):
-            bind(part.target, part.iter, ast.dump(part.iter))
+            _alias_bindings(part.target, part.iter, ast.dump(part.iter), bindings, root)
         if isinstance(part, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
             for target in ast.walk(part):
                 if isinstance(target, ast.Subscript) and isinstance(target.ctx, (ast.Store, ast.Del)):

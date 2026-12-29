@@ -213,7 +213,7 @@ def _answer(result, count):
 
 
 @tx_metrics.event("wave")
-async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=False):
+async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=False, seed=None):
     """Queue an entire wave under KEEP, then release it together.
 
     Concurrent generate calls alone race against the scheduler: a nominal
@@ -222,7 +222,8 @@ async def _batch(c, prompts, count, *, prompt_scores=False, light=False, scores=
     from vllm import SamplingParams
     def params():
         if light:
-            return SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=1 if scores else None)
+            return SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=1 if scores else None,
+                                  **({"seed": seed} if seed is not None else {}))
         if prompt_scores:
             return SamplingParams(temperature=0, max_tokens=1, ignore_eos=True, prompt_logprobs=1)
         return SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=3)
@@ -622,6 +623,13 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
             if entry is None:
                 raise Uncertain("the active publication receipt was lost")
             published_receipt = prior = entry[2]
+            if "published_step" in out:
+                index = out["published_step"]
+                steps = prior.get("steps", ())
+                if (index >= len(steps) or steps[index].get("index") != index
+                        or steps[index].get("request_id") != target):
+                    raise Uncertain("missing published step for batch rollback")
+                published_receipt = prior = steps[index]
         if prior is not None and (prior.get("verification", {}).get("mode") == "LIGHT") != pinned:
             raise Uncertain("unavailable LIGHT rollback point")
         if pinned and prior is not None and prior["light"]["reference_id"] != c.light_points[key]:
@@ -633,10 +641,16 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
         and mode(requested=bool(approval or getattr(c, "restart_target", None)
                                 or getattr(c, "pair_probe", None) or work or "logprob" in out)) == "LIGHT")
     data["light"] = use_light
+    candidate = getattr(c, "_candidate", None)
+    if candidate is not None and (not use_light or undo or candidate.tx_id != out["request_id"]):
+        raise Refused("candidate requires an isolated LIGHT install")
+    if use_light and hasattr(c, "light_archive"):
+        data["verify_inventory"] = True
     numeric = None
     if use_light:
         try:
-            run = light.Run(c, data, out, old, initial, settings or await sched(c), owner)
+            runner = light.Run if candidate is None else candidate.run_type
+            run = runner(c, data, out, old, initial, settings or await sched(c), owner)
             parent = program.code_stack[-2] if len(program.code_stack) > 1 else "base"
             await run.begin(parent, immediate)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
@@ -904,6 +918,8 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
                      **({"verification": "LIGHT", "recovery_point": run.point.record(),
                          "proof_id": out["verification"]["proof_id"]} if use_light else
                         {"output": got["output"], "logits": got["logits"]}))
+    if candidate is not None:
+        candidate.decision = "commit"
     if definitions and not undo and c.history and getattr(c, "history_policy", None) == "single":
         data["retire_after_commit"] = True
     result = await phase("commit")
@@ -1168,7 +1184,7 @@ async def _transition(c, spec, undo, reject_rank, out, settings, *, immediate=No
     progress.mark(c, "inspect", phase="restore" if undo else "candidate")
     if spec["kind"] == "batch":
         from . import batch
-        await batch.change(c, spec, undo, out)
+        await batch.change(c, spec, undo, out, immediate=immediate)
     elif spec["kind"] == "scheduler":
         if quota_control.FIELD in spec["limits"]:
             await quota_control.change(c, spec, undo, settings, out)
@@ -1190,11 +1206,12 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         raise Refused("BUSY: service has outstanding requests")
     from .definition_history import protect
     protect(c)
-    if not undo and spec["kind"] in ("python", "triton"):
+    if not undo and (spec["kind"] in ("python", "triton") or spec["kind"] == "batch"
+                     and any(entry["kind"] in ("python", "triton") for entry in spec["changes"])):
         from ..verifier import workloads
         from ..verifier.planning import mode
         try:
-            c.light_index = workloads.index(c) if mode() == "LIGHT" else ()
+            c.light_index = workloads.index(c) if not getattr(c, "_candidate", None) and mode() == "LIGHT" else ()
         except (OSError, KeyError, ValueError, TypeError, OverflowError) as exc:
             raise Refused("invalid LIGHT request index: " + str(exc)) from exc
     progress.mark(c, "drain", phase="admission")
@@ -1214,7 +1231,7 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
     paired = getattr(c, "pair_probe", None)
     paired_prior = False
     try:
-        if trial and not undo and getattr(c, "managed", False):
+        if (trial or getattr(c, "_candidate", None)) and not undo and getattr(c, "managed", False):
             await trial_state.begin(c, spec, out)
         if ref is not None:
             from ..managed.reference import probe
@@ -1254,6 +1271,11 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         _healthy(c, await ranks(c, "status"))
         await _confirm_drain(c)
         await trial_state.reset(c, "abort_final", finish=True)
+        if ("restored" in out and (getattr(c, "_candidate", None)
+                                   or getattr(c, "_tool_reverse", None) == out["request_id"])):
+            from ..verifier.application import confirm_recovery
+            if not confirm_recovery(out):
+                raise Uncertain("restoration proof is incomplete before admission") from exc
         c.journal.record("rejected", out["request_id"], epoch=c.epoch)
         await _release(c)
         reopen()
@@ -1307,7 +1329,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         try:
             immediate = (trial and not (benchmark or ref or paired or work) and "unwrapped" in out
                          and spec.get("site", "").startswith("definitions."))
-            immediate = immediate or (trial and out.get("verification", {}).get("mode") == "LIGHT")
+            immediate = immediate or (trial and (out.get("verification", {}).get("mode") == "LIGHT"
+                                                  or spec["kind"] == "batch"))
             await _transition(c, spec, True, None, restore, await sched(c), immediate=out if immediate else None)
             _healthy(c, await ranks(c, "status"))
         except Refused as exc:
@@ -1369,7 +1392,11 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         c.pending_publication = (spec, out, fenced_at)
         return
     await _publish(c, spec, out, undo)
-    reopen()
+    if getattr(c, "_candidate", None) or getattr(c, "_tool_reverse", None) == out["request_id"]:
+        from .release_barrier import hold
+        hold(c, out, fenced_at)
+    else:
+        reopen()
 
 
 async def _publish(c, spec, out, undo):
@@ -1380,6 +1407,10 @@ async def _publish(c, spec, out, undo):
     definition_history.publish(c, spec, out, undo)
     await _release(c)
     c.epoch += 1
+    if hasattr(c, "light_archive"):
+        c.light_archive.advance(c, out, undo)
+        if getattr(c, "_candidate", None) and c.light_archive.issue:
+            raise Uncertain("committed revision lacks a consistent evidence archive")
     c.journal.record("resumed", out["request_id"], epoch=c.epoch)
 
 
@@ -1438,7 +1469,7 @@ def _can_publish(c, spec):
 
 async def handle(c, action, body):
     from . import definition_history
-    if c.lock.locked() or getattr(c, "pending_publication", None):
+    if c.lock.locked() or getattr(c, "pending_publication", None) or getattr(c, "_waiting_release", None):
         return 409, {"code": "BUSY", "epoch": c.epoch}
     async with c.lock:
         info = {"instance": c.instance, "epoch": c.epoch}
@@ -1638,6 +1669,8 @@ async def handle(c, action, body):
             progress.finish(c, out)
         out.pop("_start", None)
         out["elapsed_s"] = time.perf_counter()-start
+        if hasattr(c, "light_archive"):
+            c.light_archive.complete(c, action, out)
         if "request_id" in out:
             c.receipts[rid] = (fingerprint, status, out)
             protected = {published for published, _ in c.history}

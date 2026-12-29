@@ -171,14 +171,31 @@ class History(unittest.IsolatedAsyncioTestCase):
 
     async def test_hundred_versions_reachable_parent_only(self):
         self.service(shapes=(1, 2))
+        archive = self.control.light_archive
+        previous = None
         for i in range(1, 101):
             await self.commit(i)
+            current, parent = archive.pair
+            snapshot = archive.read(self.control)
+            self.assertEqual(set(snapshot["recipes"]), {self.versions[-1]})
+            self.assertIsInstance(current.data, bytes)
+            self.assertIsInstance(parent.data, bytes)
+            if previous:
+                self.assertIs(parent, previous)
+            self.assertEqual(snapshot["parent_id"], parent.checksum)
+            self.assertEqual([len(row["slots"]) for row in snapshot["facts"]], [1, 1])
+            previous = current
         self.assertEqual(len(set(self.versions)), 100)
         window = self.control.receipts.inventory()
         self.assertEqual((window["entries"], window["packed"]), (100, 99))
         self.assertEqual([r.graphs.rebuilds for r in self.rows], [100, 100])
         self.assertEqual([r.released_count for r in self.rows], [98, 98])
         await self.reverse()
+        self.assertEqual([r.graphs.rebuilds for r in self.rows], [101, 101])
+        self.assertIsNone(archive.pair[1])
+        self.assertEqual(set(archive.read(self.control)["recipes"]), {self.versions[-1]})
+        active = await self.svc.handle({"action": "verify-active", "detail": True})
+        self.assertEqual(active["code"], "PASS", active.get("report", {}).get("reason"))
         self.assertEqual([r.graphs.rebuilds for r in self.rows], [101, 101])
         # A rolled-back V99 is still resolvable even though it has no undo.
         await self.commit(101)

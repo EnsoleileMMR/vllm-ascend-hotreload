@@ -64,7 +64,11 @@ def run(core, state, payload, drained):
                 raise RuntimeError("a previous scheduler update is incomplete")
             value = owner._classify(data).to_dict()
         elif phase == "status":
-            value = owner.status()
+            if data.get("tool_inventory"):
+                from .tool_window import inspect
+                value = inspect(owner, data)
+            else:
+                value = owner.status()
         else:
             fn = getattr(state.original_schedule, "__func__", None)
             touched = any(p and fn in p.changes for p in
@@ -76,5 +80,6 @@ def run(core, state, payload, drained):
     finally:
         # Keep the scheduler's existing ownership check in sync with our own
         # reversible __code__ write. It still detects any unrelated mutation.
-        if touched and phase in ("install", "seal", "collect", "abort", "recover_close"):
+        if touched and phase in ("install", "seal", "collect", "abort", "recover_close", "active-open", "active-close",
+                                 "tool-open", "tool-close"):
             state.original_code = fn.__code__

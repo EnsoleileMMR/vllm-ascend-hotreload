@@ -129,7 +129,7 @@ class ManagedEndpoint:
             return {**self.info, "instance": self.instance, "pid": os.getpid(),
                     "operation": progress_snapshot(c),
                     "code": ("READ_ONLY" if not c else "RECOVERY_REQUIRED" if c.quarantined
-                             else "BUSY" if c.lock.locked() else "READY"),
+                             else "BUSY" if c.lock.locked() or getattr(c, "_waiting_release", None) else "READY"),
                     "revision": c.epoch if c else None,
                     "requests": c.gate.requests if c else None,
                     "admission": c.gate.snapshot() if c else None,
@@ -137,14 +137,29 @@ class ManagedEndpoint:
                     **snapshot(c)}
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
+        if isinstance(action, str) and action.startswith("v2."):
+            from ..live.tool_service import handle
+            if msg.get("instance") != self.instance or type(msg.get("body")) is not dict:
+                return {"code": "STALE_INSTANCE"}
+            return await handle(c, action[3:], msg["body"])
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
                           "limits-reference", "restart-reference", "boot-check", "verification-state", "verification-explore",
-                          "verification-weights"):
+                          "verification-weights", "verify-last", "verify-active"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}
         if type(msg.get("body")) is not dict:
             return {"code": "INVALID_REQUEST"}
+        if action in ("verify-active", "verify-last"):
+            from ..verifier.active import verify, last
+            body = msg["body"]
+            if set(body) - {"detail"} or type(body.get("detail", False)) is not bool:
+                return {"code": "INVALID_FIELDS"}
+            if action == "verify-last":
+                if hasattr(c, "_tool_evidence"):
+                    from ..verifier.tools import last
+                return last(c, detail=body.get("detail", False))
+            return await verify(c, detail=body.get("detail", False))
         if action == "verification-weights":
             if not c.audit or msg["body"]:
                 return {"code": "UNSUPPORTED", "reason": "full byte audit disabled or invalid request"}

@@ -205,3 +205,32 @@ class Windows(TestCase):
         self.assertEqual(kv, _metadata([x]))
         with torch.inference_mode():
             self.assertEqual(_metadata([torch.ones(3)], parameters=True)["count"], 1)
+
+    def test_metadata_releases_nested_rows_without_cyclic_gc(self):
+        import gc
+        import hashlib
+        import torch
+        import weakref
+        from unittest.mock import patch
+        from vllm_ascend_hotreload.live.worker import _metadata
+
+        class Address:
+            def __repr__(self):
+                return "101"
+
+        address = Address()
+        witness = weakref.ref(address)
+        stub = NS(data_ptr=witness, size=lambda: (2, 3), stride=lambda: (1, 2),
+                  dtype="torch.float16", device="npu:0")
+        expected = [(101, (2, 3), (1, 2), "torch.float16", "npu:0", None)] * 2
+        enabled = gc.isenabled()
+        try:
+            gc.disable()
+            with patch.object(torch, "is_tensor", new=lambda item: item is stub):
+                result = _metadata(iter([stub, {"kv": [None, (stub,)]}]))
+            del address
+            self.assertIsNone(witness(), "a completed fingerprint retained its temporary row list")
+            self.assertEqual(result, dict(count=2, hash=hashlib.sha256(repr(expected).encode()).hexdigest()))
+        finally:
+            if enabled:
+                gc.enable()

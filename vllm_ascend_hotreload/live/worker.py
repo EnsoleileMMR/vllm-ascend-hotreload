@@ -17,23 +17,24 @@ from .native import catalog, native_binding
 from .plan import classify
 
 
+def _append_metadata(rows, obj, torch, parameters):
+    # Module-level recursion avoids a self-referencing closure that kept the
+    # entire row list alive until cyclic GC ran on a later transaction.
+    if torch.is_tensor(obj):
+        # Inference tensors have no version. Never read or copy tensor data.
+        version = obj._version if parameters and not torch.is_inference(obj) else None
+        rows.append((obj.data_ptr(), tuple(obj.size()), tuple(obj.stride()), str(obj.dtype), str(obj.device),
+                     version))
+    elif isinstance(obj, (list, tuple, dict)):
+        for child in obj.values() if isinstance(obj, dict) else obj:
+            _append_metadata(rows, child, torch, parameters)
+
+
 def _metadata(items, *, parameters=False):
     import torch
     rows = []
-
-    def collect(obj):
-        if torch.is_tensor(obj):
-            # A version check detects in-place mutation without reading tensor
-            # contents or synchronizing. Inference tensors have no version.
-            version = obj._version if parameters and not torch.is_inference(obj) else None
-            rows.append((obj.data_ptr(), tuple(obj.size()), tuple(obj.stride()), str(obj.dtype), str(obj.device),
-                         version))
-        elif isinstance(obj, (list, tuple, dict)):
-            for child in obj.values() if isinstance(obj, dict) else obj:
-                collect(child)
-
     for item in items:
-        collect(item)
+        _append_metadata(rows, item, torch, parameters)
     return {"count": len(rows), "hash": hashlib.sha256(repr(rows).encode()).hexdigest()}
 
 
@@ -47,15 +48,44 @@ def _resources(runner):
             "kv": _metadata(runner.kv_caches)}
 
 
-def _memory():
+def _allocator(npu, *, peak_reserved=False):
+    """One snapshot for the current device. Never retain the allocator's tree.
+
+    In torch_npu, each convenience getter may flatten an entire stats tree
+    through a recursive closure. With cyclic GC delayed, those flattened
+    copies can outlive the management request that made them.
+    """
+    nested = getattr(npu, "memory_stats_as_nested_dict", None)
+    if callable(nested):
+        stats = nested()
+        try:
+            allocated = stats["allocated_bytes"]["all"]
+            reserved = stats["reserved_bytes"]["all"]
+            values = {"allocated": allocated["current"], "reserved": reserved["current"],
+                      "peak": allocated["peak"]}
+            if peak_reserved:
+                values["peak_reserved"] = reserved["peak"]
+        except (KeyError, TypeError):
+            # Older backends need the individual public getters.
+            pass
+        else:
+            if all(type(v) is int and v >= 0 for v in values.values()):
+                return values
+    values = {"allocated": npu.memory_allocated(), "reserved": npu.memory_reserved(),
+              "peak": npu.max_memory_allocated()}
+    if peak_reserved:
+        values["peak_reserved"] = npu.max_memory_reserved()
+    return values
+
+
+def _memory(*, peak_reserved=False):
     import torch
     status = Path("/proc/self/status").read_text()
     rss = int(status.split("VmRSS:")[1].split()[0])
     return {"rss_kb": rss, "fds": len(os.listdir("/proc/self/fd")),
             "rss_anon_kb": int(status.split("RssAnon:")[1].split()[0]) if "RssAnon:" in status else None,
             "resident_sources": len(packages._sources),
-            "allocated": torch.npu.memory_allocated(), "reserved": torch.npu.memory_reserved(),
-            "peak": torch.npu.max_memory_allocated()}
+            **_allocator(torch.npu, peak_reserved=peak_reserved)}
 
 
 class Participant:
@@ -116,7 +146,8 @@ class Participant:
         if isinstance(a, Definitions) and a.diff:
             extra["point_counts"] = {k: p.counts[:] for k, p in a.diff.items()}
         return dict(**extra, epoch=self.epoch, stage=self.stage, lineage=lineage, role=self.role, pid=os.getpid(),
-                    verification_tx=self.tx, probe_active=bool(self.observer or self.replay or self.parent_probe),
+                    verification_tx=self.tx, probe_active=bool(self.observer or self.replay or self.parent_probe
+                                                               or getattr(self, "_active_window", None)),
                     receivers=[m.site for m in getattr(a, "members", ())],
                     active=None if a is None else {"site": a.site, "variant": a.variant,
                                                    "digest": a.digest, "stats": a.stats()})
@@ -465,8 +496,8 @@ class Participant:
                 snapshot["history"] = inspect_chain(self)
                 free, total = torch.npu.mem_get_info()
                 snapshot["resource_sample"] = {
-                    **_memory(), "graph": self.graphs.snapshot(), "device_bytes": total - free,
-                    "total_bytes": total, "peak_reserved": torch.npu.max_memory_reserved(),
+                    **_memory(peak_reserved=True), "graph": self.graphs.snapshot(), "device_bytes": total - free,
+                    "total_bytes": total,
                     "programs": sum(len(getattr(m, "graphs", None) or {}) for m in self.graphs.inventory.owners.values()),
                 }
             return snapshot
@@ -474,6 +505,9 @@ class Participant:
             # A host-only ownership transfer after the synchronized commit.
             return self.transition(action, data)
         if action == "status":
+            if data.get("tool_inventory") and self.managed:
+                from .tool_window import inspect
+                return inspect(self, data)
             if self.stage == "built":
                 torch.npu.synchronize()
             return {**self.status(), "synced": self.stage == "built"}
@@ -515,6 +549,27 @@ class Participant:
 
     def transition(self, action, data):
         """Shared staged switch, entered only after the owning process is drained."""
+        if action in ("tool-open", "tool-close"):
+            from .tool_window import observe
+            return observe(self, action, data)
+        if action in ("active-open", "active-close"):
+            from .active_window import observe
+            return observe(self, action, data)
+        if getattr(self, "_active_window", None) is not None:
+            raise RuntimeError("verification window still open")
+        result = self._switch(action, data)
+        if (data.get("verify_inventory") and action in ("commit", "recover_close", "abort")
+                and self.stage == "clean" and not self.parent_probe):
+            from .active_window import slots
+            try:
+                result["active_slots"] = slots(self)
+            except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+                # Unsupported evidence makes an independent verification
+                # inconclusive. It cannot change a collective commit decision.
+                result["active_slots"] = None
+        return result
+
+    def _switch(self, action, data):
         if action == "retire":
             from .definition_history import retire
             return retire(self, data)

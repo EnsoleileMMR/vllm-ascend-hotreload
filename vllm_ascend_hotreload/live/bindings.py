@@ -9,6 +9,14 @@ from .discovery import _descriptor, _mapping, _MAX_DEPTH, _MAX_ENTRIES, _MAX_OBJ
 _MISSING = object()
 
 
+def declaration_owner(module, name):
+    parent, _, key = name.rpartition(".")
+    owner = vars(module).get(parent) if parent else module
+    if parent and not isinstance(owner, type):
+        raise ValueError("missing class " + parent)
+    return owner, key
+
+
 def read(owner, name):
     if type(owner) is list:
         return owner[name] if 0 <= name < len(owner) else _MISSING
