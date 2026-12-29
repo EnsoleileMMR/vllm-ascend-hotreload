@@ -7,7 +7,7 @@ from pathlib import Path
 from ..managed.cli import _JsonParser, read_spec
 from ..managed.discovery import _candidates
 from ..managed.planner import Rejected
-from ..tools.client import Client
+from vllm_ascend_hotreload.tools.client import Client
 from .protocol import Invalid, require, result, exit_code
 
 

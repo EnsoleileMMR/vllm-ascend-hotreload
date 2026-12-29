@@ -138,9 +138,20 @@ class Candidate:
     def renew(self):
         self.wait_start = monotonic()
         self.expires = min(self.deadline, self.wait_start + min(self.idle, 10. - self.waited))
+        self._arm_expiry()
+
+    def _arm_expiry(self):
+        # uvloop timers can fire before the monotonic deadline, notably when
+        # rounded to whole milliseconds. Never treat an early wakeup as expiry
+        # and never discard the remaining lease. One handle owns each lease.
         loop = asyncio.get_running_loop()
-        self.timer = loop.call_at(loop.time() + max(0., self.expires - self.wait_start),
-                                  lambda: asyncio.create_task(self._expired()))
+
+        def wake():
+            if self.timer is handle:
+                self._expiry_task = loop.create_task(self._expired(handle))
+
+        handle = loop.call_later(max(.002, self.expires - monotonic()), wake)
+        self.timer = handle
 
     def claim(self, body):
         require(body["tx_id"] == self.tx_id, "different candidate", "STALE_TX")
@@ -150,11 +161,16 @@ class Candidate:
         self.timer.cancel()
         self.timer = None
 
-    async def _expired(self):
+    async def _expired(self, handle):
         c = self.c
         async with c.lock:
-            if c._atomic.slot is not self or self.decided or self.timer is None or monotonic() < self.expires:
+            if (c._atomic.slot is not self or self.decided or self.timer is not handle
+                    or c.quarantined or getattr(c, "_waiting_release", None)):
                 return
+            if monotonic() < self.expires:
+                self._arm_expiry()
+                return
+            self.timer = None
             try:
                 await self.restore("expired", "LEASE_EXPIRED")
             except (Exception, asyncio.CancelledError) as exc:

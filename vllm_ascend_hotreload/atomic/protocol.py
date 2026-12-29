@@ -3,7 +3,7 @@ from math import isfinite
 
 from ..managed.ipc import MAX_IN, encode
 from ..managed.receipts import valid_id
-from ..tools import protocol as v2
+from vllm_ascend_hotreload.tools import protocol as v2
 
 SCHEMA = "hr.agent/3"
 Invalid, require = v2.Invalid, v2.require

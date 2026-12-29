@@ -672,3 +672,41 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.control.active_digest, first["published"])
         await self.call("rollback.execute", "NO_HISTORY")
         self.assertTrue(self.gate.open)
+
+    async def test_early_timer_rearms_without_extending_or_stealing_lease(self):
+        self.serve()
+        self.no_verifier()
+        await self.publish()
+        info = await self.call("rollback.info", "RECOVERY_INFO")
+        await self.stage(2, lease_ms=350)
+        slot = self.control._atomic.slot
+        old, deadline, started = slot.timer, slot.expires, slot.wait_start
+        old.cancel()  # simulate a one-shot callback already dispatched
+        await slot._expired(old)
+        renewed = slot.timer
+        self.assertIsNot(renewed, old)
+        self.assertEqual((slot.expires, slot.wait_start), (deadline, started))
+        self.assertFalse(self.gate.open)
+        await slot._expired(old)
+        self.assertIs(slot.timer, renewed)
+        async def released():
+            while self.control._atomic.slot and not self.control.quarantined:
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(released(), 3)
+        self.assertTrue(self.gate.open)
+        self.assertEqual((await self.call("status", "STATUS", tx_id=self.tx))["state"], "LEASE_EXPIRED")
+        self.assertEqual((await self.call("rollback.preflight", "PREFLIGHT"))["point_id"], info["point_id"])
+
+    async def test_queued_old_timer_cannot_reverse_later_decision(self):
+        self.serve()
+        await self.stage()
+        slot = self.control._atomic.slot
+        handle = slot.timer
+        await self.call("commit", "PREFLIGHT", tx_id=self.tx, dry_run=True)
+        self.assertIsNot(slot.timer, handle)
+        await slot._expired(handle)
+        self.assertIs(self.control._atomic.slot, slot)
+        await self.call("commit", "COMMITTED", tx_id=self.tx)
+        await slot._expired(handle)
+        self.assertTrue(self.gate.open)
+        self.assertIsNone(self.control._atomic.slot)
