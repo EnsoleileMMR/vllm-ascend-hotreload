@@ -15,7 +15,7 @@ from tests.test_live_transaction import CODE, LIMITS, Rank, resources
 from vllm_ascend_hotreload.live import transaction, worker
 from vllm_ascend_hotreload.live.plugin import Gate
 # Keep the modules under test loaded across patch.dict(sys.modules) cleanups.
-from vllm_ascend_hotreload.managed import evaluator, restart_reference as ref
+from vllm_ascend_hotreload.managed import boot, evaluator, restart_reference as ref
 from vllm_ascend_hotreload.managed.controller import Controller
 from vllm_ascend_hotreload.managed.engine_group import EnginePeer
 from vllm_ascend_hotreload.managed.frontends import ApiMember
@@ -206,8 +206,8 @@ class GroupPublication(unittest.IsolatedAsyncioTestCase):
     async def test_boot_check_is_read_only_on_every_core(self):
         snap = "b" * 64
         self.control.restart = {"mode": "cold_boot", "snapshot": snap, "_files": [{"module": "test"}]}
-        with patch("vllm_ascend_hotreload.managed.boot.inspect_worker",
-                   return_value={"snapshot": snap, "modules": {"test": "loaded"}}) as probe:
+        with patch.object(boot, "inspect_worker",
+                          return_value={"snapshot": snap, "modules": {"test": "loaded"}}) as probe:
             reply = await self.req("boot-check")
         self.assertEqual(reply["code"], "OK", reply)
         self.assertEqual(probe.call_count, 4)

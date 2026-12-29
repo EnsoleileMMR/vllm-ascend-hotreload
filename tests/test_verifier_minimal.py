@@ -2,12 +2,18 @@
 import asyncio
 import copy
 import os
+import sys
 import unittest
 from unittest.mock import patch
 
 from tests import test_live_transaction as fixture
 from vllm_ascend_hotreload.live import transaction, worker
 from vllm_ascend_hotreload.verifier import application
+
+
+# CPython 3.10/3.11 use a temporary code swap for the restored function.
+# Its cleanup requires an additional real request, unlike a PEP 669 window.
+RESTORE_RECHECK = not hasattr(sys, "monitoring") or sys.implementation.name != "cpython"
 
 
 class Light(unittest.IsolatedAsyncioTestCase):
@@ -148,9 +154,13 @@ class Light(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["before_source"], source)
                 self.assertEqual(result["restoration"]["before_source"], "verified_trial")
                 self.assertEqual(result["before"], result["restoration"]["after"])
+                restored = result["restoration"]
+                self.assertEqual("unwrapped" in restored, RESTORE_RECHECK)
+                if RESTORE_RECHECK:
+                    self.assertEqual(restored["unwrapped"], restored["after"])
                 self.assertFalse(self.control.light_points)
                 self.assert_clean()
-            self.assertEqual(self.client.calls["generate"], (1 + 3 * 3) * (3 if graphs else 1))
+            self.assertEqual(self.client.calls["generate"], (1 + 3 * (3 + RESTORE_RECHECK)) * (3 if graphs else 1))
 
     async def test_disabled_cache_still_retains_a_recovery_point(self):
         with patch.dict(os.environ, ASCEND_HOTRELOAD_LIGHT_CACHE="0"):
@@ -202,7 +212,7 @@ class Light(unittest.IsolatedAsyncioTestCase):
 
                 with patch.object(transaction, "_batch", delayed):
                     status, result = await self.apply()
-                self.assertEqual(calls, [False] * 3)
+                self.assertEqual(calls, [False] * (3 + int(RESTORE_RECHECK and not fail_recovery)))
                 self.assertEqual(self.client.calls["abort"], 1)
                 self.assertEqual(self.client.calls["recover_close"], 1)
                 self.assertTrue(all(w.participant.parent_probe is None for w in self.client.workers))
@@ -214,6 +224,9 @@ class Light(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((status, result["outcome"]), (409, "NOT_HIT"))
                     self.assertEqual(result["verification"]["recovery"], "PASS")
                     self.assertEqual(result["before"], result["restored"])
+                    self.assertEqual("recovered_unwrapped" in result, RESTORE_RECHECK)
+                    if RESTORE_RECHECK:
+                        self.assertEqual(result["recovered_unwrapped"], result["restored"])
                     self.assert_clean()
 
     async def test_unconfirmed_restoration_quarantines(self):

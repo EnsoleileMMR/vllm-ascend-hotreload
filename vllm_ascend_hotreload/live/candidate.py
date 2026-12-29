@@ -30,6 +30,7 @@ class Slot:
         self.queue = asyncio.Queue(maxsize=1)
         self.busy = False
         self.plans = {}
+        self.command = None
         self.seen, self.conflicts, self.required = set(), set(), set()
         self.graphs = {}
         self.recheck = False
@@ -137,6 +138,7 @@ class Slot:
         if not self.reply.done():
             self.reply.set_result(answer)
         self.busy = False
+        self.command = None
 
     async def submit(self, op, data):
         require(data.get("tx_id") == self.tx_id, "unknown candidate", "STALE_TX")
@@ -145,6 +147,7 @@ class Slot:
                 "transaction is not available", "TX_BUSY")
         require(time.monotonic() < self.expires, "lease expired", "LEASE_EXPIRED")
         self.busy = True
+        self.command = op
         self.reply = asyncio.get_running_loop().create_future()
         self.queue.put_nowait((op, data, time.monotonic()))
         return await asyncio.shield(self.reply)
@@ -186,7 +189,7 @@ class StagedRun(light.Run):
         self.out["before"] = light.sample(self.waves, self.expected)
         if digest(saved["actual"]) != digest(self.out["before"]):
             raise tx.Uncertain("corrupt parent sample")
-        self.out["before_source"] = "explicit_parent"
+        self.out["before_source"] = "verified_parent_reuse" if saved.get("source_tx") else "explicit_parent"
         self.out["timings"]["baseline"] = time.perf_counter()-started
         slot.settings, slot.pending_tx = self.settings, self.data["tx"]
         elapsed = (tx_metrics.clock() - self.c.gate_closed_ns) / 1e9
@@ -223,7 +226,6 @@ class StagedRun(light.Run):
             self.out["unwrapped"] = slot.clean_sample
         self.detail.update(evidence_ids=slot.evidence, idle_seconds=slot.waited)
         self.finish(digest_id, report, proof, slot.recheck)
-        await trial_state.reset(self.c, "candidate_final", finish=True)
         slot.state = "COMMITTING"
         return None
 

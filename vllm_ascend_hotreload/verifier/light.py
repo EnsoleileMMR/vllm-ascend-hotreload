@@ -128,6 +128,7 @@ class Run:
         recovery_side = self.undo or phase == "recovery"
         limit = self.budget.recovery_seconds if recovery_side else self.budget.seconds
         deadline = (self.recovery_started if phase == "recovery" else self.started) + limit
+        deadline = min(deadline, getattr(self, "window_deadline", deadline))
         if time.monotonic() >= deadline:
             raise tx.Refused("LIGHT inference deadline exceeded")
         await tx.resume(self.c)
@@ -136,6 +137,9 @@ class Run:
             for wave in waves:
                 if deadline <= time.monotonic():
                     raise tx.Refused("LIGHT inference deadline exceeded")
+                tracking = getattr(self, "tracking", None)
+                if tracking is not None:
+                    tracking["submitted"] += 1
                 values = await asyncio.wait_for(tx._batch(
                     self.c, [list(p) for p in wave.prompts], wave.count, light=True, scores=wave.scores,
                     **({"seed": wave.seed} if wave.seed is not None else {})),
@@ -143,6 +147,8 @@ class Run:
                 if len(values) != self.dp * len(wave.prompts):
                     raise tx.Refused("incomplete replica result")
                 result.append(tuple(values))
+                if tracking is not None:
+                    tracking["completed"] += 1
         except asyncio.TimeoutError as exc:
             # The finally block must confirm drain before the caller can
             # enter the abort path. An unknown device state still isolates.

@@ -1233,6 +1233,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
     try:
         if (trial or getattr(c, "_candidate", None)) and not undo and getattr(c, "managed", False):
             await trial_state.begin(c, spec, out)
+        if (undo or getattr(c, "_candidate", None)) and getattr(c, "managed", False) and getattr(c, "history", None):
+            await trial_state.reopen(c, out)
         if ref is not None:
             from ..managed.reference import probe
             if not undo:
@@ -1278,7 +1280,14 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
                 raise Uncertain("restoration proof is incomplete before admission") from exc
         c.journal.record("rejected", out["request_id"], epoch=c.epoch)
         await _release(c)
-        reopen()
+        if "restored" in out and (getattr(c, "_tool_reverse", None) == out["request_id"]
+                                  or getattr(getattr(c, "_candidate", None), "command", None) == "commit"):
+            # A failed commit/reverse may have rebuilt the serving graphs. Keep
+            # the restored version fenced until its proof is durable as well.
+            from .release_barrier import hold
+            hold(c, out, fenced_at, recovery=True)
+        else:
+            reopen()
         if not undo and "restored" in out:
             out["baseline_restored"] = True
         raise
@@ -1382,6 +1391,8 @@ async def _change(c, spec, undo, reject_rank, out, *, trial=False, on_busy="drai
         if benchmark and not out["benchmark"]["output_match"]:
             raise Refused("candidate benchmark output changed or could not be verified")
         return
+    if getattr(c, "_trial_buffers", None):
+        await trial_state.reset(c, "rollback_final" if undo else "candidate_final", finish=True)
     if "verification" in out:
         from ..verifier.session import confirm
         if not confirm(out):

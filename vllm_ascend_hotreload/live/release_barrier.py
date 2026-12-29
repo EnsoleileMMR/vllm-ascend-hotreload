@@ -3,9 +3,9 @@ import asyncio
 from dataclasses import dataclass
 from time import perf_counter
 
-from . import definition_history, tx_metrics
+from . import definition_history, trial_state, tx_metrics
 from .transaction import Uncertain
-from ..verifier import archive
+from ..verifier import application, archive
 from ..verifier.model import digest
 
 
@@ -16,10 +16,13 @@ class Release:
     proof_id: str
     started: float
     reverse: bool
+    recovery: bool
+    checkpoint_id: str | None = None
     timer: asyncio.TimerHandle | None = None
 
     def guard(self):
-        return dict(tx_id=self.tx_id, revision=self.epoch, proof_id=self.proof_id)
+        fields = {"checkpoint_id": self.checkpoint_id} if self.checkpoint_id else {}
+        return dict(tx_id=self.tx_id, revision=self.epoch, proof_id=self.proof_id, **fields)
 
 
 def _expired(c, pending):
@@ -29,12 +32,13 @@ def _expired(c, pending):
         pending.timer = None
 
 
-def hold(c, out, started):
+def hold(c, out, started, *, recovery=False):
+    proof_id = application.recovery_id(out) if recovery else out.get("verification", {}).get("proof_id")
     if (c.gate.open or c.quarantined or getattr(c, "_waiting_release", None)
-            or not out.get("verification", {}).get("proof_id")):
+            or not proof_id):
         raise Uncertain("missing publication barrier")
-    pending = Release(out["request_id"], c.epoch, out["verification"]["proof_id"], started,
-                      bool(out["verification"]["plan"]["undo"]))
+    pending = Release(out["request_id"], c.epoch, proof_id, started,
+                      bool(out["verification"]["plan"]["undo"]), recovery, **trial_state.attestation(out))
     c._waiting_release = pending
     pending.timer = asyncio.get_running_loop().call_later(5., _expired, c, pending)
     out.update(release_pending=True, admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns,
@@ -52,13 +56,20 @@ def release(c, data):
         raise Uncertain("missing confirmed version")
     receipt = c.receipts[pending.tx_id]
     out = receipt[2]
-    if (receipt[1] != 200 or out["code"] not in ("COMMITTED", "ROLLED_BACK")
-            or out.get("release_pending") is not True or out["epoch"] != c.epoch
-            or out["verification"]["proof_id"] != pending.proof_id):
+    if pending.recovery:
+        valid = (receipt[1] == 409 and out["code"] == "REJECTED"
+                 and application.recovery_id(out) == pending.proof_id)
+    else:
+        valid = (receipt[1] == 200 and out["code"] == ("ROLLED_BACK" if pending.reverse else "COMMITTED")
+                 and out["verification"]["proof_id"] == pending.proof_id)
+    if (not valid or out.get("release_pending") is not True or out["epoch"] != c.epoch
+            or trial_state.attestation(out).get("checkpoint_id") != pending.checkpoint_id):
         raise Uncertain("invalid Worker decision for release")
     # Update the latest view only. The original observation is immutable and
     # was made with the gate closed.
     book = getattr(c, "_tool_evidence", None)
+    if book and pending.reverse and not pending.recovery:
+        book.published_sample = None
     if book and book.latest and book.latest[0] is c.light_archive.recent:
         summary = book.latest[1].read()
         if summary.get("tx_id") == pending.tx_id:

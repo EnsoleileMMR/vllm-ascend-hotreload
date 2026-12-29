@@ -48,6 +48,8 @@ hr abort --tx "$tx" --target dev
 
 - `request.json` 的 prompts 是 Token ID 数组。每个 wave 的 count 取 1 到 3。图中 decode 至少生成 2 个 Token，实际是否回放看每个 Rank、每张图的回执。示例输入无法保证命中特定业务分支。按实际模型和算子选输入。
 - `--baseline` 显式采集当前可信父版的参考。其有效范围绑定服务、模型、版本、进程、图、调度和输入。首次部署的相对基线不证明与原生 vLLM 等价。默认存放 32 项，最长 600 秒。独立采样在关闸内完成。apply 没有可用恢复参考时拒绝安装。
+- 连续发布时，调用者可以选择 `hr verify --baseline --reuse --plan "$p" --input request.json --target dev`。Python 调用为 `await verifier.baseline(plan_id, inputs, reuse=True)`。只复用当前 V2 正式发布时真实核对过的父版短 Token。返回 `BASELINE_REUSED`、`source_tx`、`proof_id` 和绑定新计划的 `baseline_id`。不关闸、不发推理、不改变 `--last`，不替代新候选的执行、参数或输出取证。
+- 复用时重新核对当前实例、调度、Rank、绑定、图、完整输入和发布回执。链式复用不会延长最初的 600 秒有效期。首次启动、过期、恢复点变化、已回退或受保护的可变状态均不能直接使用该路径。缺少可信凭据会返回 `NO_BASELINE`、`STALE_EVIDENCE`、`EVIDENCE_MISSING` 或 `UNSUPPORTED_STATE`。是否另行采集基线由调用者决定。参与者实际状态无法确认时仍保持隔离。
 - `apply` 完成安装、必要重捕及临时观察清理后保持隔离，不做验证推理。默认单段空闲 5 秒，最长 10 秒，累计空闲 10 秒。总时限另受服务队列和恢复预算限制。客户端退出或超时会由服务端撤销未提交写入并复验。安全状态未知时保持隔离。诊断实例应与生产流量隔离。
 - `--object ID` 与 `--descriptor ID` 可重复选择。动态检查仅执行明确指定的输入，组合项共享一批推理。可在同一候选中独立调用多次。纯图回放不会被描述为本次 JIT 发射。实测参数见 kernel 行的 launches 和 capture 字段。图检查见 program、generation、capture、replay_hits 与 terminal_hits。
 - 正式准入只认可与该计划固定父版输入完全一致的服务端取证。多次调用可覆盖不同目标。任意其他输入仍可用于实验。按约束提交时若要求 unwrapped，需由调用者明确发起只含 `--output --input request.json --baseline-id B --tx T` 的干净输出采集。缺证、矛盾时均不会自行发布或撤回。清理、设备或 Rank 身份不明确时隔离优先。
@@ -71,7 +73,19 @@ async def observe(target):
 
 各类均为异步接口，参数名称与 JSON 一致。另有 Diff.inspect、Resolver.resolve、Executor.apply/commit/abort、Verifier.baseline/collect/recorded/last、Rollback.status/info/preflight/rollback。输入文件对应 Python 字典。可显式传 session、expected_revision、owner 锁定部署与所有者。请勿在日志输出 owner。
 
+## 哪些数据可以恢复
+
+TP2 下支持可逆的 Python 和 Triton 绑定、关联的图以及已有运行版本的恢复。若计划要求额外保护 Runner 中的可变数组，当前只允许初始版本、同步 Eager、TP1 的独立 L0 更新。只接管签名计划允许的 CPU 数组、张量镜像及符合约束的零长度张量。具体条件见 [L0 试跑状态恢复](TRIAL-STATE.zh-CN.md)。TP2、计算图、异步生产者、别名不明和未受支持的写入不能使用这条数据恢复路径。
+
+验证前先排空请求，重新核对字段所有者、布局和绑定，按当时的实际内容创建临时检查点。每批验证从相同的值开始。提交仅保留字段路径与弱引用等绑定信息，接单前释放数据副本。后续 V2 主动取证或显式回退时重新保存该操作开始前的值，保留两次操作之间正常业务产生的变化。不会把旧版本发布前的缓冲内容覆盖到新请求上。
+
+受保护的更新可以查看 `checkpoint_verified`、`cleanup.checkpoint_verified` 或回退的 `integrity.checkpoint`。`hr rollback --info` 报告字段和字节数，`--dry-run` 可以报告 `CHECKPOINT_BINDING_CHANGED`。执行时如果绑定变化或缺少恢复回执，框架会保持隔离。该机制不提供模型权重、KV Cache、文件、外部服务或任意用户对象的快照。
+
 ## 判读和兼容性
+
+当提交或回退失败且成功恢复到操作前版本时，Worker 保留关闭的接单入口，控制端先核验恢复回执并持久化，再确认放行。`RESTORED_AFTER_ERROR` 表示本次操作未生效，原版已经复验，原有单级退路保留。若决议未确认，入口保持关闭并进入故障处理。
+
+客户端在发送提交或回退命令之后丢失应答，也可能收到 `COMMIT_UNKNOWN`。此时 `isolated: null` 和 `gate_open: null` 表示客户端无法据此确认服务状态。服务端有可能已经完成操作。可用 `hr status --target dev --session "$session" --request-id "$request_id"` 读取原操作的回执，再用 `hr status --protocol 2 --target dev` 核对当前状态。不要用新 ID 盲目重发或执行反向操作。仅在提交前的服务发现阶段失联返回 `UNAVAILABLE`。
 
 JSON 的 schema 为 `hr.agent/2`。code 表示操作状态，complete 表示证据是否完整，observations 每行描述一个事实。OBSERVED 可同时包含 NOT_HIT、OUTPUT_MISMATCH 等结果。退出码 0 仅表示工具调用完成。2 表示输入或协议错误，3 表示前置条件未满足，4 表示执行或恢复错误，5 表示需要隔离或无法确认。出现不可确定的结果时保留原实例并查询回执，不能盲目提交。
 

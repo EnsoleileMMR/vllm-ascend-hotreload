@@ -168,10 +168,14 @@ class Checkpoint:
         self.token, self.seq = data["token"], 0
         _profile(self.root)
         require(not participant.tx and participant.epoch == data["epoch"], "stale trial")
-        targets = {}
-        plan = participant._classify(data["spec"], trial=targets)
-        require(not plan.recapture and tuple(plan.levels) == ("L0",), "unsupported trial resources")
-        self.rows = list(_targets(self.root, **targets))
+        if "resident" in data:
+            from .resident_fields import Resident
+            self.rows = Resident.get(participant, data["resident"]).rows(self.root)
+        else:
+            targets = {}
+            plan = participant._classify(data["spec"], trial=targets)
+            require(not plan.recapture and tuple(plan.levels) == ("L0",), "unsupported trial resources")
+            self.rows = list(_targets(self.root, **targets))
         require(self.rows and len({r.name for r in self.rows}) == len(self.rows),
                 "missing or duplicate trial fields")
         self.buffers = [r for r in self.rows if isinstance(r, Buffer)]
@@ -219,5 +223,8 @@ def handle(participant, data):
     rows = [row.restore(finish) for row in state.rows]
     state.check(participant)
     if finish:
+        if data["stage"] == "candidate_final":
+            from .resident_fields import Resident
+            reply["resident"] = Resident.attach(participant, state.rows)
         participant.trial_buffers = None
     return dict(reply, fields=rows, released=finish)

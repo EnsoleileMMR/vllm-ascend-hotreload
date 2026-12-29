@@ -299,6 +299,19 @@ def confirm_recovery(engine):
         return False
 
 
+def recovery_id(engine):
+    """Bind the admission acknowledgement to the exact recovered participants and sample."""
+    return digest(["recovery", engine["verification"], engine["light"]["recovered_id"],
+                   engine["recovered_participants"], engine["restored"]])
+
+
+def recovered_decision(engine, rid, instance, epoch, *, undo):
+    return (engine.get("code") == "REJECTED" and engine.get("release_pending") is True
+            and engine.get("request_id") == rid and engine.get("instance") == instance
+            and engine.get("epoch") == epoch and confirm_recovery(engine)
+            and engine["verification"]["plan"]["undo"] is undo)
+
+
 def reverses(engine, published):
     """An explicit rollback must reverse that publication, even after nested layers."""
     try:

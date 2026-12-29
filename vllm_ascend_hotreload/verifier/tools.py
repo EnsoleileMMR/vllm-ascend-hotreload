@@ -15,6 +15,7 @@ class Store:
         self.samples = OrderedDict()
         self.reports = OrderedDict()
         self.latest = None
+        self.published_sample = None
 
     def save(self, c, report):
         key = report.setdefault("evidence_id", uuid4().hex)
@@ -36,11 +37,21 @@ class Store:
                 "expired baseline", "STALE_EVIDENCE")
         return value
 
-    def pin(self, c, plan_id, settings, groups, inputs, sample):
+    def remember(self, c, slot, engine):
+        # A pending publication has no authority until the controller has
+        # durably released it. Only retain references to immutable evidence.
+        self.published_sample = archive.Record.seal(dict(
+            tx=slot.tx_id, expires=slot.baseline["expires"], reference=digest(slot.baseline["inputs"]),
+            sample=digest(engine["before"]), proof=engine["verification"]["proof_id"],
+            current=c.light_archive.pair[0].checksum))
+
+    def pin(self, c, plan_id, settings, groups, inputs, sample, *, prior=None):
         key = uuid4().hex
         entry = dict(id=key, deployment=archive.deployment(c), subject=archive.version(c), plan_id=plan_id,
                      stamp=baseline.stamp(c, groups, settings), inputs=inputs, actual=sample,
-                     expires=monotonic()+600)
+                     expires=prior["expires"] if prior else monotonic()+600)
+        if prior:
+            entry["source_tx"] = prior["tx"]
         self.samples[key] = archive.Record.seal(entry)
         while len(self.samples) > 32:
             self.samples.popitem(last=False)
@@ -68,12 +79,15 @@ def last(c, detail=False):
     known = not c.quarantined and not c.lock.locked()
     current = archive.version(c) if known else None
     matches = current == report["active"] if known else None
+    if not detail:
+        report.pop("raw", None)
     return dict(code="LAST_REPORT", report=report, current=current, active_matches=matches,
                 current_known=known, tested_matches=bool(matches and report["tested"] == content(c)) if known else None)
 
 
 def recorded(c, data, slot):
-    rec = store(c).reports.get(data["evidence_id"])
+    records = getattr(c, "_tool_evidence", None)
+    rec = records.reports.get(data["evidence_id"]) if records else None
     require(rec is not None, "unknown observation", "EVIDENCE_MISSING")
     item = rec.read()
     checks, objects = set(data["checks"]), set(data.get("objects", ()))
@@ -154,9 +168,12 @@ async def _observe(c, slot, data, doc, batch, window, credit):
     watched = "graph" in checks
     probe = bool(checks & {"execution", "graph", "kernel"})
     before, after, opened = {}, {}, {}
+    spans = {"open_ns": 0, "close_ns": 0, "inventory_ns": 0, "inference_ns": 0}
+    started = perf_counter_ns()
     resources = "resources" in checks
     if not probe:
         before = await inventory(c, slot, resources=resources and not batch)
+        spans["inventory_ns"] = perf_counter_ns() - started
     try:
         if probe:
             for role, call in _roles(c, slot).items():
@@ -167,11 +184,32 @@ async def _observe(c, slot, data, doc, batch, window, credit):
                 before[role] = await call(c, "tool-open", args)
                 if any(row.get("observed_tx") != window or not row.get("entered") for row in before[role]):
                     raise tx.Uncertain("incorrect window ownership")
+            spans["open_ns"] = perf_counter_ns() - started
         _check(c, before, doc, slot)
         start = perf_counter_ns()
-        output = await active.Inference(c).sample(batch) if batch else None
-        inference_ns = perf_counter_ns() - start if batch else 0
+        output = None
+        if batch:
+            driver = active.Inference(c)
+            driver.tracking = {"submitted": 0, "completed": 0}
+            if slot:
+                driver.window_deadline = slot.deadline
+            try:
+                output = await driver.sample(batch)
+            except tx.Refused as exc:
+                progress = driver.tracking
+                complete = progress["completed"]
+                failed = {"waves_completed": complete, "waves_started": progress["submitted"],
+                          "completed_requests": sum(len(w.prompts) for w in batch[:complete]),
+                          "incomplete_waves": list(range(complete, len(batch))),
+                          "unstarted_waves": list(range(progress["submitted"], len(batch))),
+                          "reason": str(exc)[:180]}
+                if slot:
+                    slot.interrupted = failed
+                exc.observation = failed
+                raise
+            spans["inference_ns"] = perf_counter_ns() - start
     finally:
+        closing = perf_counter_ns()
         failed = []
         for role, (call, args) in reversed(list(opened.items())):
             try:
@@ -181,6 +219,7 @@ async def _observe(c, slot, data, doc, batch, window, credit):
         if failed or opened and len(before) != len(opened):
             raise tx.Uncertain("unconfirmed cleanup") from (failed[0] if failed else None)
         if opened:
+            spans["close_ns"] = perf_counter_ns() - closing
             for group in after.values():
                 for row in group:
                     if (row.get("observed_tx") != window or row.get("synced") is not True or row["probe_active"]
@@ -188,11 +227,13 @@ async def _observe(c, slot, data, doc, batch, window, credit):
                                    for p in row["live_proofs"].values())):
                         raise tx.Uncertain("invalid probe window or cleanup")
     if not probe:
+        started = perf_counter_ns()
         after = await inventory(c, slot, resources=resources) if batch else before
+        spans["inventory_ns"] += perf_counter_ns() - started
     _check(c, after, doc, slot)
     if identity(before) != identity(after):
         raise tx.Uncertain("bindings, graph or process changed during observation")
-    return before, after, output, watched, inference_ns
+    return before, after, output, watched, spans
 
 
 def _reference(c, slot, data, batch, doc):
@@ -213,6 +254,41 @@ def _reference(c, slot, data, batch, doc):
     return dict(entry, actual=light.sample(batch, [samples[w.key] for w in batch]))
 
 
+async def _reuse(c, data, book, doc, start):
+    """Reissue a plan-bound ticket only. No pause, probes, sampling or fallback."""
+    require(c.gate.open and "checkpoint" not in data and not getattr(c, "_trial_buffers", None),
+            "unavailable or mutable parent", "UNSUPPORTED_STATE")
+    require(doc and book.published_sample, "missing verified publication", "NO_BASELINE")
+    prior = book.published_sample.read()
+    require(prior["tx"] == doc["version"]["rollback_target"]
+            and prior["current"] == c.light_archive.pair[0].checksum
+            and prior["expires"] > monotonic() and prior["reference"] == digest(data["inputs"]),
+            "changed or expired parent sample", "STALE_EVIDENCE")
+    _, status, receipt = c.receipts[prior["tx"]]
+    require(status == 200 and receipt["code"] == "COMMITTED" and receipt.get("release_pending") is False
+            and receipt["verification"]["proof_id"] == prior["proof"]
+            and prior["sample"] == digest(receipt["before"]) == digest(receipt["after"]),
+            "publication receipt not confirmed", "EVIDENCE_MISSING")
+    settings = await tx.sched(c)
+    require(archive.settings_id(settings) == doc["settings"], "scheduler changed", "STALE_EVIDENCE")
+    batch = waves(c, data["inputs"], settings)
+    cases = archive.requests(doc)
+    require(all(w.key in cases for w in batch), "reference not in parent archive", "STALE_EVIDENCE")
+    actual = light.sample(batch, [cases[w.key]["ids"] for w in batch])
+    require(digest(actual) == prior["sample"], "inconsistent parent archive", "EVIDENCE_MISSING")
+    groups = await inventory(c)
+    _check(c, groups, doc, None)
+    require(doc["version"] == archive.version(c) and c.gate.open and prior["expires"] > monotonic(),
+            "parent unavailable", "STALE_EVIDENCE")
+    key = book.pin(c, data["plan_id"], settings, groups, data["inputs"], actual, prior=prior)
+    # Reuse does not manufacture a new observation or change --last.
+    return dict(code="BASELINE_REUSED", baseline_id=key, plan_id=data["plan_id"], source_tx=prior["tx"],
+                proof_id=prior["proof"], input_digest=prior["reference"], token_digest=actual["tokens"],
+                published=content(c), revision=c.epoch, gate_open=True, reused=True,
+                cost=dict(requests=0, waves_submitted=0, extra_requests=0, inference_ns=0,
+                          admission_closed_ns=0, elapsed_ns=perf_counter_ns()-start))
+
+
 async def collect(c, op, data, *, slot=None):
     # Caller owns the management lock. Only a staged operation owns an existing fence.
     start = perf_counter_ns()
@@ -229,6 +305,8 @@ async def collect(c, op, data, *, slot=None):
         doc = None if slot else c.light_archive.read(c)
     except (ValueError, AttributeError, TypeError, KeyError) as exc:
         raise Invalid(str(exc), "EVIDENCE_MISSING") from exc
+    if op == "baseline" and data.get("reuse"):
+        return await _reuse(c, data, book, doc, start)
     checkpoint_data = {}
     if fenced:
         try:
@@ -253,9 +331,11 @@ async def collect(c, op, data, *, slot=None):
                     raise Invalid(str(exc), "UNSUPPORTED_STATE") from exc
         if doc and dynamic:
             require(archive.settings_id(settings) == doc["settings"], "scheduler changed", "STALE_EVIDENCE")
+        if fenced and not checkpoint_data:
+            await tx.trial_state.reopen(c, checkpoint_data)
         entry = _reference(c, slot, data, batch, doc)
         credit = bool(slot and slot.accepts(batch))
-        before, after, output, watched, elapsed = await _observe(c, slot, data, doc, batch, window, credit)
+        before, after, output, watched, spans = await _observe(c, slot, data, doc, batch, window, credit)
         if dynamic and not fenced:
             await tx._confirm_drain(c)
         if parent != archive.version(c) or pair != c.light_archive.pair:
@@ -265,6 +345,7 @@ async def collect(c, op, data, *, slot=None):
         ref = data.get("baseline_id")
         if op == "baseline":
             ref = book.pin(c, data["plan_id"], settings, before, data["inputs"], output)
+        project_start = perf_counter_ns()
         report = observations.project(op, data, before, after, window_id=window, candidate=slot is not None,
                                       doc=doc, output=output, expected=entry["actual"] if entry else None,
                                       reference=entry["subject"] if entry else None, baseline_id=ref, watched=watched)
@@ -275,9 +356,14 @@ async def collect(c, op, data, *, slot=None):
                       cleanup=dict(probes=0, confirmed_ranks=[r["rank"] for r in after["worker"]],
                                    identity_verified=True), input_digest=digest(data["inputs"]) if dynamic else None,
                       cost=dict(waves_submitted=len(batch), requests=sum(len(w.prompts) for w in batch),
-                                extra_requests=0, inference_ns=elapsed))
+                                extra_requests=0, **spans))
         if slot:
             slot.record(report, after, batch, output, credit)
+        if data.get("detail"):
+            report["raw"] = {role: [{k: row[k] for k in ("role", "rank", "pid", "stage", "epoch",
+                             "observed_tx", "live_proofs", "synced", "local_spans") if k in row} for row in rows]
+                             for role, rows in after.items()}
+        report["cost"]["projection_ns"] = perf_counter_ns() - project_start
     except Invalid as exc:
         detail = exc
     if fenced:
@@ -290,5 +376,6 @@ async def collect(c, op, data, *, slot=None):
         raise detail
     if checkpoint_data:
         report["cleanup"]["checkpoint_verified"] = checkpoint_data["trial_buffers"]["verified"]
+    report["cost"]["admission_closed_ns"] = perf_counter_ns() - c.gate_closed_ns if fenced else 0
     report["cost"].update(elapsed_ns=perf_counter_ns()-start)
     return book.save(c, report)

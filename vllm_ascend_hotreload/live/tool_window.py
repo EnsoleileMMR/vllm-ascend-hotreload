@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from collections import Counter
 from pathlib import Path
+from time import perf_counter_ns
 
 from .active_window import _Entries, _retired, describe, programs
 from .restored import Restored
@@ -52,6 +53,9 @@ def memory(owner, row):
 def inspect(owner, data):
     rows = _entries(owner, data)
     row = owner.status()
+    guard = getattr(getattr(owner, "active", None), "_scratch", None)
+    if guard and not data.get("pending_tx") and not getattr(owner, "trial_buffers", None):
+        row["checkpoint_binding"] = guard.inspect(owner)
     if data.get("resources"):
         row["measurement"] = memory(owner, row)
     return dict(row, active_slots=[describe(p, plan) for p, plan in rows])
@@ -135,6 +139,9 @@ class Window:
             if self.credit and not any(proof["captures"].values()):
                 _credit(probe.patch, probe, proof)
             proofs[str(i)] = dict(proof, fallback=bool(probe.fallback or probe.executor_probe))
+            if probe.window.argument_shapes is not None:
+                proofs[str(i)]["audit"] = dict(argument_shapes=probe.window.argument_shapes,
+                                                return_keys=probe.window.return_keys)
         return proofs
 
     def close_graph(self, owner):
@@ -159,17 +166,24 @@ def observe(owner, phase, data):
             raise RuntimeError("nested observation")
         before = inspect(owner, data)
         win = Window(data)
+        started = perf_counter_ns()
         try:
             win.start(owner, data, before["active_slots"])
         except BaseException:
             win.stack.close()
             raise
         owner._active_window = win
-        return dict(before, observed_tx=win.key, entered=True)
+        return dict(before, observed_tx=win.key, entered=True,
+                    local_spans={"probe_install": perf_counter_ns() - started})
     if win is None or win.key != data["window_id"] or win.pending_tx != data.get("pending_tx"):
         raise RuntimeError("stale observation")
+    started = perf_counter_ns()
     proofs = win.finish()
+    elapsed = perf_counter_ns() - started
     del owner._active_window
-    answer = dict(inspect(owner, data), observed_tx=win.key, live_proofs=proofs, synced=True)
+    spans = {"probe_clean": elapsed}
+    if len(proofs) == 1:
+        spans.update(next(iter(proofs.values())).get("audit", {}))
+    answer = dict(inspect(owner, data), observed_tx=win.key, live_proofs=proofs, synced=True, local_spans=spans)
     win.close_graph(owner)
     return answer

@@ -14,7 +14,7 @@ OPS = {
     "commit": {"tx_id"},
     "status": {"tx_id", "receipt_id"},
     "collect": {"tx_id", "checks", "inputs", "baseline_id", "objects", "descriptors"},
-    "baseline": {"plan_id", "inputs"},
+    "baseline": {"plan_id", "inputs", "reuse"},
     "recorded": {"checks", "evidence_id", "objects", "descriptors"},
     "last": set(),
     "rollback.status": set(), "rollback.info": set(), "rollback.preflight": set(),
@@ -25,7 +25,8 @@ REQUIRED = {
     "baseline": {"plan_id", "inputs"}, "recorded": {"evidence_id"},
 }
 SUCCEEDED = {
-    "OBSERVED", "LAST_REPORT", "NO_REPORT", "RECORDED", "BASELINE_RECORDED", "NO_CHANGE", "DIFF_READY",
+    "OBSERVED", "LAST_REPORT", "NO_REPORT", "RECORDED", "BASELINE_RECORDED", "BASELINE_REUSED",
+    "NO_CHANGE", "DIFF_READY",
     "PLANNED", "CANDIDATE_INSTALLED", "COMMITTED", "ABORTED", "ROLLED_BACK", "RECOVERY_STATUS",
     "RECOVERY_INFO", "PREFLIGHT", "STATUS", "RECEIPT",
 }
@@ -54,6 +55,7 @@ def validate(op, data, *, envelope=True):
     require(not data.keys() - allowed, "unexpected fields")
     require(REQUIRED.get(op, set()) <= data.keys(), "missing required field")
     require(type(data.get("detail", False)) is bool, "detail must be a boolean")
+    require(type(data.get("reuse", False)) is bool, "reuse must be a boolean")
     if "expected_revision" in data:
         require(type(data["expected_revision"]) is int and data["expected_revision"] >= 0, "invalid revision")
     for k in data:

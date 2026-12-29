@@ -38,12 +38,21 @@ async def _isolate(ctl, path, state):
 
 async def release(ctl, path, state, engine):
     """Open only after the durable publication receipt and all-rank proof agree."""
+    from ..verifier.application import recovery_id
+    from ..live.trial_state import attestation
+    from ..live.transaction import Uncertain
     rid = engine["request_id"]
     item = ctl.records.get(rid)
-    require(item and item["result"]["code"] in ("COMMITTED", "ROLLED_BACK")
+    require(item and item["result"]["code"] in ("COMMITTED", "ROLLED_BACK", "RESTORED_AFTER_ERROR")
             and engine.get("release_pending") and digest(item["result"]["evidence"]) == digest(engine),
             "missing durable controller decision", "COMMIT_UNKNOWN")
-    guard = dict(tx_id=rid, revision=engine["epoch"], proof_id=engine["verification"]["proof_id"])
+    recovered = item["result"]["code"] == "RESTORED_AFTER_ERROR"
+    proof_id = recovery_id(engine) if recovered else engine["verification"]["proof_id"]
+    try:
+        checkpoint = attestation(engine)
+    except (Uncertain, ValueError, AttributeError, KeyError, TypeError, IndexError) as exc:
+        raise RuntimeError("unconfirmed restoration transcript") from exc
+    guard = dict(tx_id=rid, revision=engine["epoch"], proof_id=proof_id, **checkpoint)
     response = await ctl.request(path, state, "v2.release", guard)
     if (response.get("code") != "RELEASED" or response.get("gate_open") is not True
             or any(response.get(k) != v for k, v in guard.items())
@@ -127,7 +136,9 @@ async def _resolve(ctl, path, state, data, transfer):
     if "spec" in pin:
         spec = pin["spec"]
         source = {"spec": spec} if "kind" in spec else {"desired": spec}
-        require(spec.get("kind") in (None, "python", "triton") and "native" not in spec,
+        require(spec.get("kind") in ("python", "triton") or
+                (set(spec) == {"code"} and type(spec["code"]) is list and len(spec["code"]) == 1
+                 and type(spec["code"][0]) is dict and spec["code"][0].get("kind") in ("python", "triton")),
                 "unsupported change spec", "UNSUPPORTED")
     else:
         source = {"auto_resolve": True, "worktree": str(ctl.workspace.root)}
@@ -184,6 +195,8 @@ async def _decision(ctl, path, state, op, data):
         ctl.uncertain = rid
     reply = await ctl.request(path, state, "v2." + op, data)
     engine = reply.pop("engine", {})
+    if data.get("detail") and engine:
+        reply["runtime_evidence"] = {k: v for k, v in engine.items() if k != "trial_buffers"}
     if op == "commit":
         code = reply["code"]
         if code == "COMMITTED":
@@ -192,15 +205,23 @@ async def _decision(ctl, path, state, op, data):
             ctl.history.append(dict(revision=engine["epoch"], request_id=rid, outcome=code, change=plan["spec"]))
             reply.update(proof_id=engine["verification"]["proof_id"], decision="commit",
                          evidence_ids=engine["light"].get("evidence_ids", ()))
+        elif code == "RESTORED_AFTER_ERROR":
+            from ..verifier.application import recovered_decision
+            if not recovered_decision(engine, rid, state["instance"], state["revision"], undo=False):
+                return result(op, "COMMIT_UNKNOWN", isolated=await _isolate(ctl, path, state), tx_id=rid)
         elif code not in ("EVIDENCE_REQUIRED", "CONSTRAINT_CONFLICT", "STALE_TX", "LEASE_EXPIRED",
-                          "RESTORED_AFTER_ERROR", "INSUFFICIENT_BUDGET", "TX_BUSY", "NOT_OWNER"):
+                          "INSUFFICIENT_BUDGET", "TX_BUSY", "NOT_OWNER"):
             return result(op, "COMMIT_UNKNOWN", tx_id=rid, isolated=await _isolate(ctl, path, state),
                           reason=reply.get("reason"), decision=reply.get("decision"))
         ctl.records.save(rid, fingerprint, dict(intent, code=code, revision=reply.get("revision", state["revision"]),
                                                 evidence=engine))
-        if code == "COMMITTED":
+        if code in ("COMMITTED", "RESTORED_AFTER_ERROR"):
             timing = await release(ctl, path, state, engine)
             reply.update(gate_open=True, **timing)
+            if reply.get("integrity"):
+                reply["integrity"]["admission_closed_ns"] = timing["admission_closed_ns"]
+            if "runtime_evidence" in reply:
+                reply["runtime_evidence"].update(timing)
         ctl.uncertain = None
     if reply["code"] in ("COMMITTED", "ABORTED", "LEASE_EXPIRED", "RESTORED_AFTER_ERROR"):
         ctl._staged = None
@@ -229,6 +250,7 @@ async def _dispatch(ctl, path, state, op, data):
         if op == "baseline":
             plan = _plan(ctl, state, data["plan_id"])
             if set(plan["runtime"]["actions"]) & {"check_trial_state", "checkpoint_cpu_mirrors"}:
+                require(not data.get("reuse"), "mutable state requires a fresh parent sample", "UNSUPPORTED_STATE")
                 # Trial state discovery must use the exact signed recipe. The
                 # original resolve grant was single-use and has been closed.
                 delivery = Delivery(ctl.workspace)
