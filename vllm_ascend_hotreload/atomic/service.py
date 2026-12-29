@@ -15,6 +15,7 @@ class State:
     def __init__(self):
         self.slot = self.point = self.facts = None
         self.previous = {}
+        self.local_replies = set()
         self.captures = []
         self.tickets = OrderedDict()
         self.observations = None

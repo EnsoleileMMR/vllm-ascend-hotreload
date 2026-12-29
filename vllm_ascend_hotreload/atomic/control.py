@@ -131,6 +131,11 @@ async def decide(ctl, path, state, op, data):
         book.parent, book.current = book.current, pending
     elif reply["code"] == "ROLLED_BACK":
         book.current, book.parent = book.parent, None
+    if ack["revision"] != state["revision"]:
+        # Handles are revision-specific. A committed change invalidates the
+        # whole planning cache, never the stable source or an audit receipt.
+        book.diffs.clear()
+        book.plans.clear()
     book.pending = None
     ctl.uncertain = None
     point = reply.pop("point") or {}

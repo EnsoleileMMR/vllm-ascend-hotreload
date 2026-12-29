@@ -369,6 +369,21 @@ class Candidate:
         if self.c._waiting_release is self:
             isolate(self.c, "decision acknowledgment timeout")
 
+    def _remember(self):
+        # Full idempotent decisions live in the controller's durable Records.
+        # Only the current publication, its direct parent and this last reply
+        # can still participate in local V3 operations (including TP1 scratch).
+        c = self.c
+        keep = {self.tx_id, *(rid for rid, _ in c.history)}
+        if getattr(c, "snapshot_parent", None):
+            keep.add(c.snapshot_parent[0])
+        c.receipts[self.tx_id] = (digest(self.receipt), 200, dict(code=self.receipt["code"],
+                request_id=self.tx_id, point_digest=digest(self.new_point),
+                **({"trial_buffers": self.out["trial_buffers"]} if "trial_buffers" in self.out else {})))
+        for key in c._atomic.local_replies - keep:
+            c.receipts.pop(key, None)
+        c._atomic.local_replies = keep
+
     async def release(self, ack):
         c = self.c
         confirmed(not c.quarantined and not c.gate.open and self.guard == ack
@@ -380,9 +395,7 @@ class Candidate:
             history.publish(c, self.spec, self.out, self.undo)
             c.epoch = self.epoch
             c._atomic.point = self.new_point
-            c.receipts[self.tx_id] = (digest(self.receipt), 200, dict(code=self.receipt["code"],
-                    request_id=self.tx_id, point_digest=digest(self.new_point),
-                    **({"trial_buffers": self.out["trial_buffers"]} if "trial_buffers" in self.out else {})))
+            self._remember()
         guard(c)
         c._atomic.facts = self.receipt["after"]
         if self.graphs:

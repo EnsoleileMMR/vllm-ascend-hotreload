@@ -741,3 +741,24 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["result"] for r in answer["observations"]], ["NOT_INSTALLED"] * 2)
         self.assertEqual(self.client.calls["generate"], 0)
         self.assertTrue(self.gate.open)
+
+    async def test_local_replies_and_stale_plans_do_not_accumulate(self):
+        self.serve()
+        self.no_verifier()
+        first = await self.publish(1)
+        plan = self.plan_id
+        previous = first
+        for n in range(2, 6):
+            current = await self.publish(n)
+            self.assertEqual(set(self.control.receipts), {previous["tx_id"], current["tx_id"]})
+            self.assertEqual(self.control._atomic.local_replies, set(self.control.receipts))
+            self.assertFalse(self.svc.atomic.plans)
+            self.assertFalse(self.svc.atomic.diffs)
+            previous = current
+        await self.call("apply", "STALE_PLAN", plan_id=plan)
+        record = await self.call("status", "RECEIPT", receipt_id=first["request_id"])
+        self.assertEqual(record["receipt"]["published"], first["published"])
+        await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertLessEqual(len(self.control.receipts), 2)
+        await self.call("rollback.execute", "NO_HISTORY")
+        self.assertTrue(self.gate.open)
