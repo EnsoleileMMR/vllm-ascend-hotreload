@@ -28,7 +28,9 @@ def read(c, op, data):
         rec = book.latest[1]
     else:
         rec = book and book.reports.get(data["evidence_id"])
-        require(rec, "unknown report", "EVIDENCE_MISSING")
+        if not rec:
+            from .readonly import unavailable
+            return unavailable(book, data["evidence_id"], "current")
     doc = rec.read()
     slot = c._atomic.slot
     current = not c.quarantined and not c.lock.locked() and doc["active"] == archive.version(c)
@@ -42,6 +44,7 @@ def read(c, op, data):
             from .views import compact
             doc = compact(doc)
         return result(op, "LAST_REPORT", report=doc, still_applicable=current, cost=cost,
+                      retention=book.retention(doc["evidence_id"]),
                       published=c.active_digest, gate_open=c.gate.open)
     rows = [r for r in doc["observations"] if r["check"] in data["checks"] and all(
             key not in r or field not in data or r[key] in data[field] for key, field in
@@ -222,7 +225,10 @@ async def observe(c, op, data, *, slot=None):
                           admission_closed_ns=perf_counter_ns()-c.gate_closed_ns if fenced else 0)
     report["cleanup"]["data_restored"] = bool(dynamic and (
         "data_recovery" in report or getattr(c, "_trial_buffers", None)))
-    return book.save(c, report)
+    saved = book.save(c, report)
+    if data.get("selection"):
+        saved["retention"] = book.retention(saved["evidence_id"])
+    return saved
 
 
 async def finish(c, slot, scratch, facts=None):

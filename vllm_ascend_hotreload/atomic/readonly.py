@@ -1,5 +1,4 @@
 """Read-only projections of V3 evidence. Never invoke a Worker or infer an Agent decision."""
-import re
 from collections import OrderedDict
 from itertools import product
 from math import prod
@@ -7,6 +6,7 @@ from time import monotonic
 
 from ..managed.ipc import decode, encode, MAX_OUT
 from ..managed.planner import digest
+from . import pairing
 from .protocol import require, result
 
 
@@ -57,6 +57,11 @@ def _recovery(saved, fields):
             rows = [_get(r, "rank", "pid", *names) for r in participants]
             complete = all(all(r.get(k) is not None for k in names) for r in rows)
             view[key] = dict(result="OBSERVED" if complete else "INCOMPLETE", participants=rows)
+            if key == "graph":
+                view[key].update(integrity.get("graph_scope", {}), replay="NOT_OBSERVED")
+            elif key == "binding" and saved["code"] in ("ROLLED_BACK", "ABORTED"):
+                impact = decision.get("impact", saved.get("impact", {}))
+                view[key].update(impact=impact, restored_objects=impact.get("affected_objects", []))
     return view
 
 
@@ -103,15 +108,17 @@ def receipt(ctl, data):
         if "reload" in selection["performance"]:
             # Phase times are cumulative. Never add overlapping rank spans to a transaction total.
             cost = _get(s.get("cost", {}), "transaction_phases_ns", "rank_recapture_ns",
-                        "management_ns", "triton_compile_ns")
+                        "management_ns", "triton_compile_ns", "triton_compilation")
             perf["reload"] = dict(result="OBSERVED" if cost.get("transaction_phases_ns")
                                   else "NOT_RECORDED", **cost)
-    missing = [dict(check=group+"."+key, result=item["result"]) for group, view in summary.items()
-               for key, item in view.items() if item["result"] != "OBSERVED"]
-    total = sum(map(len, summary.values()))
     from . import answers
+    items = list(answers.receipt(summary))
+    requested = answers.coverage(items, "receipt")
+    missing = [_get(item, "check", "result") for item in items if item["measured"] < item["expected"]]
+    total = requested["expected"]
     return result("receipt", "RECEIPT", **info, summary=summary, complete=not missing, missing=missing,
-                  answer_version=1, answers=list(answers.receipt(summary)),
+                  answer_version=1, answers=items, requested=requested,
+                  not_applicable=requested.get("not_applicable", []),
                   published_at_receipt=s["published"], gate_open_at_receipt=True, cleanup=s["cleanup"],
                   evidence=dict(scope="receipt", complete=not missing, expected=total,
                                 measured=total-len(missing), missing=missing))
@@ -203,9 +210,6 @@ def _selected(doc, data):
     return rows, gaps
 
 
-_DEFINITION = re.compile(r"definitions\.[0-9a-f]{64}\.([0-9a-f]{64}(?:\.[0-9a-f]{64})?)")
-
-
 def _pair_key(row):
     # definition_site includes the *edited* snapshot. Pair bindings and terminal
     # JIT records only inside the same receiver set, backend and cold pin.
@@ -216,16 +220,17 @@ def _pair_key(row):
                 and row.get("source") == "direct")
     if ((binding or dispatch) and row.get("role") == "worker"
             and row.get("object") and row.get("pid") and row.get("rank") is not None):
-        match = _DEFINITION.fullmatch(row.get("site") or "")
+        match = pairing.DEFINITION.fullmatch(row.get("site") or "")
         if match:
             row = dict(row, site=("definitions", match[1], row.get("kind")))
     return tuple(row.get(k) for k in _AXES)
 
 
-def _index(rows):
+def _index(rows, cross=None):
     table = {}
     for row in rows:
-        key = _pair_key(row)
+        site = pairing.cold_key(cross, row) if cross else None
+        key = tuple(site if k == "site" else row.get(k) for k in _AXES) if site else _pair_key(row)
         table[key] = None if key in table else row
     return table
 
@@ -318,15 +323,17 @@ def _parameter_changes(now, old, row, a, b, reason, requested):
             gap = "FIELD_NOT_RECORDED"
         if not gap and not field.startswith("arg."):
             gap = _launch_gap(a, b, (field,)) if a.get("launches") and b.get("launches") else "FIELD_NOT_RECORDED"
-        yield field_diff.compare(row, a, b, field, gap)
+        yield field_diff.compare(dict(row, source=row.get("source", "direct")), a, b, field, gap)
 
 
 def _compare(now, old, current, reference, *, field_rows=None, requested=None):
-    left, right = _index(current), _index(reference)
+    cross = (now.get("tested") == "base") != (old.get("tested") == "base")
+    left, right = _index(current, now if cross else None), _index(reference, old if cross else None)
     identical_request = now.get("input_digest") and now["input_digest"] == old.get("input_digest")
     for key in dict.fromkeys([*left, *right]):
         a, b = left.get(key), right.get(key)
         row = dict((k, v) for k, v in zip(_AXES, key) if v is not None)
+        cold = isinstance(row.get("site"), tuple) and row["site"][0] == "cold"
         if isinstance(row.get("site"), tuple):
             row.pop("site")
             if a or b:
@@ -334,13 +341,13 @@ def _compare(now, old, current, reference, *, field_rows=None, requested=None):
             if a and b and a["site"] != b["site"]:
                 row["reference_site"] = b["site"]
         reason = None
+        incomplete = False
         if not a or not b:
             reason = "UNPAIRED_OR_AMBIGUOUS"
-        elif any(r["result"] not in ("HIT", "NOT_HIT", "OBSERVED", "MATCH", "PARAMETER_MISMATCH",
-                                      "OUTPUT_MISMATCH", "DIFFERENT", "RETIRED_EXECUTION") for r in (a, b)):
-            reason = "INCOMPLETE_EVIDENCE"
         elif a.get("pid") != b.get("pid"):
             reason = "WORKER_CHANGED"
+        elif a.get("site") == b.get("site") == "base" and a.get("identity") != b.get("identity"):
+            reason = "BINDING_CHANGED"
         elif not identical_request and a.get("source") != "capture" and (a.get("source") == "direct"
                 or a["check"] in ("output.tokens", "output.logits", "timing", "graph.replay",
                                   "graph.route", "graph.provenance")):
@@ -350,8 +357,26 @@ def _compare(now, old, current, reference, *, field_rows=None, requested=None):
         elif a["check"] == "timing" and (a["instrumented"] != b["instrumented"]
                                           or now["selection"] != old["selection"]):
             reason = "OBSERVATION_CHANGED"
+        if not reason:
+            incomplete = any(r["result"] not in ("HIT", "NOT_HIT", "OBSERVED", "MATCH", "PARAMETER_MISMATCH",
+                             "OUTPUT_MISMATCH", "DIFFERENT", "RETIRED_EXECUTION") for r in (a, b))
+            # A missing, unrelated installation argument must not erase a
+            # measured selected field. _field still requires a fully attributed
+            # launch, matching intercepted count and the enrolled selector.
+            if incomplete and row["check"] != "triton.params":
+                reason = "INCOMPLETE_EVIDENCE"
+        if not reason and cold:
+            row["paired_by"] = "ENROLLED_COLD_BINDING"
+            if row["check"] not in ("binding", "triton.binding"):
+                aligned = pairing.align(a, b)
+                if not aligned:
+                    reason = "UNPAIRED_LAUNCH"
+                else:
+                    a, b, row["callsite"] = aligned
         if field_rows is not None and row["check"] in ("triton.params", "triton.artifact", "python.execution"):
             field_rows.extend(_parameter_changes(now, old, row, a, b, reason, requested))
+        if incomplete and not reason:
+            reason = "INCOMPLETE_EVIDENCE"
         if not reason and ("launches" in a or a["check"] == "python.execution"):
             keys = _fields(now, a)
             if keys != _fields(old, b):
@@ -375,6 +400,69 @@ def _compare(now, old, current, reference, *, field_rows=None, requested=None):
         yield dict(row, result="NOT_COMPARABLE", reason=reason)
 
 
+def _fill_fields(fields, data, records, ranks):
+    """Expand missing field groups, including a completely absent object/descriptor.
+
+    Rank holes within an existing group are handled by answers._merge. Do not
+    require Python arguments on a known Triton target in an implicit mixed query.
+    """
+    present = {(f.get("object"), f["field"], f.get("source"), f.get("descriptor")) for f in fields}
+    kinds = {"python": set(), "triton": set()}
+    descriptors = set()
+    for r in records:
+        kind = r.get("kind")
+        if r["check"].startswith("triton."):
+            kind = "triton"
+        elif r["check"] == "python.execution":
+            kind = "python"
+        if kind in kinds and r.get("object"):
+            kinds[kind].add(r["object"])
+        if r.get("descriptor") is not None:
+            descriptors.add(r["descriptor"])
+    budget = 0
+    for key in data["parameters"]:
+        source = "capture" if key.startswith("capture.") else "direct"
+        name = key.removeprefix("capture.")
+        kind = "python" if key.startswith("arg.") else "triton"
+        objects = data.get("objects") or sorted(kinds[kind]) or [None]
+        shapes = (data.get("descriptors") or sorted(descriptors) or [None]) if source == "capture" else [None]
+        budget += len(objects) * len(shapes) * len(ranks or [None])
+        require(budget <= 16384, "reduce comparison scope", "BUDGET_EXCEEDED")
+        for obj, desc in product(objects, shapes):
+            if (obj, name, source, desc) in present:
+                continue
+            for rank in ranks or [None]:
+                head = dict(object=obj, descriptor=desc, rank=rank)
+                fields.append(dict(check="parameters", source=source, field=name, result="NOT_COMPARABLE",
+                                   reason="FIELD_NOT_RECORDED", **{k: v for k, v in head.items() if v is not None}))
+
+
+def unavailable(book, key, side):
+    from .samples import Store
+    retention = (book or Store()).retention(key)
+    reason = "EVICTED" if retention["evicted_by"] else "UNKNOWN_OR_EXPIRED"
+    return result("recorded", "EVIDENCE_MISSING", reason=reason, unavailable_side=side,
+                  evidence_id=key, retention=retention, cost=_cost(), complete=False,
+                  missing=[dict(evidence_id=key, side=side, reason=reason)])
+
+
+def _compact(out, doc, data, prior):
+    """Portable facts for an Agent log, with no executable or recovery authority."""
+    record = dict(schema="hr.observation/1", authority="AUDIT_ONLY", **_get(
+        doc, "instance", "evidence_id", "revision", "tested", "input_digest", "time_ns", "source", "tx_id"),
+        selection=_get(data, "ranks", "objects", "parameters", "descriptors"))
+    if prior:
+        record["reference"] = _get(prior, "evidence_id", "revision", "tested", "input_digest", "time_ns", "source")
+        out["comparison"].pop("rows", None)
+    for key in ("raw", "observations", "summary"):
+        out.pop(key, None)
+    for item in (out, out.get("evidence", {})):
+        if len(item.get("missing", [])) > 8:
+            item["missing_count"] = len(item["missing"])
+            item["missing"] = item["missing"][:8]
+    out["record"] = dict(record, answers_digest=digest([record, out["requested"], out["answers"]]))
+
+
 def recorded(c, data):
     from ..verifier import archive
 
@@ -382,13 +470,16 @@ def recorded(c, data):
 
     def load(key):
         entry = book and book.reports.get(key)
-        require(entry, "unknown report", "EVIDENCE_MISSING")
+        if not entry:
+            return None
         doc = entry.read()
         require(doc.get("instance") == c.instance and doc["evidence_id"] == key,
                 "different subject", "STALE_EVIDENCE")
         return doc
 
     doc = load(data["evidence_id"])
+    if doc is None:
+        return unavailable(book, data["evidence_id"], "current")
     slot = c._atomic.slot
     current = (not c.quarantined and not c.lock.locked() and doc["active"] == archive.version(c)
                and doc["tx_id"] == (slot.tx_id if slot else None)
@@ -400,6 +491,13 @@ def recorded(c, data):
     out = result("recorded", "RECORDED", evidence_id=doc["evidence_id"], original_request_id=doc["request_id"],
                  published=c.active_digest, still_applicable=current, tested=doc["tested"], tx_id=doc["tx_id"],
                  instance=doc["instance"], view_version=1, cost=_cost(), missing=missing)
+    if hasattr(book, "retention"):
+        out["retention"] = book.retention(doc["evidence_id"])
+    if data.get("objects"):
+        from .graph_view import replay_context
+        context = replay_context(doc, rows)
+        if context:
+            out["graph_context"] = context
     if not scoped:
         out.update(_get(doc, "summary", "evidence", "selectors", "cleanup"))
         if data.get("detail"):
@@ -410,9 +508,16 @@ def recorded(c, data):
     ranks = (data.get("ranks") or doc.get("requested_scope", {}).get("ranks")
              or [r["rank"] for r in doc.get("facts", ())] or None)
     out["answer_version"] = 1
+    prior = None
     if "compare_to" in data:
         prior = load(data["compare_to"])
+        if prior is None:
+            return unavailable(book, data["compare_to"], "reference")
         reference, absent = _selected(prior, data)
+        if data.get("objects"):
+            context = replay_context(prior, reference)
+            if context:
+                out["reference_graph_context"] = context
         if not data.get("ranks"):
             old_ranks = (prior.get("requested_scope", {}).get("ranks")
                          or [r["rank"] for r in prior.get("facts", ())])
@@ -421,12 +526,7 @@ def recorded(c, data):
         requested = data.get("parameters")
         changes = list(_compare(doc, prior, rows, reference, field_rows=fields, requested=requested))
         if requested:
-            for key in requested:
-                source = "capture" if key.startswith("capture.") else "direct"
-                name = key.removeprefix("capture.")
-                if not any(r.get("field") == name and r.get("source") == source for r in fields):
-                    fields.append(dict(check="parameters", source=source, field=name, result="NOT_COMPARABLE",
-                                       reason="FIELD_NOT_RECORDED"))
+            _fill_fields(fields, data, rows + reference, ranks)
         else:
             fields.extend(_get(r, "check", "rank", "object", "source", "descriptor", "reason", "result", "changed")
                           for r in changes if r["check"] not in ("triton.params", "triton.artifact")
@@ -443,9 +543,17 @@ def recorded(c, data):
                                  expected=expected, compared=compared, complete=compared == expected and expected > 0)
     else:
         out["answers"] = answers.project(rows, doc.get("selectors", {}), ranks, source=doc.get("source"))
-    for item in gaps + (absent if "compare_to" in data else []):
-        out["answers"].append(dict(check="scope", unit="selection", expected=1, measured=0,
-                                   reason="NOT_RECORDED", **item))
+    # Parameter comparisons already include missing ranks, objects and graph
+    # descriptors. Counting raw filter gaps as well would double-charge them.
+    if not data.get("parameters"):
+        for item in gaps + (absent if "compare_to" in data else []):
+            if not any(all(row.get(k) == v for k, v in item.items() if k != "result")
+                       for row in rows + (reference if "compare_to" in data else [])):
+                out["answers"].append(dict(check="scope", unit="selection", expected=1, measured=0,
+                                           reason="NOT_RECORDED", **item))
+    out["requested"] = answers.coverage(out["answers"], "comparison" if "compare_to" in data else "observation")
+    if not scoped and "compare_to" not in data and doc.get("requested"):
+        out["requested"] = doc["requested"]
     out["complete"] = bool(rows and not missing and (scoped or doc["complete"]))
     if "evidence" not in out:
         from .evidence import MISSING
@@ -460,5 +568,7 @@ def recorded(c, data):
         count = sum(map(measured, rows))
         out["evidence"] = dict(scope="recorded", unit="observation", complete=bool(rows and count == len(rows)
                                and not gaps), expected=len(rows)+len(gaps), measured=count)
+    if data.get("compact"):
+        _compact(out, doc, data, prior)
     require(len(encode(out)) <= MAX_OUT - 65536, "reduce report scope", "REPORT_TOO_LARGE")
     return out

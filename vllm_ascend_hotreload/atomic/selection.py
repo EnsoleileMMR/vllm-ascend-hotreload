@@ -20,6 +20,8 @@ FIELDS = re.compile(r"(?:(?:arg|triton)\.|capture\.(?:triton\.)?)?[A-Za-z_][A-Za
 def features():
     return {"verify_selectors": list(NAMES), "view_version": VIEW, "answer_version": 1,
             "recorded_parameters": True, "base_triton": True, "rollback_reference": True,
+            "requested_coverage": True, "triton_argument_types": ["int", "bool"],
+            "compact_record": True, "graph_context": True,
             "execution": list(EXECUTION), **{k: list(v) for k, v in ENUMS.items()},
             "sources": ["direct", "base", "capture"], "max_fields": 32,
             "max_logit_bytes": 262144, "inference": "explicit_only",

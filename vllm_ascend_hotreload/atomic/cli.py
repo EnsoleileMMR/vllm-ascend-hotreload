@@ -8,8 +8,8 @@ from ..managed.cli import _JsonParser, read_spec
 from ..managed.discovery import _candidates
 from ..managed.planner import Rejected
 from vllm_ascend_hotreload.tools.client import Client
-from .protocol import Invalid, require, result, exit_code
-from . import selection
+from .protocol import Invalid, require, result, exit_code, inputs
+from . import diagnostics, selection
 
 
 def _flags(p, fields):
@@ -53,13 +53,13 @@ def parse(argv):
         p = common(subs.add_parser(key, allow_abbrev=False))
         _flags(p, options)
         if key == "verify":
-            _flags(p, "binding:b parameters graph output performance resources:b recovery from_request compare_to")
+            _flags(p, "binding:b parameters graph output performance resources:b recovery from_request compare_to compact:b")
             p.add_argument("--execution", nargs="?", const="entry", choices=selection.EXECUTION)
             p.epilog = ("Use --check or named selectors. Comma lists: --parameters BLOCK_SIZE,grid,artifact "
                         "or arg.NAME or capture.KEY; --graph inventory,binding,capture,replay,route; "
                         "--output tokens,logits; --performance wave. Use --from-request ID with "
                         "--performance reload,pause or --recovery binding,state,graph. "
-                        "Use --recorded --evidence-id ID [--compare-to ID [--parameters NAME]] for saved reports. "
+                        "Use --recorded --evidence-id ID [--compare-to ID [--parameters NAME]] [--compact] for saved reports. "
                         "Use --source base --object NAME for an enrolled original. "
                         "Use --baseline-id ID --reuse with output to compare a restored parent.")
             p.add_argument("--rank", dest="ranks", type=int, action="append")
@@ -92,9 +92,12 @@ def parse(argv):
         op += "." + row.pop("sub")
     elif op == "status" and "request_id" in row:
         row["receipt_id"] = row.pop("request_id")
-    for key in ("spec", "input"):
-        if key in row:
-            row[key] = read_spec(row[key])
+    if "spec" in row:
+        row["spec"] = read_spec(row["spec"])
+    if "input" in row:
+        # Bound raw JSON independently. Measure the canonical wire payload.
+        row["input"] = read_spec(row["input"], limit=128 * 1024)
+        inputs(row["input"])
     keys = {"tx": "tx_id", "plan": "plan_id", "diff": "diff_id", "full": "detail", "input": "inputs",
             "id": "checkpoint_id", "from_checkpoint": "checkpoint_id"}
     return selection.pack(op, {keys.get(k, k): v for k, v in row.items()})
@@ -117,7 +120,7 @@ def main(argv):
         op, options = parse(argv)
         reply = asyncio.run(execute(op, options))
     except (Invalid, Rejected, ValueError, OSError, RecursionError) as exc:
-        reply = result(op, getattr(exc, "code", "INVALID_INPUT"), reason=str(exc)[:300])
+        reply = result(op, getattr(exc, "code", "INVALID_INPUT"), reason=str(exc)[:300], **diagnostics.details(exc))
     reply["seconds"] = round(time.monotonic() - now, 6)
     print(json.dumps(reply, allow_nan=False, ensure_ascii=False, separators=(",", ":")))
     return exit_code(reply)

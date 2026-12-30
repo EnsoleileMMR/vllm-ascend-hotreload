@@ -57,6 +57,36 @@ def _coverage(keys, covered):
                 uncovered=[dict(rank=i, descriptor=d) for i, d in sorted(keys - covered)])
 
 
+def replay_context(doc, rows):
+    """Keep graph-only observations outside the selected object rows and counts."""
+    axes = ("role", "pid", "rank", "epoch", "descriptor", "generation", "program")
+    index = defaultdict(list)
+    for row in doc["observations"]:
+        if row["check"] == "graph.replay":
+            index[tuple(row.get(k) for k in axes)].append(row)
+    entries = {}
+    for link in rows:
+        if link["check"] != "graph.provenance" or not link.get("object"):
+            continue
+        key = tuple(link.get(k) for k in axes)
+        hits = index.get(key, ())
+        if (None in key or len(hits) != 1 or not link.get("capture_window")
+                or link.get("binding") != doc["tested"] or link["result"] not in ("HIT", "NOT_HIT")):
+            continue
+        event = hits[0]
+        count = event.get("terminal")
+        if (type(count) is not int or count < 0 or count != link.get("terminal")
+                or count != event.get("dispatch") or event.get("source") != "replay"
+                or event.get("attribution") != "GRAPH_ONLY" or event["result"] != ("HIT" if count else "NOT_HIT")):
+            continue
+        item = entries.setdefault(key, dict(zip(axes, key), check="graph.replay", attribution="GRAPH_ONLY",
+                                            result=event["result"], terminal=count, dispatch=count,
+                                            evidence_id=doc["evidence_id"], related_objects=[]))
+        if link["object"] not in item["related_objects"]:
+            item["related_objects"].append(link["object"])
+    return list(entries.values())
+
+
 def _route(worker, replay):
     seen = worker.get("routes", {})
     graph = worker["graph"]

@@ -1,10 +1,9 @@
 """Pure wire validation. No Worker, model, or accelerator imports."""
 from math import isfinite
 
-from ..managed.ipc import MAX_IN, encode
 from ..managed.receipts import valid_id
 from vllm_ascend_hotreload.tools import protocol as v2
-from . import selection
+from . import diagnostics, selection
 
 SCHEMA = "hr.agent/3"
 Invalid, require = v2.Invalid, v2.require
@@ -26,7 +25,7 @@ OPTIONS = {
     "receipt": {"from_request", "selection", "view_version"},
     "baseline": {"plan_id", "inputs", "reuse", "positions", "vocab_ids", "max_bytes"},
     "import_reference": {"checkpoint_id", "reference_id"},
-    "last": set(), "recorded": SELECT | {"evidence_id", "compare_to", "view_version", "parameters"},
+    "last": set(), "recorded": SELECT | {"evidence_id", "compare_to", "view_version", "parameters", "compact"},
     "rollback.status": set(), "rollback.info": set(), "rollback.preflight": {"parent_id", "point_id"},
     "rollback.execute": {"parent_id", "point_id", "observe_id"},
     "checkpoint.list": set(), "checkpoint.info": {"name", "checkpoint_id"},
@@ -73,10 +72,13 @@ def _ids(values, *, numbers=False):
 
 
 def inputs(value):
-    if type(value) is dict and value.get("schema") == "hr.input/1":
-        return v2.validate_inputs(value)
     require(type(value) is dict and value.keys() == {"schema", "sampling", "waves"}
-            and value["schema"] == "hr.input/2" and len(encode(value)) <= MAX_IN - 2048, "invalid input")
+            and value["schema"] in ("hr.input/1", "hr.input/2"), "invalid input")
+    rows = value["waves"]
+    require(type(rows) is list and 1 <= len(rows) <= 64, "invalid wave count")
+    if value["schema"] == "hr.input/1":
+        diagnostics.check_bytes(value)
+        return v2.validate_inputs(value)
     p = value["sampling"]
     require(type(p) is dict and {"temperature", "ignore_eos"} <= p.keys() <= {
         "temperature", "ignore_eos", "seed", "top_p", "top_k"}, "invalid sampling")
@@ -85,14 +87,13 @@ def inputs(value):
             "shared execution does not isolate stochastic state", "UNSUPPORTED_SAMPLING")
     require(type(p["ignore_eos"]) is bool and type(p.get("seed", 0)) is int
             and 0 <= p.get("seed", 0) < 2**31, "invalid seed or eos mode")
-    rows = value["waves"]
-    require(type(rows) is list and 1 <= len(rows) <= 64, "invalid wave count")
     for row in rows:
         require(type(row) is dict and {"prompts", "count"} <= row.keys() <= {"prompts", "count", "id"}
                 and valid_id(row.get("id", "wave")) and type(row["count"]) is int and 1 <= row["count"] <= 128
                 and type(row["prompts"]) is list and row["prompts"]
                 and all(type(seq) is list and seq and all(type(t) is int and t >= 0 for t in seq)
                         for seq in row["prompts"]), "invalid wave")
+    diagnostics.check_bytes(value)
 
 
 def validate(op, data):
@@ -128,6 +129,9 @@ def validate(op, data):
     if op == "receipt":
         selection.expand(op, data)
         return
+    if "compact" in data:
+        require("view_version" in data and type(data["compact"]) is bool and not (
+            data["compact"] and data.get("detail")), "compact requires a named record without detail")
     if "parameters" in data:
         require(op == "recorded" and "view_version" in data and "compare_to" in data,
                 "field comparison requires two named reports")

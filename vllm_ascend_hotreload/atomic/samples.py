@@ -1,4 +1,5 @@
 """Explicit, expiring output samples. Never a source of executable history."""
+from collections import OrderedDict
 from dataclasses import dataclass
 from time import monotonic
 from uuid import uuid4
@@ -89,6 +90,19 @@ class Store(tools.Store):
     def __init__(self):
         super().__init__()
         self.compared = None
+        self.evictions = OrderedDict()
+
+    def evicted(self, key, reason):
+        self.evictions[key] = reason
+        while len(self.evictions) > 2 * self.report_limit:
+            self.evictions.popitem(last=False)
+
+    def retention(self, key=None):
+        keys = list(self.reports)
+        return dict(policy="FIFO", reports=len(keys), bytes=sum(len(r.data) for r in self.reports.values()),
+                    max_reports=self.report_limit, max_bytes=self.byte_limit,
+                    newer_reports=len(keys)-keys.index(key)-1 if key in self.reports else None,
+                    evicted_by=self.evictions.get(key))
 
     def put(self, item):
         key = uuid4().hex

@@ -6,7 +6,7 @@ from uuid import uuid4
 from ..live import definition_history as history, transaction as tx, trial_state, tx_metrics
 from ..live.tool_service import isolate
 from ..managed.planner import digest
-from . import recovery
+from . import diagnostics, recovery
 from .protocol import require, result
 
 
@@ -27,6 +27,7 @@ def stamp(rows):
     return [dict(rank=r["rank"], role=r["role"], pid=r["pid"], epoch=r["epoch"], stage=r["stage"],
                  binding=(r.get("active") or {}).get("digest", "base"), storage=digest(r["resources"]),
                  graph=digest(r["graph"].get("entries", {})), generation=r["graph"]["rebuilds"],
+                 graph_kind=r["graph"].get("kind"), graph_entries=len(r["graph"].get("entries", {})),
                  graph_ready=r["graph"]["ready"], probe_active=r["probe_active"]) for r in rows]
 
 
@@ -62,7 +63,8 @@ def rollback_info(c, *, detail=False):
     ok = bool(point and c.gate.open and not c.quarantined and c._atomic.slot is None)
     data = {key: point.get(key) if point else None for key in ("point_id", "parent_id", "publication_id")}
     if detail and point:
-        data.update(spec=point["spec"], recapture=point["recapture"], participants=point["participants"])
+        data.update(spec=point["spec"], recapture=point["recapture"], participants=point["participants"],
+                    **point.get("impact", {}))
     return dict(**data, depth=int(point is not None), available=ok, history_policy="single",
                 consumed=bool(getattr(c, "rollback_consumed", False)), published=c.active_digest,
                 revision=c.epoch, gate_open=c.gate.open, isolated=bool(c.quarantined))
@@ -91,6 +93,7 @@ async def preflight(c, data, *, describe=True):
         base = info["parent_id"] == "base"
         names = sorted(set.intersection(*(set(r.get("base_available", [])) for r in rows))) if base else []
         info["observable"] = dict(source="base" if base else "direct", base_kernels=names,
+                                  affected_base_kernels=sorted(set(names).intersection(info.get("affected_objects", ()))),
                                   capture_requires_arm=bool(info["recapture"]),
                                   capture=["graph.capture", "parameters"] if info["recapture"] else [],
                                   inference="explicit_only", guaranteed_hit=False)
@@ -129,6 +132,8 @@ class Candidate:
         self.reference_parent = self.restored_link = None
         self.timings = {}
         self.recapture_ns = {}
+        self.compiler = diagnostics.compilation([], self.tx_id, None)
+        self.impact = c._atomic.point.get("impact", {}) if undo else {}
         self.decided, self.preparing = False, False
         self.captures = []
         self.candidate = None
@@ -194,6 +199,7 @@ class Candidate:
         t = perf_counter_ns()
         try:
             rows = await tx.ranks(self.c, action, self.options.copy())
+            self.compiler = diagnostics.compilation(rows, self.tx_id, action)
             if any("recapture_ns" in r for r in rows):
                 self.recapture_ns[action] = [r.get("recapture_ns") for r in rows]
             return rows
@@ -205,7 +211,7 @@ class Candidate:
         # and the recapture span includes retirement and synchronization.
         return dict(requests=0, extra_requests=0, transaction_phases_ns=self.timings.copy(),
                     rank_recapture_ns=self.recapture_ns.copy(),
-                    triton_compile_ns=None)
+                    triton_compile_ns=self.compiler["ns"], triton_compilation=self.compiler)
 
     def check_current(self, groups):
         c = self.c
@@ -254,6 +260,8 @@ class Candidate:
             self.options["building"] = True
             built = await self.phase("rebuild")
             self.built = inspect(c, built, stage="built", target=self.candidate)
+            if not self.undo:
+                self.impact = recovery.impact(self.spec, before, built)
             for old, now, row in zip(self.initial, self.built, built):
                 confirmed(old["pid"] == now["pid"] and now["generation"] == old["generation"] + int(self.graphs)
                           and (self.graphs or old["graph"] == now["graph"])
@@ -324,7 +332,7 @@ class Candidate:
             self.new_point = dict(publication_id=self.tx_id, point_id=uuid4().hex, version=self.candidate,
                                   spec=self.spec, revision=c.epoch+1, recapture=self.graphs,
                                   parent_id=self.parent, plan_id=self.plan_id, participants=self.initial,
-                                  runtime=self.out["plan"])
+                                  runtime=self.out["plan"], impact=self.impact)
             if self.reference_parent and "trial_buffers" not in self.out:
                 self.new_point["reference_parent"] = self.reference_parent
         elif c._atomic.point.get("reference_parent") and "trial_buffers" not in self.out:
@@ -369,12 +377,14 @@ class Candidate:
         c.gate.open = True
         return result("abort" if op == "expired" else op, code, tx_id=self.tx_id, reason=reason,
                       published=self.parent, resident=self.parent, gate_open=True,
+                      restored_objects=self.impact.get("affected_objects", []), impact=self.impact,
                       cleanup={"confirmed": True}, integrity=self.integrity(after),
                       verification=self.verification(), timings_ns=self.timings,
                       admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns, cost=self.cost(), **verified)
 
     def integrity(self, rows):
         return dict(participants=rows, managed_state_restored=True, restored=True, cleanup_confirmed=True,
+                    graph_scope=recovery.graph_scope(self.initial, rows),
                     checkpoint=self.out.get("trial_buffers", {}).get("verified"),
                     inference_verification="UNVERIFIED", requests=0)
 
@@ -388,6 +398,7 @@ class Candidate:
                        prior_version=self.parent, version=actual, before=self.initial, after=rows,
                        expected_revision=c.epoch, revision=epoch, point_digest=digest(self.new_point),
                        decision="restore" if not self.decided else "rollback" if self.undo else "commit",
+                       impact=self.impact,
                        **trial_state.attestation(self.out))
         self.receipt = receipt
         self.guard = dict(tx_id=self.tx_id, receipt_id=digest(receipt), revision=epoch)

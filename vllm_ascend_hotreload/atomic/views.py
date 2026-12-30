@@ -1,4 +1,5 @@
 """Small, policy-free summaries over the very same rows stored for V3 replay."""
+from ..managed.ipc import encode
 from .selection import parameters, VIEW
 
 _KEYS = ("object", "rank", "descriptor", "generation", "program", "source", "site")
@@ -43,6 +44,17 @@ def sample(event, field):
     return dict(item, actual=actual, value_source=source if actual is not None else None)
 
 
+def value_counts(samples):
+    """A distribution is useful even when per-invocation pairing is impossible."""
+    counts = {}
+    for sample_value in samples:
+        value = _pick(sample_value, "actual", "compiled")
+        entry = counts.setdefault(encode(value), dict(value, count=0))
+        entry["count"] += sample_value["count"]
+    return dict(value_counts=list(counts.values())[:8], distinct_values=len(counts),
+                values_truncated=len(counts) > 8)
+
+
 def _field(row, field):
     """Host dispatch, compiled options and actual device execution stay distinct."""
     key = field.removeprefix("triton.")
@@ -79,9 +91,11 @@ def _field(row, field):
         item.update(samples[0])
     else:
         # No single representative value may hide a conflicting invocation.
-        item.update(samples=samples[:8], variants=len(samples), truncated=len(samples) > 8)
-        if all(s["actual"] == samples[0]["actual"] for s in samples):
-            item["actual"] = samples[0]["actual"]
+        item.update(samples=samples[:8], variants=len(samples), truncated=len(samples) > 8,
+                    **value_counts(samples))
+        for k in ("actual", "value_source", "compiled"):
+            if k in samples[0] and all(encode(s.get(k)) == encode(samples[0][k]) for s in samples):
+                item[k] = samples[0][k]
     return item
 
 
@@ -190,11 +204,17 @@ def project(data, rows, graph=None):
     if params:
         summary["parameters"] = _collapse(params)
     missing = [fact for ok, fact in facts if not ok]
-    for name in s.keys() - summary.keys():
-        missing.append(dict(check=name, result="NOT_OBSERVED"))
+    absent = [dict(check=name, result="NOT_OBSERVED") for name in sorted(s.keys() - summary.keys())]
+    missing.extend(absent)
     total = sum(ok for ok, _ in facts) + len(missing)
-    from .answers import project as answers
+    from . import answers
+    items = answers.project(rows, s, data.get("ranks"), source=data.get("source"))
+    # A graph gap can concern a missing descriptor with no corresponding row.
+    if graph and not graph["complete"]:
+        known = {(r.get("rank"), r.get("descriptor"), r["result"]) for r in missing}
+        absent.extend(dict(gap, check=gap.get("check", "graph")) for gap in graph["missing"]
+                      if (gap.get("rank"), gap.get("descriptor"), gap["result"]) not in known)
     return dict(view_version=VIEW, answer_version=1, selectors=s, summary=summary,
-                answers=answers(rows, s, data.get("ranks"), source=data.get("source")), evidence=dict(
+                answers=items, requested=answers.coverage(items, "observation", extra=absent), evidence=dict(
         scope="selected", complete=bool(total and not missing and (graph is None or graph["complete"])),
         expected=total, measured=total-len(missing), missing=missing))

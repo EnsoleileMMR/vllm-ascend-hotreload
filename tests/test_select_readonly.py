@@ -34,7 +34,13 @@ class ReadOnly(unittest.IsolatedAsyncioTestCase):
         aborted = await self.call("abort", "ABORTED", tx_id=self.tx)
         view = await self.receipt(aborted["request_id"], recovery=["binding", "graph", "state"])
         self.assertEqual(view["summary"]["recovery"]["state"]["result"], "NOT_APPLICABLE")
-        self.assertEqual(view["evidence"]["missing"], [{"check": "recovery.state", "result": "NOT_APPLICABLE"}])
+        self.assertEqual(view["evidence"]["missing"], [])
+        self.assertEqual(view["not_applicable"], ["recovery.state"])
+        self.assertTrue(view["requested"]["complete"])
+        self.assertEqual(view["requested"]["measured"], 2)
+        graph = view["summary"]["recovery"]["graph"]
+        self.assertEqual(graph["replay"], "NOT_OBSERVED")
+        self.assertEqual([r["rebuilt_descriptors"] for r in graph["by_rank"]], [2, 2])
         participants = view["summary"]["recovery"]["graph"]["participants"]
         self.assertEqual([r["generation"] for r in participants], [2, 2])
         self.assertEqual(view["cost"]["requests"], 0)

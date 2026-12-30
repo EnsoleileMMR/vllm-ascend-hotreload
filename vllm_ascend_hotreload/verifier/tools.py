@@ -11,6 +11,9 @@ from vllm_ascend_hotreload.tools.protocol import require, Invalid
 
 class Store:
     """Small immutable reports only. Neither LRU owns the actual parent credential."""
+    report_limit = 64
+    byte_limit = 8 * 1024**2
+
     def __init__(self):
         self.samples = OrderedDict()
         self.reports = OrderedDict()
@@ -22,11 +25,17 @@ class Store:
         report["time_ns"] = time_ns()
         rec = archive.Record.seal(report)
         self.reports[key] = rec
-        while len(self.reports) > 64 or (len(self.reports) > 1
-                                        and sum(len(r.data) for r in self.reports.values()) > 8 * 1024**2):
-            self.reports.popitem(last=False)
+        size = sum(len(r.data) for r in self.reports.values())
+        while len(self.reports) > self.report_limit or (len(self.reports) > 1 and size > self.byte_limit):
+            count = len(self.reports)
+            old, removed = self.reports.popitem(last=False)
+            self.evicted(old, "REPORT_LIMIT" if count > self.report_limit else "BYTE_LIMIT")
+            size -= len(removed.data)
         self.latest = (c.light_archive.recent, rec)
         return rec.read()
+
+    def evicted(self, key, reason):
+        """V3 can retain a bounded reason without extending the report lifetime."""
 
     def reference(self, key):
         rec = self.samples.get(key)

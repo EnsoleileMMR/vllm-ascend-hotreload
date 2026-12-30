@@ -19,6 +19,9 @@ def enroll(owner, patch):
     if not joint or not joint.launches or owner.role != "worker" or owner.active or owner.layers:
         return
     registry = dict(getattr(owner, "_base_launchers", {}))
+    # The first transition already owns these exact cold bindings. Store only
+    # their digests on this patch. A later, unrelated patch has no such credit.
+    patch._cold_bindings = {}
     bypass = {row.symbol for row in joint.executors.sites.values()}
     for symbol in joint.launches:
         module, _, name = symbol.rpartition(".")
@@ -37,9 +40,47 @@ def enroll(owner, patch):
             original = joint.recipe.get("original_parameters", {}).get(symbol, {})
             params = {k: v for k, v in original.items() if type(v) is int}
             registry[symbol] = ref(live), ref(kernel), digest(launcher_identity(kernel)), params
+            patch._cold_bindings[symbol] = registry[symbol][2]
         except (AttributeError, TypeError, ValueError, RuntimeError):
             registry[symbol] = "UNOBSERVABLE"
     owner._base_launchers = dict(list(registry.items())[-512:])
+
+
+def call_linker():
+    """Recognise one direct kernel[grid](...) site in the same live global helper.
+
+    A helper's code may be replaced in place and its line numbers may move.
+    Only the function object, globals and terminal verified at dispatch survive
+    that change. Do not normalise aliases, multiple uses or compiled-cache paths.
+    """
+    import dis
+    from types import FunctionType
+    from ..live.kernel_window import _terminal
+    cache = {}
+
+    def link(frame, symbol, kernel):
+        module, _, leaf = symbol.rpartition(".")
+        code, scope = frame.f_code, frame.f_globals
+        fn = scope.get(code.co_name)
+        if (scope.get("__name__") != module or not isinstance(fn, FunctionType)
+                or fn.__code__ is not code or fn.__globals__ is not scope
+                or fn.__qualname__ != code.co_name or fn.__module__ != module):
+            return None
+        launcher = scope.get(leaf)
+        if launcher is None or _terminal(launcher) is not kernel:
+            return None
+        key = (id(code), id(fn), symbol, frame.f_lineno)
+        if key not in cache and len(cache) < 512:
+            uses, line = [], None
+            for op in dis.get_instructions(code):
+                if op.starts_line is not None:
+                    line = op.starts_line
+                if op.opname == "LOAD_GLOBAL" and op.argval == leaf:
+                    uses.append(getattr(getattr(op, "positions", None), "lineno", line))
+            cache[key] = (digest([symbol, id(scope), id(fn), fn.__qualname__])
+                          if uses == [frame.f_lineno] else None)
+        return cache.get(key)
+    return link
 
 
 def available(owner):
