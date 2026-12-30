@@ -50,15 +50,26 @@ def _recovery(saved, fields):
                          and all("saved" in f and "post" in f and f["saved"] == f["post"] for f in data["fields"]))
                 view[key] = dict(result="OBSERVED" if valid else "INCOMPLETE", proof=data)
             else:
-                expected = bool(integrity.get("checkpoint") or decision.get("checkpoint_id"))
-                view[key] = dict(result="NOT_RECORDED" if expected else "NOT_APPLICABLE")
+                # Missing attestation is not proof of absence. V3 abort/rollback
+                # explicitly store checkpoint=None for an unprotected scope.
+                excluded = ("checkpoint_id" not in decision and (
+                    "checkpoint" in integrity and integrity["checkpoint"] is None
+                    or saved["code"] == "CHECKPOINT_RESTORED" and integrity.get("data") == "NOT_APPLICABLE"))
+                view[key] = dict(result="NOT_APPLICABLE" if excluded else "NOT_RECORDED")
         else:
             names = ("binding", "epoch", "storage") if key == "binding" else ("graph", "generation", "graph_ready")
             rows = [_get(r, "rank", "pid", *names) for r in participants]
             complete = all(all(r.get(k) is not None for k in names) for r in rows)
             view[key] = dict(result="OBSERVED" if complete else "INCOMPLETE", participants=rows)
             if key == "graph":
-                view[key].update(integrity.get("graph_scope", {}), replay="NOT_OBSERVED")
+                from .recovery import graph_scope
+                before = decision.get("before")
+                if before and len(before) == len(participants) and all(
+                        "generation" in r and "graph_entries" in r for r in before + participants):
+                    view[key].update(graph_scope(before, participants))
+                elif not decision:
+                    view[key].update(integrity.get("graph_scope", {}))
+                view[key]["replay"] = "NOT_OBSERVED"
             elif key == "binding" and saved["code"] in ("ROLLED_BACK", "ABORTED"):
                 impact = decision.get("impact", saved.get("impact", {}))
                 view[key].update(impact=impact, restored_objects=impact.get("affected_objects", []))
@@ -200,7 +211,8 @@ _FILTERS = (("rank", "ranks"), ("object", "objects"), ("descriptor", "descriptor
 
 def _selected(doc, data):
     filters = {k: data[a] for k, a in _FILTERS if a in data}
-    rows = [r for r in doc["observations"] if all(r.get(k) in values for k, values in filters.items())]
+    include = {k: set(values) for k, values in filters.items()}
+    rows = [r for r in doc["observations"] if all(r.get(k) in values for k, values in include.items())]
     gaps = []
     if filters:
         require(prod(map(len, filters.values())) <= 4096, "reduce history filter", "BUDGET_EXCEEDED")
@@ -400,13 +412,12 @@ def _compare(now, old, current, reference, *, field_rows=None, requested=None):
         yield dict(row, result="NOT_COMPARABLE", reason=reason)
 
 
-def _fill_fields(fields, data, records, ranks):
-    """Expand missing field groups, including a completely absent object/descriptor.
+def _field_scope(data, records, ranks):
+    """Bound the requested product before generating any field comparisons.
 
-    Rank holes within an existing group are handled by answers._merge. Do not
-    require Python arguments on a known Triton target in an implicit mixed query.
+    Use the same backend separation as a combined collect. Never discard
+    unknown targets or an explicitly selected wrong backend.
     """
-    present = {(f.get("object"), f["field"], f.get("source"), f.get("descriptor")) for f in fields}
     kinds = {"python": set(), "triton": set()}
     descriptors = set()
     for r in records:
@@ -419,27 +430,50 @@ def _fill_fields(fields, data, records, ranks):
             kinds[kind].add(r["object"])
         if r.get("descriptor") is not None:
             descriptors.add(r["descriptor"])
-    budget = 0
+    budget, groups = 0, []
+    mixed = all(kinds.values()) and len({k.startswith("arg.") for k in data["parameters"]}) == 2
     for key in data["parameters"]:
         source = "capture" if key.startswith("capture.") else "direct"
         name = key.removeprefix("capture.")
         kind = "python" if key.startswith("arg.") else "triton"
         objects = data.get("objects") or sorted(kinds[kind]) or [None]
+        if mixed and data.get("objects"):
+            other = kinds["triton" if kind == "python" else "python"]
+            objects = [o for o in objects if o not in other or o in kinds[kind]]
         shapes = (data.get("descriptors") or sorted(descriptors) or [None]) if source == "capture" else [None]
         budget += len(objects) * len(shapes) * len(ranks or [None])
         require(budget <= 16384, "reduce comparison scope", "BUDGET_EXCEEDED")
-        for obj, desc in product(objects, shapes):
-            if (obj, name, source, desc) in present:
-                continue
+        groups.extend((obj, name, source, desc) for obj, desc in product(objects, shapes))
+    return groups
+
+
+def _fill_fields(fields, groups, ranks):
+    # Within an existing group, answers._merge already represents absent ranks.
+    present = {(f.get("object"), f["field"], f.get("source"), f.get("descriptor")) for f in fields}
+    for obj, name, source, desc in groups:
+        if (obj, name, source, desc) not in present:
             for rank in ranks or [None]:
                 head = dict(object=obj, descriptor=desc, rank=rank)
                 fields.append(dict(check="parameters", source=source, field=name, result="NOT_COMPARABLE",
                                    reason="FIELD_NOT_RECORDED", **{k: v for k, v in head.items() if v is not None}))
 
 
+def _scope_gaps(items, gaps, data):
+    """Do not duplicate a missing rank or a filter absent on both sides."""
+    axes = [k for k, field in _FILTERS if field in data]
+    seen = {tuple(rank if k == "rank" else item.get(k) for k in axes)
+            for item in items for rank in item.get("ranks", [None])}
+    for gap in gaps:
+        key = tuple(gap.get(k) for k in axes)
+        if key not in seen:
+            seen.add(key)
+            items.append(dict(check="scope", unit="selection", expected=1, measured=0,
+                              reason="NOT_RECORDED", **gap))
+
+
 def unavailable(book, key, side):
     from .samples import Store
-    retention = (book or Store()).retention(key)
+    retention = (book if hasattr(book, "retention") else Store()).retention(key)
     reason = "EVICTED" if retention["evicted_by"] else "UNKNOWN_OR_EXPIRED"
     return result("recorded", "EVIDENCE_MISSING", reason=reason, unavailable_side=side,
                   evidence_id=key, retention=retention, cost=_cost(), complete=False,
@@ -449,7 +483,8 @@ def unavailable(book, key, side):
 def _compact(out, doc, data, prior):
     """Portable facts for an Agent log, with no executable or recovery authority."""
     record = dict(schema="hr.observation/1", authority="AUDIT_ONLY", **_get(
-        doc, "instance", "evidence_id", "revision", "tested", "input_digest", "time_ns", "source", "tx_id"),
+        doc, "instance", "evidence_id", "revision", "tested", "input_digest", "time_ns", "source", "tx_id",
+        "token_digest", "selectors", "requested_scope"),
         selection=_get(data, "ranks", "objects", "parameters", "descriptors"))
     if prior:
         record["reference"] = _get(prior, "evidence_id", "revision", "tested", "input_digest", "time_ns", "source")
@@ -508,7 +543,7 @@ def recorded(c, data):
     ranks = (data.get("ranks") or doc.get("requested_scope", {}).get("ranks")
              or [r["rank"] for r in doc.get("facts", ())] or None)
     out["answer_version"] = 1
-    prior = None
+    prior, absent = None, []
     if "compare_to" in data:
         prior = load(data["compare_to"])
         if prior is None:
@@ -524,9 +559,10 @@ def recorded(c, data):
             ranks = sorted(set(ranks or ()) | set(old_ranks)) or None
         fields = []
         requested = data.get("parameters")
+        groups = _field_scope(data, rows + reference, ranks) if requested else None
         changes = list(_compare(doc, prior, rows, reference, field_rows=fields, requested=requested))
         if requested:
-            _fill_fields(fields, data, rows + reference, ranks)
+            _fill_fields(fields, groups, ranks)
         else:
             fields.extend(_get(r, "check", "rank", "object", "source", "descriptor", "reason", "result", "changed")
                           for r in changes if r["check"] not in ("triton.params", "triton.artifact")
@@ -545,12 +581,8 @@ def recorded(c, data):
         out["answers"] = answers.project(rows, doc.get("selectors", {}), ranks, source=doc.get("source"))
     # Parameter comparisons already include missing ranks, objects and graph
     # descriptors. Counting raw filter gaps as well would double-charge them.
-    if not data.get("parameters"):
-        for item in gaps + (absent if "compare_to" in data else []):
-            if not any(all(row.get(k) == v for k, v in item.items() if k != "result")
-                       for row in rows + (reference if "compare_to" in data else [])):
-                out["answers"].append(dict(check="scope", unit="selection", expected=1, measured=0,
-                                           reason="NOT_RECORDED", **item))
+    if not data.get("parameters") and (gaps or absent):
+        _scope_gaps(out["answers"], gaps + absent, data)
     out["requested"] = answers.coverage(out["answers"], "comparison" if "compare_to" in data else "observation")
     if not scoped and "compare_to" not in data and doc.get("requested"):
         out["requested"] = doc["requested"]

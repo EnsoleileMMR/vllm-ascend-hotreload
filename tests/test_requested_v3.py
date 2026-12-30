@@ -87,6 +87,22 @@ class Requested(TestCase):
         self.assertIs(events.export()[-1]["parameters"]["FLAG"], False)
         self.assertTrue(events.export()[-1]["capture"])
 
+    def test_mixed_comparison_and_filter_gaps_are_counted_once(self):
+        a = pair(256, ["BLOCK_SIZE", "arg.n"])
+        for i in (0, 1):
+            a["observations"].append(dict(check="python.execution", role="worker", rank=i, pid=57+i,
+                source="direct", object="py", result="HIT", count=1, kind="python",
+                arguments=dict(n=dict(result="OBSERVED", samples=[dict(value=1)]))))
+        q = compare(a, a, objects=["py", "kernel"], parameters=["BLOCK_SIZE", "arg.n"])
+        self.assertTrue(q["requested"]["complete"], q["answers"])
+        self.assertEqual(q["requested"]["expected"], 4)
+        q = compare(a, a, objects=["py", "kernel", "absent"], parameters=["BLOCK_SIZE", "arg.n"])
+        self.assertEqual(q["requested"]["missing_count"], 4)
+        q = compare(a, a, objects=["absent"], ranks=[1])
+        self.assertEqual(q["requested"]["missing_count"], 1)
+        q = compare(a, a, objects=["kernel"], ranks=[0, 1, 2])
+        self.assertEqual(q["requested"]["missing_count"], 1)
+
     def test_measured_field_does_not_need_unrelated_installed_argument(self):
         a = pair(128, ["grid"])
         for r in a["observations"]:
@@ -156,6 +172,20 @@ class ColdBinding(TestCase):
 
 
 class History(TestCase):
+    def test_only_an_explicit_no_data_contract_is_not_applicable(self):
+        participant = dict(role="worker", stage="clean", rank=0, pid=77, graph_ready=True,
+                           binding="base", probe_active=False)
+        proof = dict(participants=[participant], managed_state_restored=True,
+                     restored=True, cleanup_confirmed=True)
+        saved = dict(code="ABORTED", published="base", integrity=proof)
+        for checkpoint in ({}, {"checkpoint": False}, {"checkpoint": True}):
+            proof.update(checkpoint)
+            self.assertEqual(readonly._recovery(saved, ["state"])["state"]["result"], "NOT_RECORDED")
+        proof["checkpoint"] = None
+        self.assertEqual(readonly._recovery(saved, ["state"])["state"]["result"], "NOT_APPLICABLE")
+        saved["transaction"] = dict(checkpoint_id="protected")
+        self.assertEqual(readonly._recovery(saved, ["state"])["state"]["result"], "NOT_RECORDED")
+
     def test_replay_context_is_bound_to_one_rank_and_program(self):
         meta = dict(role="worker", epoch=1, pid=77, rank=0, descriptor="1", generation=5, program="x", terminal=2)
         link = dict(meta, check="graph.provenance", object="k", capture_window="w", binding="v", result="HIT")

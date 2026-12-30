@@ -2,7 +2,7 @@
 import re
 
 from ..managed.ipc import MAX_IN, encode
-from ..tools.protocol import Invalid
+from vllm_ascend_hotreload.tools.protocol import Invalid
 
 INPUT_LIMIT = MAX_IN - 2048
 
