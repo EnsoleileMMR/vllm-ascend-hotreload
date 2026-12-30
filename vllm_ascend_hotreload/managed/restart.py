@@ -434,7 +434,7 @@ def _optional_profile(key, path, before, after, graphs):
     return True
 
 
-def analyze(snapshot, *, allow_triton=False):
+def analyze(snapshot, *, allow_triton=False, restore=frozenset()):
     edits, blockers = [], []
     for f in snapshot.files:
         if f.role == "support":
@@ -450,7 +450,7 @@ def analyze(snapshot, *, allow_triton=False):
             blockers.append({"path": f.path, "code": "MODULE_" + f.operation.upper()})
             continue
         try:
-            changes = analyze_all(f.path, f.before, f.after, complete=True)
+            changes = analyze_all(f.path, f.before, f.after, complete=True, restore=restore)
         except Rejected as exc:
             blockers.append(_blocker(f, exc))
             continue

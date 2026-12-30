@@ -176,7 +176,7 @@ class Participant:
         if isinstance(patch, Binding):
             self._owner(patch.site)
         elif isinstance(patch, Definitions):
-            if self.light or patch.monitored:
+            if self.light or patch.monitored or getattr(patch, "_atomic_binding", False):
                 from .light_owners import check as check_owners
             else:
                 from .discovery import check_owners
@@ -289,7 +289,7 @@ class Participant:
             raise ValueError("Worker RSS too high for a new trial")
         return result
 
-    def _candidate(self, plan, resolved=None, *, diff_coverage=False):
+    def _candidate(self, plan, resolved=None, *, diff_coverage=False, plain=False):
         if plan.targets:
             from .definition_history import configured
             # A detached JIT can hold its trial's source and executable
@@ -297,7 +297,7 @@ class Participant:
             standby = self._jit_standby if self.managed and configured() == "multi" else None
             patch = packages.build_family(plan, resolved or discover(self.runner), diff_coverage=diff_coverage,
                                           prior=self.active.joint if isinstance(self.active, Definitions) else None,
-                                          standby=standby,
+                                          standby=standby, plain=plain,
                                           roots=(self.worker, self.runner) if self.role == "worker" else ())
             if isinstance(self.active, Definitions) and not patch.covers(self.active):
                 raise ValueError("wrong predecessor code")
@@ -505,6 +505,13 @@ class Participant:
             # A host-only ownership transfer after the synchronized commit.
             return self.transition(action, data)
         if action == "status":
+            if data.get("checkpoint_identity") and self.managed:
+                from ..atomic.sources import rank_environment
+                from .tool_window import inspect
+                return dict(inspect(self, data), origin=rank_environment())
+            if data.get("checkpoint_origins") and self.managed:
+                from ..atomic.startup import origins
+                return dict(self.status(), startup=origins())
             if data.get("tool_inventory") and self.managed:
                 from .tool_window import inspect
                 return inspect(self, data)
@@ -549,6 +556,9 @@ class Participant:
 
     def transition(self, action, data):
         """Shared staged switch, entered only after the owning process is drained."""
+        if data.get("atomic") and self.managed and action in ("install", "rebuild", "abort", "commit"):
+            from ..atomic.participant import transition
+            return transition(self, action, data)
         if action in ("tool-open", "tool-close"):
             from .tool_window import observe
             return observe(self, action, data)
@@ -570,6 +580,7 @@ class Participant:
         return result
 
     def _switch(self, action, data):
+        capture_event = None
         if action == "retire":
             from .definition_history import retire
             return retire(self, data)
@@ -592,7 +603,8 @@ class Participant:
             else:
                 plan = self._classify(data["spec"], resolved=resolved)
             start = time.perf_counter_ns()
-            patch = None if undo else self._candidate(plan, resolved, diff_coverage=data.get("diff_coverage", False))
+            patch = None if undo else self._candidate(plan, resolved, diff_coverage=data.get("diff_coverage", False),
+                                                      **({"plain": True} if data.get("atomic") else {}))
             elapsed = time.perf_counter_ns() - start
             self.light, self.collected = data.get("light") is True, False
             self.plan, self.before, self.pending = plan, self.active, patch
@@ -715,6 +727,9 @@ class Participant:
                 if data.get("building") and self.plan.recapture:
                     self._recapture()
                 self._watch_replay()
+            elif data.get("atomic") and data.get("building") and self.plan.recapture:
+                from ..atomic.participant import rebuild
+                capture_event = rebuild(self, data, reverting=self.pending is not None)
             elif data.get("building") and self.plan.recapture:
                 self._restore_graph()
         else:
@@ -723,6 +738,10 @@ class Participant:
         self.light = False
         self.stage = "clean"
         result = self.status()
+        if capture_event is not None:
+            from ..verifier.model import digest
+            result["capture_event"] = dict(capture_event, graph_id=digest(result["graph"]["entries"]),
+                                           generation=result["graph"]["rebuilds"])
         if self.parent_probe is not None:
             result["parent_proof"] = self.parent_probe.snapshot()
         return result

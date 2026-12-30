@@ -136,7 +136,11 @@ class Restored:
         else:
             members = getattr(patch, "members", (patch,))
             by_code = {}
-            if entries is None:
+            jit_only = only and joint and set(only).issubset(joint.launches)
+            if jit_only:
+                # No Python listener for a selection of terminal dispatch sites.
+                monitor = True
+            elif entries is None:
                 self.stack.callback(self.window.close)
                 monitor = self.window.claim()
             else:

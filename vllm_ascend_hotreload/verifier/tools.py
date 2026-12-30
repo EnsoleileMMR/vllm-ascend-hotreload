@@ -138,8 +138,9 @@ def _payload(slot, role, resources=False):
     return params
 
 
-async def inventory(c, slot=None, *, resources=False):
-    return {role: await call(c, "status", _payload(slot, role, resources))
+async def inventory(c, slot=None, *, resources=False, base=None):
+    extra = {"atomic": True, "base_observation": base} if base else {}
+    return {role: await call(c, "status", dict(_payload(slot, role, resources), **extra))
             for role, call in _roles(c, slot).items()}
 
 
@@ -163,33 +164,35 @@ def _check(c, groups, doc, slot):
         raise tx.Uncertain("unattributed execution object")
 
 
-async def _observe(c, slot, data, doc, batch, window, credit):
+async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, check=None, window_options=None):
+    check = check or _check
     checks = set(data.get("checks", ()))
     watched = "graph" in checks
-    probe = bool(checks & {"execution", "graph", "kernel"})
+    probe = bool(checks & {"execution", "graph", "kernel", "numeric"})
     before, after, opened = {}, {}, {}
     spans = {"open_ns": 0, "close_ns": 0, "inventory_ns": 0, "inference_ns": 0}
     started = perf_counter_ns()
     resources = "resources" in checks
+    selection = (window_options or {}).get("base_observation")
     if not probe:
-        before = await inventory(c, slot, resources=resources and not batch)
+        before = await inventory(c, slot, resources=resources and not batch, base=selection)
         spans["inventory_ns"] = perf_counter_ns() - started
     try:
         if probe:
             for role, call in _roles(c, slot).items():
                 args = dict(_payload(slot, role, resources), window_id=window, checks=sorted(checks),
                             objects=data.get("objects", []), watch_graph=watched and role == "worker",
-                            credit=credit)
+                            credit=credit, **(window_options or {}))
                 opened[role] = (call, args)
                 before[role] = await call(c, "tool-open", args)
                 if any(row.get("observed_tx") != window or not row.get("entered") for row in before[role]):
                     raise tx.Uncertain("incorrect window ownership")
             spans["open_ns"] = perf_counter_ns() - started
-        _check(c, before, doc, slot)
+        check(c, before, doc, slot)
         start = perf_counter_ns()
         output = None
         if batch:
-            driver = active.Inference(c)
+            driver = driver or active.Inference(c)
             driver.tracking = {"submitted": 0, "completed": 0}
             if slot:
                 driver.window_deadline = slot.deadline
@@ -228,9 +231,9 @@ async def _observe(c, slot, data, doc, batch, window, credit):
                         raise tx.Uncertain("invalid probe window or cleanup")
     if not probe:
         started = perf_counter_ns()
-        after = await inventory(c, slot, resources=resources) if batch else before
+        after = await inventory(c, slot, resources=resources, base=selection) if batch else before
         spans["inventory_ns"] += perf_counter_ns() - started
-    _check(c, after, doc, slot)
+    check(c, after, doc, slot)
     if identity(before) != identity(after):
         raise tx.Uncertain("bindings, graph or process changed during observation")
     return before, after, output, watched, spans

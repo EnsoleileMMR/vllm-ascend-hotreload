@@ -14,12 +14,16 @@ def _entries(owner, data):
     if owner.replay or owner.observer or owner.parent_probe or owner.recovery_tx:
         raise RuntimeError("another observation owns this participant")
     if pending is not None:
-        if (not pending or pending != owner.tx or owner.stage != "built" or not owner.light
+        if (not pending or pending != owner.tx or owner.stage != "built"
+                or not (owner.light or getattr(owner, "_atomic_tx", None) == pending)
                 or not owner.collected or owner.pending is not owner.active or not owner.active.sealed):
             raise RuntimeError("not a sealed candidate")
         return [(owner.active, owner.plan)]
     if owner.tx or owner.stage != "clean" or owner.pending:
         raise RuntimeError("no stable view")
+    if data.get("atomic") and data.get("base_observation"):
+        from ..atomic.base import entries
+        return entries(owner, data["base_observation"])
     return programs(owner)
 
 
@@ -58,6 +62,9 @@ def inspect(owner, data):
         row["checkpoint_binding"] = guard.inspect(owner)
     if data.get("resources"):
         row["measurement"] = memory(owner, row)
+    if data.get("atomic") and data.get("base_observation"):
+        from ..atomic.base import describe as describe_base
+        return dict(row, active_slots=[describe_base(p) for p, _ in rows])
     return dict(row, active_slots=[describe(p, plan) for p, plan in rows])
 
 
@@ -114,7 +121,17 @@ class Window:
 
     def start(self, owner, data, slots):
         entries = _entries(owner, data)
+        self.numeric = None
+        if data.get("numeric") and owner.role == "worker":
+            from ..atomic.numeric import Sample
+            self.numeric = Sample(data["numeric"])
+            self.numeric.start(self.stack, owner)
+        if data.get("ranks") and owner.worker.rank not in data["ranks"]:
+            return
         selected = [select(s, data["checks"], data.get("objects")) for s in slots]
+        if data.get("atomic") and "kernel" not in data["checks"]:
+            for names, slot in zip(selected, slots):
+                names.difference_update(slot["scope"]["parameters"])
         if owner.role == "worker" and data.get("watch_graph"):
             self.previous_graph = (Counter(owner.graphs.replays), Counter(owner.graphs.program_replays))
             self.stack.enter_context(owner.graphs.replay_probe())
@@ -125,7 +142,9 @@ class Window:
                 continue
             probe = Restored(patch, plan, reverting=False)
             self.stack.callback(probe.close)
-            _retired(probe.kernels, patch, plan, names)
+            if data.get("watch_retired", True):
+                _retired(probe.kernels, patch, plan, names)
+            probe.retired_paths = len(probe.kernels.terminals)
             probe.start(patch, entries=shared, only=names)
             self.probes[index] = probe
         if shared:
@@ -136,6 +155,8 @@ class Window:
         proofs = {}
         for i, probe in self.probes.items():
             proof = probe.snapshot()
+            if probe.retired_paths:
+                proof["retired_paths"] = probe.retired_paths
             if self.credit and not any(proof["captures"].values()):
                 _credit(probe.patch, probe, proof)
             proofs[str(i)] = dict(proof, fallback=bool(probe.fallback or probe.executor_probe))
@@ -185,5 +206,7 @@ def observe(owner, phase, data):
     if len(proofs) == 1:
         spans.update(next(iter(proofs.values())).get("audit", {}))
     answer = dict(inspect(owner, data), observed_tx=win.key, live_proofs=proofs, synced=True, local_spans=spans)
+    if win.numeric is not None:
+        answer["numeric"] = win.numeric.result()
     win.close_graph(owner)
     return answer

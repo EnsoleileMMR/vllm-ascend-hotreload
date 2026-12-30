@@ -5,7 +5,7 @@ import secrets
 import stat
 from uuid import uuid4
 
-from .protocol import READ, SCHEMA, Invalid, result, validate
+from .protocol import Invalid
 from ..managed.cli import request
 from ..managed.ipc import directory
 from ..managed.planner import digest
@@ -35,11 +35,19 @@ def _owner(name, session):
 
 
 class Client:
-    def __init__(self, target, *, session=None, expected_revision=None, owner=None):
+    def __init__(self, target, *, session=None, expected_revision=None, owner=None, protocol=2):
+        if protocol not in (2, 3):
+            raise Invalid("unknown tool protocol", "UNSUPPORTED_PROTOCOL")
+        self.protocol = protocol
         self.target, self.session = target, session
         self.revision, self.owner = expected_revision, owner
 
     async def call(self, op, **options):
+        if self.protocol == 3:
+            from ..atomic.protocol import READ, SCHEMA, result, validate, owned, DECISIONS
+        else:
+            from .protocol import READ, SCHEMA, result, validate
+        prefix = f"v{self.protocol}."
         rid = options.get("request_id")
         fields = {k: v for k, v in options.items() if v is not None}
         session = fields.pop("session", self.session)
@@ -61,7 +69,7 @@ class Client:
 
         try:
             if op not in READ:
-                state = await request(self.target, "v2.status", **({"session": session} if session else {}))
+                state = await request(self.target, prefix + "status", **({"session": session} if session else {}))
                 if state.get("schema") != SCHEMA or state.get("code") != "STATUS":
                     if state.get("schema") == SCHEMA:
                         return dict(state, target=self.target, request_id=rid)
@@ -70,12 +78,13 @@ class Client:
                 fields.setdefault("instance", state["instance"])
                 if "expected_revision" not in fields:
                     fields.update(expected_revision=state["revision"], inferred_revision=True)
-                if op in {"apply", "abort", "commit"} or fields.get("tx_id"):
+                if (owned(op, fields) if self.protocol == 3 else op in {"apply", "abort", "commit"} or fields.get("tx_id")):
                     fields["owner"] = self.owner or _owner(self.target, session)
             if session is not None:
                 fields["session"] = session
-            decision_sent = op in ("commit", "rollback.execute")
-            answer = await request(self.target, "v2." + op, **fields)
+            decision_sent = (op in DECISIONS and not fields.get("dry_run") if self.protocol == 3
+                             else op in ("commit", "rollback.execute"))
+            answer = await request(self.target, prefix + op, **fields)
             if answer.get("schema") != SCHEMA:
                 if decision_sent:
                     return unavailable("unconfirmed controller response")
@@ -122,8 +131,14 @@ class Verifier(Client):
         return await self.call("collect", checks=list(checks), tx_id=tx_id,
                                inputs=inputs, baseline_id=baseline_id, **options)
 
-    async def baseline(self, plan_id, inputs, **options):
+    async def baseline(self, plan_id=None, inputs=None, **options):
         return await self.call("baseline", plan_id=plan_id, inputs=inputs, **options)
+
+    async def arm(self, checks, **options):
+        return await self.call("arm", checks=list(checks), **options)
+
+    async def import_reference(self, checkpoint_id, reference_id, **options):
+        return await self.call("import_reference", checkpoint_id=checkpoint_id, reference_id=reference_id, **options)
 
     async def recorded(self, evidence_id, checks, **options):
         return await self.call("recorded", evidence_id=evidence_id, checks=list(checks), **options)
@@ -133,6 +148,11 @@ class Verifier(Client):
 
 
 class Rollback(Client):
+    @property
+    def checkpoints(self):
+        from ..atomic.checkpoint_client import Checkpoints
+        return Checkpoints(self)
+
     async def status(self):
         return await self.call("rollback.status")
 
