@@ -140,7 +140,14 @@ async def decide(ctl, path, state, op, data):
     ctl.records.save(rid, fp, entry)
     if reply["code"] == "COMMITTED":
         book.parent, book.current = book.current, pending
+        book.undone = None
     elif reply["code"] == "ROLLED_BACK":
+        try:
+            reply["workspace"] = planning.rolled_back(book, ack["revision"])
+        except (KeyError, AttributeError, TypeError, ValueError):
+            # A diagnostic cannot veto a durably released rollback.
+            book.undone = None
+            reply["workspace"] = dict(action="PRESERVED", checked=False, status="UNKNOWN")
         book.current, book.parent = book.parent, None
     if ack["revision"] != state["revision"]:
         # Handles are revision-specific. A committed change invalidates the

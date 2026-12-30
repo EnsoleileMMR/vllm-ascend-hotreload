@@ -109,7 +109,9 @@ def receipt(ctl, data):
     missing = [dict(check=group+"."+key, result=item["result"]) for group, view in summary.items()
                for key, item in view.items() if item["result"] != "OBSERVED"]
     total = sum(map(len, summary.values()))
+    from . import answers
     return result("receipt", "RECEIPT", **info, summary=summary, complete=not missing, missing=missing,
+                  answer_version=1, answers=list(answers.receipt(summary)),
                   published_at_receipt=s["published"], gate_open_at_receipt=True, cleanup=s["cleanup"],
                   evidence=dict(scope="receipt", complete=not missing, expected=total,
                                 measured=total-len(missing), missing=missing))
@@ -295,7 +297,31 @@ def _python_gap(row, keys):
     return any(row.get("arguments", {}).get(arg, {}).get("result") != "OBSERVED" for arg in keys[1:])
 
 
-def _compare(now, old, current, reference):
+def _parameter_changes(now, old, row, a, b, reason, requested):
+    from . import field_diff
+    from .selection import parameters
+    first, second = _fields(now, row), _fields(old, row)
+    direct, capture, args = parameters({"parameters": requested or []})
+    if row["check"] == "python.execution":
+        first, second = (tuple("arg."+k for k in keys[1:]) for keys in (first, second))
+        selected = ["arg."+k for k in args]
+    else:
+        fields = capture if row.get("source") == "capture" else direct
+        selected = [k for k in fields if (k == "artifact") == (row["check"] == "triton.artifact")]
+    if requested is None:
+        selected = sorted(set(first) | set(second))
+        if first != second:
+            reason = reason or "SELECTORS_CHANGED"
+    for field in selected:
+        gap = reason
+        if not gap and (field not in first or field not in second):
+            gap = "FIELD_NOT_RECORDED"
+        if not gap and not field.startswith("arg."):
+            gap = _launch_gap(a, b, (field,)) if a.get("launches") and b.get("launches") else "FIELD_NOT_RECORDED"
+        yield field_diff.compare(row, a, b, field, gap)
+
+
+def _compare(now, old, current, reference, *, field_rows=None, requested=None):
     left, right = _index(current), _index(reference)
     identical_request = now.get("input_digest") and now["input_digest"] == old.get("input_digest")
     for key in dict.fromkeys([*left, *right]):
@@ -324,7 +350,9 @@ def _compare(now, old, current, reference):
         elif a["check"] == "timing" and (a["instrumented"] != b["instrumented"]
                                           or now["selection"] != old["selection"]):
             reason = "OBSERVATION_CHANGED"
-        elif "launches" in a or a["check"] == "python.execution":
+        if field_rows is not None and row["check"] in ("triton.params", "triton.artifact", "python.execution"):
+            field_rows.extend(_parameter_changes(now, old, row, a, b, reason, requested))
+        if not reason and ("launches" in a or a["check"] == "python.execution"):
             keys = _fields(now, a)
             if keys != _fields(old, b):
                 reason = "SELECTORS_CHANGED"
@@ -378,10 +406,32 @@ def recorded(c, data):
             out.update(_get(doc, "raw"))
     if data.get("detail") or not out.get("summary"):
         out["observations"] = rows
+    from . import answers
+    ranks = (data.get("ranks") or doc.get("requested_scope", {}).get("ranks")
+             or [r["rank"] for r in doc.get("facts", ())] or None)
+    out["answer_version"] = 1
     if "compare_to" in data:
         prior = load(data["compare_to"])
         reference, absent = _selected(prior, data)
-        changes = list(_compare(doc, prior, rows, reference))
+        if not data.get("ranks"):
+            old_ranks = (prior.get("requested_scope", {}).get("ranks")
+                         or [r["rank"] for r in prior.get("facts", ())])
+            ranks = sorted(set(ranks or ()) | set(old_ranks)) or None
+        fields = []
+        requested = data.get("parameters")
+        changes = list(_compare(doc, prior, rows, reference, field_rows=fields, requested=requested))
+        if requested:
+            for key in requested:
+                source = "capture" if key.startswith("capture.") else "direct"
+                name = key.removeprefix("capture.")
+                if not any(r.get("field") == name and r.get("source") == source for r in fields):
+                    fields.append(dict(check="parameters", source=source, field=name, result="NOT_COMPARABLE",
+                                       reason="FIELD_NOT_RECORDED"))
+        else:
+            fields.extend(_get(r, "check", "rank", "object", "source", "descriptor", "reason", "result", "changed")
+                          for r in changes if r["check"] not in ("triton.params", "triton.artifact")
+                          or not _fields(doc, r) and not _fields(prior, r))
+        out["answers"] = answers.aggregate(fields, ranks, comparing=True)
         missing.extend(dict(item, source_evidence=prior["evidence_id"]) for item in absent)
         missing.extend(row for row in changes if row["result"] == "NOT_COMPARABLE")
         absent_keys = {tuple(r.get(k) for k, _ in _FILTERS) for r in gaps + absent}
@@ -389,7 +439,13 @@ def recorded(c, data):
         expected = len(changes) + len(absent_keys - paired_keys)
         compared = sum(r["result"] != "NOT_COMPARABLE" for r in changes)
         out["comparison"] = dict(reference_id=prior["evidence_id"], tested=prior["tested"], rows=changes,
+                                 scope="raw_observations",
                                  expected=expected, compared=compared, complete=compared == expected and expected > 0)
+    else:
+        out["answers"] = answers.project(rows, doc.get("selectors", {}), ranks, source=doc.get("source"))
+    for item in gaps + (absent if "compare_to" in data else []):
+        out["answers"].append(dict(check="scope", unit="selection", expected=1, measured=0,
+                                   reason="NOT_RECORDED", **item))
     out["complete"] = bool(rows and not missing and (scoped or doc["complete"]))
     if "evidence" not in out:
         from .evidence import MISSING

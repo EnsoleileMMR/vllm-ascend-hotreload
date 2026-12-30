@@ -13,6 +13,47 @@ from ..managed.source import _compile_body, _tree_hash
 from .diff_regions import Limit, MAX_SLOTS, Regions
 
 
+def preview(source, snapshot, current):
+    """Opt-in source locations only. Never import a module or promise a runtime hit."""
+    old = {f.path: f for f in current.files} if current else {}
+    new = {f.path: f for f in snapshot.files}
+    results, modules = [], {}
+
+    def definition(text, name):
+        if text not in modules:
+            modules[text] = ast.parse(text)
+        node = modules[text]
+        for part in name.split("."):
+            node, = (n for n in node.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == part)
+        if not isinstance(node, ast.FunctionDef) or sum(1 for _ in ast.walk(node)) > 4096:
+            raise Limit
+        return node
+
+    for item in source.get("definitions", ()):
+        if item.get("kind") != "python" or item.get("before") == item.get("after"):
+            continue
+        if len(results) >= 32:
+            break
+        path, name = item["path"], item["qualname"]
+        entry = dict(object=item["module"]+"."+name, path=path, scope="STATIC_ONLY")
+        results.append(entry)
+        try:
+            prior = old[path].after if path in old else new[path].before
+            fresh = new[path].after if path in new else old[path].before
+            a, b = definition(prior, name), definition(fresh, name)
+            regions = Regions(a, b, boolean_moves=True)
+            points = []
+            for paths in regions.edits.values():
+                for key in paths:
+                    node = _node_at(b, key)
+                    points.append(dict(path=key, line=node.lineno, column=node.col_offset))
+            entry.update(previous_line=a.lineno, line=b.lineno, points=points[:12], omitted=regions.omitted[:12],
+                         truncated=len(points) > 12 or len(regions.omitted) > 12)
+        except (Limit, SyntaxError, AttributeError, KeyError, ValueError, TypeError, IndexError, RecursionError):
+            entry["reason"] = "UNMAPPED_CHANGE"
+    return results
+
+
 def _definition(code, name):
     """Match immutable running code, never derive change coordinates from an edit."""
     file = code.co_filename
@@ -62,11 +103,49 @@ def _offset(node, instructions):
     choices = [i for i in instructions if tuple(i.positions) == span
                and i.opname not in ("CACHE", "NOP", "RESUME", "EXTENDED_ARG")]
     # Preserve conditional edges, not just the evaluation of the outer predicate.
-    branch = [i for i in choices if i.opname.startswith("POP_JUMP") and i.opname.endswith(("_TRUE", "_FALSE"))]
+    if isinstance(node, ast.Call):
+        calls = [i for i in choices if i.opname in ("CALL", "CALL_KW", "CALL_FUNCTION_EX")]
+        return (calls[0].offset, "call") if len(calls) == 1 else None
+    if isinstance(node, ast.Return):
+        returns = [i for i in choices if i.opname in ("RETURN_CONST", "RETURN_VALUE")]
+        return (returns[0].offset, "return") if len(returns) == 1 else None
+    branch = [i for i in choices if i.opname.startswith("POP_JUMP") and i.opname.endswith(("_TRUE", "_FALSE", "_NONE"))]
     if len(branch) == 1:
         return branch[0].offset, "branch"
     if len(choices) == 1:
         return choices[0].offset, "instruction"
+    return None
+
+
+def _operand(node, instructions):
+    """A short-circuited term has no evaluation event. Never use the parent line."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        node = node.operand
+    if not isinstance(node, (ast.Name, ast.Attribute, ast.Compare, ast.Call)):
+        return None
+    if isinstance(node, ast.Compare) and len(node.ops) != 1:
+        return None
+    match = _offset(node, instructions)
+    if match and match[1] in ("branch", "call"):
+        return match
+    # CPython may give a jump the span of its enclosing if. Anchor it to
+    # the preceding unique value producer, rejecting alternate entry edges.
+    if isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+        rhs = node.comparators[0]
+        if isinstance(rhs, ast.Constant) and rhs.value is None:
+            node = node.left
+    span = node.lineno, node.end_lineno, node.col_offset, node.end_col_offset
+    offsets = [i for i, ins in enumerate(instructions) if tuple(ins.positions) == span
+               and ins.opname in ("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_ATTR", "COMPARE_OP", "IS_OP")]
+    if len(offsets) != 1:
+        return None
+    for ins in instructions[offsets[0]+1:]:
+        if ins.is_jump_target:
+            return None
+        if ins.opname.startswith("POP_JUMP") and ins.opname.endswith(("_TRUE", "_FALSE", "_NONE")):
+            return ins.offset, "branch"
+        if ins.opname not in ("EXTENDED_ARG", "TO_BOOL"):
+            return None
     return None
 
 
@@ -89,12 +168,12 @@ def _map(patch, fn, bound):
                       isinstance(i.argval, tuple) and pair[1].co_varnames[0] in i.argval)
                      for i in instructions):
         return dict(points=[], omitted=[dict(reason="RECEIVER_REASSIGNED")])
-    regions = Regions(old, new)
+    regions = Regions(old, new, boolean_moves=True)
     points = []
     for site, paths in regions.edits.items():
         for path in paths:
             node = _node_at(new, path)
-            item = _offset(node, instructions)
+            item = _operand(node, instructions) if path in regions.moves else _offset(node, instructions)
             if not item:
                 regions.skip(path, "AMBIGUOUS_POSITION")
                 continue
@@ -103,9 +182,18 @@ def _map(patch, fn, bound):
             off, kind = item
             point = dict(path=path, site=site, line=node.lineno, column=node.col_offset,
                          precision=kind, offset=off, count=0)
+            if path in regions.moves:
+                point["previous_index"] = regions.moves[path]
             if kind == "branch":
                 point["edges"] = {}
             points.append(point)
+    for omitted in regions.omitted:
+        try:
+            node = _node_at(new, omitted["path"])
+            if node is not None:
+                omitted.update(line=node.lineno, column=node.col_offset)
+        except (IndexError, AttributeError, TypeError, ValueError):
+            pass
     return dict(before=_tree_hash(old), after=_tree_hash(new), points=points,
                 coordinate="INSTALLED_BODY", omitted=regions.omitted)
 
@@ -254,6 +342,8 @@ class Selection:
                     view["result"] = "HIT" if any(p["count"] for p in points) else "NOT_HIT"
                 view["hit_points"] = sum(bool(point["count"]) for point in points) if valid else None
                 view["mapped_points"] = len(points)
+                view["missed_points"] = sum(not p["count"] for p in points) if valid else None
+                view["unmapped_points"] = len(view["omitted"])
                 for point in points:
                     point["result"] = ("HIT" if point["count"] else "NOT_HIT") if valid else "NOT_OBSERVED"
             result[name] = row

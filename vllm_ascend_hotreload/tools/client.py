@@ -78,7 +78,11 @@ class Client:
                     features = state.get("features") or {}
                     if (features.get("view_version") != 1
                             or not fields.get("selection", {}).keys() <= set(features.get("verify_selectors", ()))
-                            or fields.get("hints") and not features.get("resolve_hints")):
+                            or fields.get("hints") and not features.get("resolve_hints")
+                            or op == "collect" and fields.get("reuse") and not features.get("rollback_reference")
+                            or fields.get("source") == "base" and fields.get("selection", {}).get("parameters")
+                            and not features.get("base_triton")
+                            and any(not name.startswith("arg.") for name in fields["selection"]["parameters"])):
                         return result(op, "UNSUPPORTED_CAPABILITY", target=self.target, request_id=rid)
                 session = state["session"]
                 fields.setdefault("instance", state["instance"])

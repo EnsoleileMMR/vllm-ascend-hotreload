@@ -59,7 +59,9 @@ def parse(argv):
                         "or arg.NAME or capture.KEY; --graph inventory,binding,capture,replay,route; "
                         "--output tokens,logits; --performance wave. Use --from-request ID with "
                         "--performance reload,pause or --recovery binding,state,graph. "
-                        "Use --recorded --evidence-id ID [--compare-to ID] for saved reports.")
+                        "Use --recorded --evidence-id ID [--compare-to ID [--parameters NAME]] for saved reports. "
+                        "Use --source base --object NAME for an enrolled original. "
+                        "Use --baseline-id ID --reuse with output to compare a restored parent.")
             p.add_argument("--rank", dest="ranks", type=int, action="append")
             mode = p.add_mutually_exclusive_group()
             for option in ("last", "recorded", "arm", "baseline"):

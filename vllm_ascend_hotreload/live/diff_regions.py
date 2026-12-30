@@ -76,7 +76,7 @@ def _header(node):
 class Regions:
     """Compare AST fields independently of which events the rewriter supports."""
 
-    def __init__(self, old, new):
+    def __init__(self, old, new, *, boolean_moves=False):
         # The cache is private to this immutable comparison. Do not retain ASTs across trials.
         self._node_key = cache(_tree_hash)
         self.edits = {}
@@ -86,6 +86,7 @@ class Regions:
         self.retained = set()
         self.compound = set()
         self.changed = set()
+        self.boolean_moves, self.moves = boolean_moves, {}
         docs = [ast.get_docstring(n, clean=False) for n in (old, new)]
         if docs[0] != docs[1]:
             self.skip("docstring", "DOCSTRING")
@@ -217,6 +218,19 @@ class Regions:
             if wrapped or not isinstance(old, ast.BoolOp) or type(old.op) is not type(new.op):
                 self.add(site, path + ".op")
             terms = old.values if isinstance(old, ast.BoolOp) else []
+            if (self.boolean_moves and not wrapped and isinstance(old, ast.BoolOp)
+                    and type(old.op) is type(new.op) and len(terms) == len(new.values) <= MAX_SLOTS):
+                before, after = list(map(self.key, terms)), list(map(self.key, new.values))
+                if len(set(before)) == len(before) and set(before) == set(after):
+                    # One scope, one operator, unique endpoints. This attributes
+                    # evaluation order only, never equivalent side effects.
+                    for i, value in enumerate(after):
+                        j = before.index(value)
+                        if i != j:
+                            operand = f"{path}.values[{i}]"
+                            self.moves[operand] = j
+                            self.add(operand, operand)
+                    return
             if wrapped:
                 terms = [old]
             self.sequence(terms, new.values, path + ".values")

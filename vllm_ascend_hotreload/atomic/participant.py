@@ -127,6 +127,9 @@ def transition(owner, action, data):
             owner.before.restore()
             owner.active = owner.layers[-1][0] if owner.layers else None
         else:
+            if owner.before is None and getattr(owner.pending, "joint", None):
+                from .base import enroll
+                enroll(owner, owner.pending)
             _bind(owner, owner.pending)
             owner.active = owner.pending
         owner.stage = "installed"

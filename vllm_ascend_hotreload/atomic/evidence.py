@@ -6,7 +6,8 @@ from . import numeric
 from .protocol import KERNEL
 
 MISSING = {"NOT_OBSERVED", "NOT_RECORDED", "NOT_HIT", "NOT_INSTALLED", "NOT_APPLICABLE",
-           "STALE_EVIDENCE", "NO_BASELINE", "INCOMPLETE", "GROUP_ONLY"}
+           "STALE_EVIDENCE", "NO_BASELINE", "INCOMPLETE", "GROUP_ONLY", "NOT_MANAGED", "UNOBSERVABLE",
+           "STALE_TARGET"}
 OBJECT = KERNEL | {"binding", "triton.binding", "python.binding", "python.execution"}
 GRAPH = {"graph.binding", "graph.capture", "graph.replay"}
 
@@ -136,7 +137,7 @@ def _mixed_python(row, selected, checks):
     return python - kernels if kernels - python else set()
 
 
-def objects(checks, row, selected, *, mixed=False):
+def objects(checks, row, selected, *, mixed=False, named=False):
     seen = set()
     for index, slot in enumerate(row["active_slots"]):
         spec = slot["scope"]
@@ -167,7 +168,12 @@ def objects(checks, row, selected, *, mixed=False):
                     yield dict(common, check=check, result="NOT_APPLICABLE")
     for name in sorted(selected - seen):
         for check in sorted(checks):
-            yield dict(check=check, object=name, result="NOT_INSTALLED")
+            if named and name in row.get("base_gaps", {}):
+                yield dict(check=check, object=name, result=row["base_gaps"][name])
+            elif named and name in row.get("base_available", ()):
+                yield dict(check=check, object=name, result="NOT_MANAGED", available_source="base")
+            else:
+                yield dict(check=check, object=name, result="NOT_INSTALLED")
 
 
 def project(data, before, after, captures, output, ref, spans, driver, instrumented):
@@ -211,7 +217,7 @@ def project(data, before, after, captures, output, ref, spans, driver, instrumen
             if capture:
                 records.extend(captured_kernels(capture, row, selected - py, cap, data.get("descriptors")))
                 live -= set(data.get("_capture_only", capture))
-            records.extend(objects(live, row, selected, mixed=bool(py)))
+            records.extend(objects(live, row, selected, mixed=bool(py), named=bool(data.get("selection"))))
             for check in sorted(checks & OBJECT - {o["check"] for o in records}):
                 records.append(dict(check=check, result="NOT_APPLICABLE" if row["active_slots"] else "NOT_INSTALLED"))
         if "output.logits" in checks:

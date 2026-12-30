@@ -16,7 +16,7 @@ class AtomicKernel(unittest.TestCase):
     setUp = joint.Revision.setUp
     install = joint.Revision.install
 
-    def updated(self, code=None):
+    def updated(self, code=None, *, enroll=None):
         from vllm_ascend_hotreload.live.dependencies import index
 
         async def find(message):
@@ -45,6 +45,9 @@ class AtomicKernel(unittest.TestCase):
         self.patch = packages.build_family(contract, self.sites, plain=True, prior=previous.joint if previous else None)
         self.assertFalse(self.patch.probes)
         self.assertFalse(self.patch.joint.probes.entries)
+        if enroll is not None:
+            from vllm_ascend_hotreload.atomic.base import enroll as remember
+            remember(enroll, self.patch)
         self.patch.install_plain()
         self.addCleanup(self.patch.restore)
         self.owner = NS(role="worker", active=self.patch, active_plan=contract, layers=[], stage="clean",
@@ -99,3 +102,41 @@ class AtomicKernel(unittest.TestCase):
         g["replays"] = g["terminal_replays"] = {"b": 1}
         hit = next(evidence.graph("graph.replay", rank, rank, ["a"], set(), {}))
         self.assertEqual((hit["result"], hit["observed_descriptors"]), ("NOT_HIT", ["b"]))
+
+    def test_base_triton_after_restore_only_enrolled_identity(self):
+        from vllm_ascend_hotreload.atomic import base
+        text = joint.BASE.replace("import triton", "import triton\n_BLOCK = 64").replace(
+            "first(x):", "first(x, BLOCK):").replace("first[(1,)](x)", "first[(1,)](x, BLOCK=_BLOCK)")
+        self.install(text)
+        original = self.module.first
+        owner = NS(role="worker", active=None, layers=[], pending=None, tx=None, sites={}, stage="clean",
+                   recovery_tx=None, parent_probe=None, observer=None, replay=None)
+        self.updated(text.replace("64", "128"), enroll=owner)
+        name = joint.NAME+".first"
+        self.assertIn(name, base.available(owner))
+        gaps = {}
+        self.assertFalse(base.entries(owner, [name], gaps))
+        self.assertEqual(gaps[name], "STALE_TARGET")
+        self.patch.restore()
+        self.assertIs(self.module.first, original)
+        gaps = {}
+        entry, = base.entries(owner, [name, "not.enrolled"], gaps)
+        self.assertEqual(gaps, {"not.enrolled": "NOT_MANAGED"})
+        req = dict(window_id="again", base_observation=[name], objects=[name], atomic=True,
+                   watch_retired=False, checks=["execution", "kernel"], selection={"parameters": ["BLOCK"]})
+        win = tool_window.Window(req)
+        view = base.describe(entry[0])
+        self.assertEqual(view["origin"], "LIVE_BASE")
+        with patch.object(joint.Kernel, "arg_names", ("x", "BLOCK"), create=True):
+            win.start(owner, req, [view])
+            try:
+                self.alias([7])
+            finally:
+                proof = win.finish()["0"]
+        self.assertFalse(proof["probes"])
+        hit = evidence.kernel("triton.params", name, proof, False)
+        self.assertEqual(hit["launches"][0]["parameters"]["BLOCK"], 64)
+        self.assertNotIn("run", vars(original))
+        with patch.object(self.module, "first", joint.Kernel(original.fn)):
+            self.assertEqual(base._locate(owner, name)[1], "STALE_TARGET")
+        self.assertEqual(base.describe(base.entries(owner, [name])[0][0]), view)

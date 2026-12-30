@@ -43,6 +43,48 @@ def comparable(c, settings):
     return digest([workloads.model_key(c), c.tp, archive.settings_id(settings)])
 
 
+def layout(rows):
+    return digest([(r["rank"], r["graph"].get("kind"), r["graph"].get("descriptors"),
+                    r["graph"].get("shapes")) for r in rows])
+
+
+def restored(c, ref):
+    """Bind an explicitly requested old sample to the just released undo.
+
+    Physical programs may change only through the recorded rebuild. The layout
+    is checked in the same live observation window, before inference.
+    """
+    runtime = c._atomic
+    record = runtime.restored_link
+    require(record and not runtime.point and not runtime.slot and not c.quarantined
+            and not ref["protected"] and ref["kind"] == "observed" and ref.get("layout")
+            and not trial_state.resident(c), "no eligible restored parent", "STALE_EVIDENCE")
+    try:
+        link = record.read()
+    except (ValueError, TypeError) as exc:
+        raise Invalid("unreadable recovery evidence", "STALE_EVIDENCE") from exc
+    original, current = ref["subject"], archive.version(c)
+    evidence = c.receipts.get(link["tx_id"])
+    from ..managed.planner import digest as transaction_digest
+    require(runtime.previous.get("state") == "ROLLED_BACK" and runtime.previous["tx_id"] == link["tx_id"]
+            and evidence and evidence[0] == link["receipt_id"] and evidence[1] == 200
+            and evidence[2]["code"] == "ROLLED_BACK" and link["revision"] == c.epoch == original["revision"]+2
+            and link["current"] == transaction_digest(current) and link["subject"] == transaction_digest(original)
+            and all(original[k] == current[k] for k in ("worker", "engine", "instance", "publications", "engine_lineage"))
+            and link["before"] == transaction_digest(ref["facts"])
+            and link["after"] == transaction_digest(runtime.facts)
+            and len(ref["facts"]) == len(runtime.facts) == c.tp,
+            "unrelated or outdated rollback", "STALE_EVIDENCE")
+    for old, now in zip(ref["facts"], runtime.facts):
+        require(all(old[k] == now[k] for k in ("rank", "role", "pid", "stage", "binding", "storage"))
+                and now["epoch"] == old["epoch"]+2 and now["graph_ready"] and not now["probe_active"]
+                and now["generation"] == old["generation"] + 2*int(link["recapture"])
+                and (link["recapture"] or old["graph"] == now["graph"]),
+                "participant or graph not restored", "STALE_EVIDENCE")
+    return dict(ref, kind="restored_parent", receipt_id=link["receipt_id"],
+                publication_id=link["publication_id"], restored_revision=c.epoch)
+
+
 class Store(tools.Store):
     def __init__(self):
         super().__init__()
@@ -55,10 +97,10 @@ class Store(tools.Store):
             self.samples.popitem(last=False)
         return key
 
-    def sample(self, c, settings, facts, data, actual, numeric):
+    def sample(self, c, settings, facts, data, actual, numeric, *, graph_layout=None):
         return self.put(dict(kind="observed", deployment=archive.deployment(c), subject=archive.version(c),
                          facts=facts, workload=comparable(c, settings), inputs=data["inputs"], actual=actual,
-                         expiry_source="observation", expires=monotonic()+600, numeric=numeric,
+                         expiry_source="observation", expires=monotonic()+600, numeric=numeric, layout=graph_layout,
                          protected=bool(getattr(c, "_trial_buffers", None)),
                          positions=data.get("positions"), vocab_ids=data.get("vocab_ids")))
 
@@ -68,7 +110,9 @@ class Store(tools.Store):
         ref = self.reference(data["baseline_id"])
         require(ref["inputs"] == data["inputs"] and ref["workload"] == comparable(c, settings)
                 and ref["deployment"] == archive.deployment(c), "request or environment changed", "STALE_EVIDENCE")
-        if ref["kind"] != "checkpoint_reference":
+        if data.get("reuse"):
+            ref = restored(c, ref)
+        elif ref["kind"] != "checkpoint_reference":
             parent = c._atomic.point or {}
             same = ref["subject"] == archive.version(c)
             earlier = (not slot and parent.get("parent_id") == ref["subject"]["worker"]

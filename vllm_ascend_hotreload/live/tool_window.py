@@ -9,7 +9,7 @@ from .restored import Restored
 from .definitions import Definitions
 
 
-def _entries(owner, data):
+def _entries(owner, data, gaps=None):
     pending = data.get("pending_tx")
     if owner.replay or owner.observer or owner.parent_probe or owner.recovery_tx:
         raise RuntimeError("another observation owns this participant")
@@ -23,7 +23,7 @@ def _entries(owner, data):
         raise RuntimeError("no stable view")
     if data.get("atomic") and data.get("base_observation"):
         from ..atomic.base import entries
-        return entries(owner, data["base_observation"])
+        return entries(owner, data["base_observation"], gaps)
     return programs(owner)
 
 
@@ -55,7 +55,8 @@ def memory(owner, row):
 
 
 def inspect(owner, data):
-    rows = _entries(owner, data)
+    gaps = {}
+    rows = _entries(owner, data, gaps)
     row = owner.status()
     guard = getattr(getattr(owner, "active", None), "_scratch", None)
     if guard and not data.get("pending_tx") and not getattr(owner, "trial_buffers", None):
@@ -64,7 +65,10 @@ def inspect(owner, data):
         row["measurement"] = memory(owner, row)
     if data.get("atomic") and data.get("base_observation"):
         from ..atomic.base import describe as describe_base
-        return dict(row, active_slots=[describe_base(p) for p, _ in rows])
+        return dict(row, active_slots=[describe_base(p) for p, _ in rows], base_gaps=gaps)
+    if data.get("atomic") and not rows and data.get("objects"):
+        from ..atomic.base import available
+        row["base_available"] = sorted(set(data["objects"]).intersection(available(owner)))
     return dict(row, active_slots=[describe(p, plan) for p, plan in rows])
 
 
