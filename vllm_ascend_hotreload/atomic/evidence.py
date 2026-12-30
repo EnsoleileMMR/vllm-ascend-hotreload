@@ -98,18 +98,20 @@ def captured_kernels(checks, row, selected, capture, descriptors):
     proof = capture.get("proof", {})
     for check in sorted(checks):
         if not row["graph"].get("entries"):
-            yield dict(check=check, result="NOT_APPLICABLE")
+            yield dict(check=check, result="NOT_APPLICABLE", source="capture")
             continue
         for desc in descriptors or sorted(row["graph"]["entries"]):
             entries = row["graph"]["entries"]
             if desc not in entries:
-                yield dict(check=check, descriptor=desc, result="NOT_INSTALLED")
+                yield dict(check=check, descriptor=desc, result="NOT_INSTALLED", source="capture")
                 continue
             names = sorted(selected or proof.get("expected_parameters", {}))
             for name in names or [None]:
                 header = dict(check=check, descriptor=desc, object=name, source="capture",
                               program=digest(entries[desc]), generation=row["graph"]["rebuilds"],
                               capture_window=capture.get("window"))
+                if capture.get("fields"):
+                    header["recorded_fields"] = capture["fields"]
                 if not name or check not in capture.get("checks", ()) or desc not in capture.get("events", {}):
                     yield dict(header, result=capture.get("result", "NOT_RECORDED"))
                 else:
@@ -117,7 +119,24 @@ def captured_kernels(checks, row, selected, capture, descriptors):
                     yield dict(header, **kernel(check, name, blob, True))
 
 
-def objects(checks, row, selected):
+def _mixed_python(row, selected, checks):
+    """Only disambiguate explicit heterogeneous targets confirmed on this Rank."""
+    # If only one backend was requested, the other explicit targets still
+    # need a NOT_APPLICABLE row. Never make a target disappear from the report.
+    if (len(selected) < 2 or not (checks & {"binding", "graph.capture"} or
+            "python.execution" in checks and checks & KERNEL)):
+        return set()
+    python, kernels = set(), set()
+    for slot in row["active_slots"]:
+        spec = slot["scope"]
+        names = selected.intersection(spec["required"])
+        kernels.update(names.intersection(spec["parameters"]))
+        python.update(names - spec["parameters"].keys())
+    # Unknown, ambiguous and single-kind requests must keep their gaps.
+    return python - kernels if kernels - python else set()
+
+
+def objects(checks, row, selected, *, mixed=False):
     seen = set()
     for index, slot in enumerate(row["active_slots"]):
         spec = slot["scope"]
@@ -139,11 +158,12 @@ def objects(checks, row, selected):
                 elif check == "python.execution" and kind == "python":
                     count = proof.get("calls", {}).get(name)
                     yield dict(common, check=check, result=_hit(count), count=count, source="direct",
-                               attribution="RECEIVER_AND_CODE", fallback=proof.get("fallback"))
+                               attribution="RECEIVER_AND_CODE", fallback=proof.get("fallback"),
+                               **proof.get("python", {}).get(name, {}))
                 elif check in KERNEL and kind == "triton":
                     item = kernel(check, name, proof, False)
                     yield dict(common, check=check, source="direct", **item)
-                elif selected:
+                elif selected and not mixed:
                     yield dict(common, check=check, result="NOT_APPLICABLE")
     for name in sorted(selected - seen):
         for check in sorted(checks):
@@ -184,10 +204,14 @@ def project(data, before, after, captures, output, ref, spans, driver, instrumen
                            data.get("descriptors"), selected, view))
         if checks & OBJECT:
             live = checks & OBJECT
-            if data.get("source") == "capture":
-                records.extend(captured_kernels(checks & KERNEL, row, selected, cap, data.get("descriptors")))
-                live -= KERNEL
-            records.extend(objects(live, row, selected))
+            # A named request may combine a Python call with a kernel in one
+            # window. Keep both for graph.capture, but only kernels owe fields.
+            py = _mixed_python(row, selected, checks) if data.get("selection") else set()
+            capture = set(data.get("_capture", checks & KERNEL if data.get("source") == "capture" else ()))
+            if capture:
+                records.extend(captured_kernels(capture, row, selected - py, cap, data.get("descriptors")))
+                live -= set(data.get("_capture_only", capture))
+            records.extend(objects(live, row, selected, mixed=bool(py)))
             for check in sorted(checks & OBJECT - {o["check"] for o in records}):
                 records.append(dict(check=check, result="NOT_APPLICABLE" if row["active_slots"] else "NOT_INSTALLED"))
         if "output.logits" in checks:

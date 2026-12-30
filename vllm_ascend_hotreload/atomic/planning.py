@@ -138,5 +138,11 @@ async def resolve(ctl, path, state, data, transfer):
     # Preserve the original worker contract internally for prepare comparisons. Do
     # not advertise V2-only probe or canary steps as actions in a V3 transaction.
     public = dict(plan, runtime=dict(plan["runtime"], actions=actions))
+    from . import readonly
+    extra = {}
+    if data.get("hints"):
+        extra["hints"] = readonly.hints(ctl, plan, layout, objects, data["owner"])
+    else:
+        readonly.discard(ctl, key)
     return result("resolve", "PLANNED", plan_id=key, diff_id=diff_id, plan=public, layout=layout,
-                  levels=plan["runtime"]["levels"], objects=objects, actions=actions, cost=cost)
+                  levels=plan["runtime"]["levels"], objects=objects, actions=actions, cost=cost, **extra)

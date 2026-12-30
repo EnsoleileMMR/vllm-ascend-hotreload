@@ -9,6 +9,7 @@ from ..managed.discovery import _candidates
 from ..managed.planner import Rejected
 from vllm_ascend_hotreload.tools.client import Client
 from .protocol import Invalid, require, result, exit_code
+from . import selection
 
 
 def _flags(p, fields):
@@ -42,7 +43,7 @@ def parse(argv):
         return p
 
     for key, options in {
-        "diff": "spec:path", "resolve": "diff max_level", "apply": "plan lease_ms:n observe_id",
+        "diff": "spec:path", "resolve": "diff max_level hints:b", "apply": "plan lease_ms:n observe_id",
         "commit": "tx dry_run:b", "abort": "tx observe_id", "status": "tx",
         "verify": ("check:strs object:strs descriptor:strs tx plan input:path source baseline_id "
                    "evidence_id reuse:b from_checkpoint reference_id on point_id checkpoint_id "
@@ -52,6 +53,13 @@ def parse(argv):
         p = common(subs.add_parser(key, allow_abbrev=False))
         _flags(p, options)
         if key == "verify":
+            _flags(p, "binding:b parameters graph output performance resources:b recovery from_request compare_to")
+            p.add_argument("--execution", nargs="?", const="entry", choices=selection.EXECUTION)
+            p.epilog = ("Use --check or named selectors. Comma lists: --parameters BLOCK_SIZE,grid,artifact "
+                        "or arg.NAME or capture.KEY; --graph inventory,binding,capture,replay,route; "
+                        "--output tokens,logits; --performance wave. Use --from-request ID with "
+                        "--performance reload,pause or --recovery binding,state,graph. "
+                        "Use --recorded --evidence-id ID [--compare-to ID] for saved reports.")
             p.add_argument("--rank", dest="ranks", type=int, action="append")
             mode = p.add_mutually_exclusive_group()
             for option in ("last", "recorded", "arm", "baseline"):
@@ -87,7 +95,7 @@ def parse(argv):
             row[key] = read_spec(row[key])
     keys = {"tx": "tx_id", "plan": "plan_id", "diff": "diff_id", "full": "detail", "input": "inputs",
             "id": "checkpoint_id", "from_checkpoint": "checkpoint_id"}
-    return op, {keys.get(k, k): v for k, v in row.items()}
+    return selection.pack(op, {keys.get(k, k): v for k, v in row.items()})
 
 
 async def execute(op, options):

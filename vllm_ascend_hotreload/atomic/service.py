@@ -6,6 +6,7 @@ from time import monotonic
 from uuid import uuid4
 
 from .protocol import Invalid, require, result, TICKET_TARGET
+from . import selection
 from .transaction import Candidate, rollback_info, stable, preflight, stamp
 from ..live import transaction as tx
 from ..live.tool_service import isolate
@@ -40,7 +41,8 @@ class State:
                 "capture ticket does not match this operation", "STALE_EVIDENCE")
         require(rebuild, "no planned graph construction", "NOT_APPLICABLE")
         self.tickets.pop(key)
-        return {k: t[k] for k in ("checks", "objects", "descriptors", "ranks", "id") if k in t}
+        return dict({k: t[k] for k in ("checks", "objects", "descriptors", "ranks", "id", "selection")
+                     if k in t}, instance=c.instance)
 
 
 def status(c, data):
@@ -69,13 +71,15 @@ def status(c, data):
 async def dispatch(c, op, data):
     a = c._atomic
     if op == "status":
-        return status(c, data)
+        return dict(status(c, data), features=selection.features())
     if op == "isolate":
         isolate(c, "controller could not confirm V3 operation")
         return result(op, "QUARANTINED", isolated=True, gate_open=False)
     if op in ("last", "recorded"):
         from .observe import read
         return read(c, op, data)
+    if op in ("arm", "collect") and "selection" in data:
+        data = selection.expand(op, data)
     require(not c.quarantined, "unconfirmed operation", "QUARANTINED")
     require(not c.lock.locked(), "management operation active", "TX_BUSY")
     async with c.lock:
@@ -90,6 +94,7 @@ async def dispatch(c, op, data):
             return result(op, "RECOVERY_STATUS" if op.endswith("status") else "RECOVERY_INFO",
                           **rollback_info(c, detail=op.endswith("info")))
         if op == "arm":
+            require(all(rank < c.tp for rank in data.get("ranks", ())), "rank outside deployment")
             if data.get("on") == "abort":
                 require(slot and slot.owner == data["owner"] and slot.tx_id == data["tx_id"],
                         "invalid candidate", "NOT_OWNER")

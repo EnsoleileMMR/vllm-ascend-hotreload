@@ -39,8 +39,9 @@ class Launches:
     def __init__(self):
         self.events = {}
         self.overflow = False
+        self.selected = None
 
-    def record(self, symbol, kernel, args, kwargs, compiled, capture, *, caller=None):
+    def record(self, symbol, kernel, args, kwargs, compiled, capture, *, caller=None, path="jit_run"):
         if kwargs.get("warmup", False):
             return
         binary = getattr(compiled, "hash", None)
@@ -69,15 +70,38 @@ class Launches:
                 frame = frame.f_back
             del frame
         tag = (symbol, caller or symbol, capture, key, parameters, grid)
+        if self.selected is not None:
+            # Only explicit scalar keys. A launch option and the value the compiler
+            # retained are different facts; do not substitute the former for the latter.
+            wanted = {k.removeprefix("capture.").removeprefix("triton.") for k in self.selected
+                      if not k.startswith("arg.")}
+            source = tuple(sorted((k, bound[k], "keyword" if k in kwargs else "positional")
+                                  for k in wanted if type(bound.get(k)) is int))
+            effective = []
+            if wanted & {"num_warps", "num_stages"}:
+                meta = getattr(compiled, "metadata", None)
+                for k in sorted(wanted & {"num_warps", "num_stages"}):
+                    value = meta.get(k) if type(meta) is dict else getattr(meta, k, None)
+                    if type(value) is int:
+                        effective.append((k, value))
+            tag += ((path, source, tuple(effective)),)
         if tag not in self.events and len(self.events) >= 512:
             self.overflow = True
             return
         self.events[tag] = self.events.get(tag, 0) + 1
 
     def export(self):
-        return [dict(symbol=symbol, site=site, capture=capture, binary=binary, parameters=dict(params),
-                     grid=list(grid) if grid else None, warmup=False, count=n)
-                for (symbol, site, capture, binary, params, grid), n in self.events.items()]
+        result = []
+        for (symbol, site, capture, binary, params, grid, *extra), n in self.events.items():
+            event = dict(symbol=symbol, site=site, capture=capture, binary=binary, parameters=dict(params),
+                         grid=list(grid) if grid else None, warmup=False, count=n)
+            if extra:
+                path, actual, effective = extra[0]
+                event["parameters"].update({k: v for k, v, _ in actual})
+                event.update(path=path, parameter_sources={k: src for k, _, src in actual},
+                             compiled_options=dict(effective))
+            result.append(event)
+        return result
 
 
 def obligations(proposal, stats):

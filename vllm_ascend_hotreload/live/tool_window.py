@@ -135,6 +135,8 @@ class Window:
         if owner.role == "worker" and data.get("watch_graph"):
             self.previous_graph = (Counter(owner.graphs.replays), Counter(owner.graphs.program_replays))
             self.stack.enter_context(owner.graphs.replay_probe())
+            if "route" in data.get("selection", {}).get("graph", ()):
+                self.routes = self.stack.enter_context(owner.graphs.route_probe())
         shared = _Entries(self.stack) if sum(bool(n) and p.kind != "triton"
                                               for n, (_, p) in zip(selected, entries)) > 1 else None
         for index, ((patch, plan), names) in enumerate(zip(entries, selected)):
@@ -145,7 +147,11 @@ class Window:
             if data.get("watch_retired", True):
                 _retired(probe.kernels, patch, plan, names)
             probe.retired_paths = len(probe.kernels.terminals)
+            if data.get("selection"):
+                probe.kernels.events.selected = data["selection"].get("parameters", [])
             probe.start(patch, entries=shared, only=names)
+            if data.get("selection") and plan.kind != "triton":
+                probe.window.select(probe, data["selection"], names)
             self.probes[index] = probe
         if shared:
             shared.arm()
@@ -155,6 +161,8 @@ class Window:
         proofs = {}
         for i, probe in self.probes.items():
             proof = probe.snapshot()
+            if probe.window.selected:
+                proof["python"] = probe.window.details(probe.expected, proof)
             if probe.retired_paths:
                 proof["retired_paths"] = probe.retired_paths
             if self.credit and not any(proof["captures"].values()):
@@ -191,7 +199,10 @@ def observe(owner, phase, data):
         try:
             win.start(owner, data, before["active_slots"])
         except BaseException:
-            win.stack.close()
+            try:
+                win.stack.close()
+            finally:
+                win.close_graph(owner)
             raise
         owner._active_window = win
         return dict(before, observed_tx=win.key, entered=True,
@@ -199,14 +210,18 @@ def observe(owner, phase, data):
     if win is None or win.key != data["window_id"] or win.pending_tx != data.get("pending_tx"):
         raise RuntimeError("stale observation")
     started = perf_counter_ns()
-    proofs = win.finish()
-    elapsed = perf_counter_ns() - started
-    del owner._active_window
-    spans = {"probe_clean": elapsed}
-    if len(proofs) == 1:
-        spans.update(next(iter(proofs.values())).get("audit", {}))
-    answer = dict(inspect(owner, data), observed_tx=win.key, live_proofs=proofs, synced=True, local_spans=spans)
-    if win.numeric is not None:
-        answer["numeric"] = win.numeric.result()
-    win.close_graph(owner)
-    return answer
+    try:
+        proofs = win.finish()
+        elapsed = perf_counter_ns() - started
+        del owner._active_window
+        spans = {"probe_clean": elapsed}
+        if len(proofs) == 1:
+            spans.update(next(iter(proofs.values())).get("audit", {}))
+        answer = dict(inspect(owner, data), observed_tx=win.key, live_proofs=proofs, synced=True, local_spans=spans)
+        if win.numeric is not None:
+            answer["numeric"] = win.numeric.result()
+        if hasattr(win, "routes"):
+            answer["routes"] = win.routes
+        return answer
+    finally:
+        win.close_graph(owner)

@@ -16,6 +16,8 @@ class EntryWindow:
         self.return_keys = [] if self.argument_shapes is not None else None
         self.errors = 0
         self.callback = self.return_callback = None
+        self.selected = None
+        self.local_callbacks = {}
 
     def claim(self):
         api = self.api
@@ -42,7 +44,49 @@ class EntryWindow:
         if self.tool is None or id(code) in self.hooks:
             raise RuntimeError("ambiguous function or inactive observation window")
         self.hooks[id(code)] = (code, fn.__globals__, receiver, hit)
-        self.api.set_local_events(self.tool, code, self.mask)
+        self.api.set_local_events(self.tool, code, self._events(code))
+
+    def _events(self, code):
+        return self.mask | (self.selected.events.get(id(code), 0) if self.selected else 0)
+
+    def select(self, probe, selection, names):
+        """Configure direct observations before opening inference, also for shared tools."""
+        args = [key[4:] for key in selection.get("parameters", ()) if key.startswith("arg.")]
+        coverage = selection.get("execution") == "coverage"
+        if not (args or coverage):
+            return
+        from .python_points import Selection
+        if self.selected is None:
+            self.selected = Selection()
+        self.selected.add(probe, names, args, coverage, self.tool is not None)
+        for key, events in self.selected.events.items():
+            for event in (self.api.events.INSTRUCTION, self.api.events.BRANCH):
+                if events & event and event not in self.local_callbacks:
+                    cb = self._changed
+                    self.api.register_callback(self.tool, event, cb)
+                    self.local_callbacks[event] = cb
+            # _Entries arms its code objects after all receivers have been added.
+            if key in self.hooks:
+                code = self.hooks[key][0]
+                self.api.set_local_events(self.tool, code, self._events(code))
+
+    def details(self, names, proof):
+        return self.selected.details(names, proof)
+
+    def _changed(self, code, offset, destination=None):
+        try:
+            key = id(code)
+            if offset not in self.selected.offsets[key]:
+                return
+            expected, namespace, bound, _ = self.hooks[key]
+            frame = sys._getframe(1)
+            if expected is not code or frame.f_code is not code or frame.f_globals is not namespace:
+                self.errors += 1
+                return
+            receiver = id(frame.f_locals[code.co_varnames[0]]) if bound else None
+            self.selected.event(key, receiver, offset, destination)
+        except Exception:
+            self.errors += 1
 
     def _enter(self, code, offset):
         # Do not raise while another rank may be entering a collective.
@@ -54,7 +98,10 @@ class EntryWindow:
                 return
             if self.argument_shapes is not None and len(self.argument_shapes) < 48:
                 self._sample(frame, code, bound)
-            hit(frame.f_locals[code.co_varnames[0]] if bound else None)
+            owner = frame.f_locals[code.co_varnames[0]] if bound else None
+            hit(owner)
+            if self.selected:
+                self.selected.enter(id(code), id(owner) if bound else None, frame)
         except Exception:
             self.errors += 1
 
@@ -102,7 +149,7 @@ class EntryWindow:
         if api.get_tool(number) != self.name or api.get_events(number):
             raise RuntimeError("entry listener ownership changed")
         for code, *_ in self.hooks.values():
-            if api.get_local_events(number, code) != self.mask:
+            if api.get_local_events(number, code) != self._events(code):
                 self.errors += 1
             api.set_local_events(number, code, 0)
             if api.get_local_events(number, code):
@@ -115,6 +162,10 @@ class EntryWindow:
             if old is not self.return_callback:
                 raise RuntimeError("return callback ownership changed")
             self.return_callback = None
+        for event, callback in self.local_callbacks.items():
+            if api.register_callback(number, event, None) is not callback:
+                raise RuntimeError("coverage listener ownership changed")
+        self.local_callbacks.clear()
         api.free_tool_id(number)
         self.tool = None
         self.hooks.clear()
