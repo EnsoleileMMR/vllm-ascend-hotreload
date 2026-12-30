@@ -150,6 +150,47 @@ class Grammar(unittest.TestCase):
         req = selection.aliases({"objects": ["a.X.f", "r1", "another"]}, plan)
         self.assertEqual(req["objects"], ["r1", "r2", "another"])
 
+    def test_mixed_targets_keep_capture_but_type_fields_per_worker(self):
+        from vllm_ascend_hotreload.verifier.model import digest
+        slots = [dict(scope=dict(required=["p", "k"], parameters={"k": {"BLOCK_SIZE": 512}}),
+                      identities={"p": "fn", "k": "jit"}, site="patch", digest="d")]
+        graph = dict(entries={"1": "program"}, rebuilds=1)
+        dispatch = dict(symbol="k", count=1, parameters={"BLOCK_SIZE": 512}, site="caller", warmup=False)
+        proof = dict(expected_parameters={"k": {"BLOCK_SIZE": 512}}, unidentified=0)
+        counts = {"p": 1, "k": 1}
+        live = dict(proof, calls=counts, observations=[dict(dispatch, capture=False)],
+                    python={"p": {"arguments": {"n": {"result": "OBSERVED", "value": 3}}}})
+        worker = dict(pid=34, epoch=1, active_slots=slots, graph=graph, live_proofs={"0": live})
+        cap = dict(proof=proof, checks=["graph.capture", "triton.params"], events={"1": [
+            dict(dispatch, capture=True)]}, captures={"1": counts}, graph_id=digest(graph["entries"]),
+            generation=1, window="w")
+        data = selection.expand("collect", dict(view_version=1, objects=["p", "k"],
+            selection=dict(execution="entry", graph=["capture"],
+                           parameters=["arg.n", "BLOCK_SIZE", "capture.BLOCK_SIZE"])))
+
+        def project(req):
+            group = {"worker": [worker]}
+            return evidence.project(req, group, group, [cap], None, None, {}, None, True)
+
+        rows = project(data)
+        self.assertEqual({r["object"] for r in rows if r["check"] == "graph.capture"}, {"p", "k"})
+        self.assertEqual([(r["object"], r["source"]) for r in rows if r["check"] == "triton.params"],
+                         [("k", "capture"), ("k", "direct")])
+        result = views.project(data, rows, {"complete": True})
+        self.assertTrue(result["evidence"]["complete"], result)
+        self.assertEqual(len(result["summary"]["parameters"]), 3)
+        kernels_only = selection.expand("collect", dict(view_version=1, objects=["p", "k"],
+                                        selection=dict(parameters=["BLOCK_SIZE"])))
+        self.assertFalse(views.project(kernels_only, project(kernels_only))["evidence"]["complete"])
+        for names in (["p"], ["p", "k", "absent"]):
+            query = dict(data, objects=names)
+            self.assertFalse(views.project(query, project(query), {"complete": True})["evidence"]["complete"])
+        legacy = project(dict(data, selection=None))
+        self.assertIn(("p", "triton.params", "NOT_APPLICABLE"),
+                      {(r["object"], r["check"], r["result"]) for r in legacy})
+        cap["events"].clear()
+        self.assertFalse(views.project(data, project(data), {"complete": True})["evidence"]["complete"])
+
 
 class Selectors(unittest.IsolatedAsyncioTestCase):
     create = v3.Atomic.create

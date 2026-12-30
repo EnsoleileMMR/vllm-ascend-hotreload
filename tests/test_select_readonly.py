@@ -34,6 +34,7 @@ class ReadOnly(unittest.IsolatedAsyncioTestCase):
         aborted = await self.call("abort", "ABORTED", tx_id=self.tx)
         view = await self.receipt(aborted["request_id"], recovery=["binding", "graph", "state"])
         self.assertEqual(view["summary"]["recovery"]["state"]["result"], "NOT_APPLICABLE")
+        self.assertEqual(view["evidence"]["missing"], [{"check": "recovery.state", "result": "NOT_APPLICABLE"}])
         participants = view["summary"]["recovery"]["graph"]["participants"]
         self.assertEqual([r["generation"] for r in participants], [2, 2])
         self.assertEqual(view["cost"]["requests"], 0)
@@ -105,6 +106,27 @@ class ReadOnly(unittest.IsolatedAsyncioTestCase):
 
 
 class Facts(unittest.TestCase):
+    def test_real_definition_snapshots_pair_only_matching_launch_routes(self):
+        from vllm_ascend_hotreload.live.family import definition_site
+        targets = ["model.forward"]
+        a = dict(check="triton.params", source="direct", role="worker", pid=17, rank=0, object="jit",
+                 result="MATCH", site=definition_site(targets, "a"*64),
+                 launches=[dict(site="fn:8", path="jit_run", parameters={"BLOCK_SIZE": 256})])
+        b = dict(a, site=definition_site(targets, "b"*64),
+                 launches=[dict(a["launches"][0], parameters={"BLOCK_SIZE": 512})])
+        doc = dict(input_digest="q", selectors={"parameters": ["BLOCK_SIZE"]})
+        change, = readonly._compare(doc, doc, [a], [b])
+        self.assertEqual((change["result"], change["site"], change["reference_site"]),
+                         ("DIFFERENT", a["site"], b["site"]))
+        for rows in ([a, a], [dict(a, pid=18)], [dict(a, rank=1)],
+                     [dict(a, site=definition_site(["model.other.forward"], "a"*64))],
+                     [dict(a, site=definition_site(targets, "a"*64, "0"*64))],
+                     [dict(a, launches=[dict(a["launches"][0], site="fn:3")])]):
+            results = list(readonly._compare(doc, doc, rows, [b]))
+            self.assertEqual({r["result"] for r in results}, {"NOT_COMPARABLE"})
+        self.assertEqual(next(readonly._compare(doc, dict(doc, input_digest="q2"), [a], [b]))["reason"],
+                         "INPUT_CHANGED")
+
     def test_compare_changes_and_coverage(self):
         rows = [dict(check="triton.params", role="worker", rank=i, object=obj, source="direct",
                      launches=[dict(binary="a", parameters={"BLOCK": 128}, site="caller")],

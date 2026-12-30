@@ -1,4 +1,5 @@
 """Read-only projections of V3 evidence. Never invoke a Worker or infer an Agent decision."""
+import re
 from collections import OrderedDict
 from itertools import product
 from math import prod
@@ -110,7 +111,8 @@ def receipt(ctl, data):
     total = sum(map(len, summary.values()))
     return result("receipt", "RECEIPT", **info, summary=summary, complete=not missing, missing=missing,
                   published_at_receipt=s["published"], gate_open_at_receipt=True, cleanup=s["cleanup"],
-                  evidence=dict(scope="receipt", complete=not missing, expected=total, measured=total-len(missing)))
+                  evidence=dict(scope="receipt", complete=not missing, expected=total,
+                                measured=total-len(missing), missing=missing))
 
 
 # Workload hints retain only explicitly opted-in candidate inputs in this controller.
@@ -199,10 +201,26 @@ def _selected(doc, data):
     return rows, gaps
 
 
+_DEFINITION = re.compile(r"definitions\.[0-9a-f]{64}\.([0-9a-f]{64}(?:\.[0-9a-f]{64})?)")
+
+
+def _pair_key(row):
+    # definition_site includes the *edited* snapshot. For terminal JIT records
+    # compare across snapshots only inside the same receiver set and cold pin.
+    # _compare still checks PID, request and the actual launch sites/paths.
+    if (row.get("check") in ("triton.params", "triton.artifact", "triton.launch")
+            and row.get("source") == "direct" and row.get("role") == "worker"
+            and row.get("object") and row.get("pid") and row.get("rank") is not None):
+        match = _DEFINITION.fullmatch(row.get("site") or "")
+        if match:
+            row = dict(row, site=("definitions", match[1]))
+    return tuple(row.get(k) for k in _AXES)
+
+
 def _index(rows):
     table = {}
     for row in rows:
-        key = tuple(row.get(k) for k in _AXES)
+        key = _pair_key(row)
         table[key] = None if key in table else row
     return table
 
@@ -280,6 +298,12 @@ def _compare(now, old, current, reference):
     for key in dict.fromkeys([*left, *right]):
         a, b = left.get(key), right.get(key)
         row = dict((k, v) for k, v in zip(_AXES, key) if v is not None)
+        if isinstance(row.get("site"), tuple):
+            row.pop("site")
+            if a or b:
+                row["site"] = (a or b)["site"]
+            if a and b and a["site"] != b["site"]:
+                row["reference_site"] = b["site"]
         reason = None
         if not a or not b:
             reason = "UNPAIRED_OR_AMBIGUOUS"

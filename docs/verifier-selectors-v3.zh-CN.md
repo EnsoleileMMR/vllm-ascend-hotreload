@@ -1,6 +1,6 @@
 # Verifier 精简接口 · V3 P0 源码初版
 
-基于 [main 4995f61](https://github.com/EnsoleileMMR/vllm-ascend-hotreload/commit/4995f615cf38bdc49511e0e8d308d2835aed5d98)。用于独立开发实例。接口版本为 `hr.agent/3`，精简视图 `view_version=1`。本版完成核心 CPU 功能验证，A5 双模式、实机精度性能和长稳尚未验收。
+基于 [main 4995f61](https://github.com/EnsoleileMMR/vllm-ascend-hotreload/commit/4995f615cf38bdc49511e0e8d308d2835aed5d98)。用于独立开发实例。接口版本为 `hr.agent/3`，精简视图 `view_version=1`。A5 功能验证范围见随包实测报告。模型初次运行可能触发冷编译，建议在稳定版先用普通请求预热。若验证超时，先确认当前事务和清理状态。
 
 ## 1　安装与入口
 
@@ -140,6 +140,27 @@ h verify --recovery binding,state,graph --from-request "$UNDO_RID"
 - Triton 的参数来源分开记录终端实参、已知编译元数据和编译缓存路径。grid 为动态函数时不重新求值。编译句柄摘要不能证明发生了重新编译。主机下发不能证明设备端执行完成。旧入口不可监听时不报告零次。
 - `abort` 放弃候选，`rollback` 回退已发布版本，检查点恢复指定稳定版本。恢复结构回执不证明输出精度。没有受管数据合同时 state 显示 NOT_APPLICABLE。需要时由 Agent 再调用输出、图或其他检查。框架不自动补测、发布或按业务结果主动回滚。
 
-## 6　测试边界
+## 6　同一次请求检查 Python 与 Triton
 
-源码包含 `tests/test_select_*.py` 及原 V3 回归。Linux 上推荐 CPython 3.12 或 3.13，准备项目测试依赖及 CPU 版 torch。在源码根目录执行 `python -m unittest discover -s tests -t . -p 'test_select_*.py'`。本次未运行全仓回归、实机实验、AISBench、长稳或内存专项。未涉及 Skill 和开发期 FULL。
+以下示例要求两个对象都在计划内。图模式的捕获证据需要在 apply 前预订。示例中的 `q` 是上面的确定性短输入，`b` 是可比的基线 ID。
+
+```python
+fields = ["BLOCK_SIZE", "grid", "artifact"]
+opts = {}
+if graph:
+    opts = dict(graph=["capture", "replay", "route"], descriptors=["1"])
+    fields += ["capture." + name for name in fields]
+result = await v.collect(
+    tx_id=tx, objects=[python_site, kernel], inputs=q, execution="coverage",
+    parameters=["arg.input_ids", "arg.positions", *fields],
+    output="tokens", baseline_id=b, performance="wave", detail=True, **opts,
+)
+```
+
+当一个选择同时覆盖两类已登记对象时，Python 入参和修改点只在 Python 对象上查询，Kernel 字段只在 Triton 对象上查询。图捕获及关联保留两类对象。未知对象、缺失的字段及单独请求错误类型仍会报告缺口。跨快照比较直接发射时保留两个完整 site，只有受管接收对象集合、固定标识、Rank、进程、输入、选择字段和终端调用路径等均匹配时才配对。可用 `await v.recorded(new_id, compare_to=old_id, objects=[kernel])` 过滤对象。
+
+`recovery.state` 仅适用于同步 Eager TP1 受支持的 CPU 暂存区。TP2 或没有此合同时返回 `NOT_APPLICABLE`，并保留在 `evidence.missing` 中。只查询实际需要的项即可。
+
+## 7　测试边界
+
+源码包含 `tests/test_select_*.py` 及原 V3 回归。Linux 上推荐 CPython 3.12 或 3.13，准备项目测试依赖及 CPU 版 torch。在源码根目录执行 `python -m unittest discover -s tests -t . -p 'test_select_*.py'`。功能验证不包含 AISBench、长稳或内存专项，未涉及 Skill 和开发期 FULL。
