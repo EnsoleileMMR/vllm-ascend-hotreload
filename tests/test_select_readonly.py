@@ -127,6 +127,19 @@ class Facts(unittest.TestCase):
         self.assertEqual(next(readonly._compare(doc, dict(doc, input_digest="q2"), [a], [b]))["reason"],
                          "INPUT_CHANGED")
 
+        def binding(item, value):
+            return dict(check="binding", kind="triton", role="worker", pid=17, rank=0, object="jit",
+                        site=item["site"], identity="jit"+str(value), digest="rev"+str(value),
+                        declared={"BLOCK_SIZE": value}, result="MATCH")
+
+        x, y = binding(a, 256), binding(b, 512)
+        changes = list(readonly._compare(doc, doc, [x, a], [y, b]))
+        self.assertEqual([r["result"] for r in changes], ["DIFFERENT", "DIFFERENT"])
+        self.assertIn("declared", changes[0]["changed"])
+        for altered in (dict(y, kind="python"), dict(y, identity=None), dict(y, pid=91)):
+            rows = list(readonly._compare(doc, doc, [x], [altered]))
+            self.assertTrue(rows and all(r["result"] == "NOT_COMPARABLE" for r in rows))
+
     def test_compare_changes_and_coverage(self):
         rows = [dict(check="triton.params", role="worker", rank=i, object=obj, source="direct",
                      launches=[dict(binary="a", parameters={"BLOCK": 128}, site="caller")],

@@ -205,15 +205,18 @@ _DEFINITION = re.compile(r"definitions\.[0-9a-f]{64}\.([0-9a-f]{64}(?:\.[0-9a-f]
 
 
 def _pair_key(row):
-    # definition_site includes the *edited* snapshot. For terminal JIT records
-    # compare across snapshots only inside the same receiver set and cold pin.
+    # definition_site includes the *edited* snapshot. Pair bindings and terminal
+    # JIT records only inside the same receiver set, backend and cold pin.
     # _compare still checks PID, request and the actual launch sites/paths.
-    if (row.get("check") in ("triton.params", "triton.artifact", "triton.launch")
-            and row.get("source") == "direct" and row.get("role") == "worker"
+    binding = (row.get("check") in ("binding", "triton.binding", "python.binding")
+               and row.get("kind") in ("python", "triton") and row.get("identity") and row.get("digest"))
+    dispatch = (row.get("check") in ("triton.params", "triton.artifact", "triton.launch")
+                and row.get("source") == "direct")
+    if ((binding or dispatch) and row.get("role") == "worker"
             and row.get("object") and row.get("pid") and row.get("rank") is not None):
         match = _DEFINITION.fullmatch(row.get("site") or "")
         if match:
-            row = dict(row, site=("definitions", match[1]))
+            row = dict(row, site=("definitions", match[1], row.get("kind")))
     return tuple(row.get(k) for k in _AXES)
 
 
