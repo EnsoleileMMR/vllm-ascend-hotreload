@@ -6,7 +6,7 @@ from ..live import transaction as tx, trial_state
 from ..managed.ipc import encode, MAX_OUT
 from ..verifier import active, archive, tools
 from ..verifier.model import digest
-from . import evidence, samples, numeric, recovery
+from . import evidence, samples, numeric, recovery, selection
 from .protocol import KERNEL, Invalid, require, result
 from .transaction import inspect, guard, confirmed, stamp
 
@@ -18,6 +18,9 @@ def store(c):
 
 
 def read(c, op, data):
+    if op == "recorded" and "checks" not in data:
+        from . import readonly
+        return readonly.recorded(c, data)
     book = c._atomic.observations
     if op == "last":
         if not book or not book.latest:
@@ -35,6 +38,9 @@ def read(c, op, data):
         doc.pop("raw", None)
     cost = dict(requests=0, extra_requests=0, admission_closed_ns=0)
     if op == "last":
+        if doc.get("view_version") and not data.get("detail"):
+            from .views import compact
+            doc = compact(doc)
         return result(op, "LAST_REPORT", report=doc, still_applicable=current, cost=cost,
                       published=c.active_digest, gate_open=c.gate.open)
     rows = [r for r in doc["observations"] if r["check"] in data["checks"] and all(
@@ -61,7 +67,7 @@ def _check(c, groups, doc, slot):
 def _options(data, spec):
     checks = set(data["checks"])
     types = set(checks & {"resources"})
-    if checks & KERNEL and data.get("source") != "capture":
+    if (checks & KERNEL) - set(data.get("_capture_only", ())) and data.get("source") != "capture":
         types.add("kernel")
     if "python.execution" in checks:
         types.add("execution")
@@ -70,6 +76,9 @@ def _options(data, spec):
     if spec:
         types.add("numeric")
     options = dict(ranks=data.get("ranks"), numeric=spec, watch_retired="triton.retired" in checks, atomic=True)
+    if data.get("selection"):
+        direct, _, args = selection.parameters(data["selection"], data.get("source"))
+        options["selection"] = dict(data["selection"], parameters=direct + ["arg." + k for k in args])
     if data.get("source") == "base":
         options["base_observation"] = list(data["objects"])
     return dict(data, checks=sorted(types)), options, bool(types - {"resources"})
@@ -87,16 +96,31 @@ async def _measure(c, op, data, slot, book, settings):
                 "step attribution unavailable", "UNSUPPORTED_LOGITS")
     ref = book.lookup(c, slot, data, settings)
     payload, options, instrumented = _options(data, spec)
+    captures = slot.captures if slot else c._atomic.captures
+
+    def check(control, groups, doc, candidate):
+        _check(control, groups, doc, candidate)
+        if data.get("selection"):
+            selection.scope(data, groups["worker"], captures)
     if not slot:
         driver.window_deadline = monotonic() + min(75., getattr(c.gate, "timeout", 90.) - 15.)
     before, after, output, _, spans = await tools._observe(c, slot, payload, None, batch, window, False,
-        driver=driver, check=_check, window_options=options)
+        driver=driver, check=check, window_options=options)
     guard(c)
     confirmed(subject == archive.version(c), "subject changed during observation")
     facts = stamp(after["worker"])
-    captures = slot.captures if slot else c._atomic.captures
     start = perf_counter_ns()
+    selected = data.get("selection")
+    if selected and ("graph" in selected or data.get("_capture")):
+        from . import graph_view
+        data = dict(data, prior_tx=slot.tx_id if slot else c._atomic.previous.get("tx_id"), instance=c.instance)
+        captures = graph_view.captures_for(data, before, after, captures)
     rows = evidence.project(data, before, after, captures, output, ref, spans, driver, instrumented)
+    extra = {}
+    if selected:
+        from . import views
+        graph = graph_view.project(data, before, after, captures, rows) if "graph" in selected else None
+        extra = views.project(data, rows, graph)
     missing = evidence.missing(rows)
     spans["projection_ns"] = perf_counter_ns() - start
     measured = sum(len(w.prompts) for w in batch)
@@ -120,7 +144,7 @@ async def _measure(c, op, data, slot, book, settings):
         input_digest=digest(data["inputs"]) if batch else None, terminations=driver.terminations,
         cleanup=dict(confirmed=True, open_windows=0, confirmed_ranks=[r["rank"] for r in facts]),
         cost=dict(waves_submitted=len(batch), requests=measured, extra_requests=0, generated_tokens=generated,
-                  input_tokens=sum(sum(map(len, w.prompts)) for w in batch), **spans))
+                  input_tokens=sum(sum(map(len, w.prompts)) for w in batch), **spans), **extra)
     if data.get("detail"):
         report["raw"] = [{k: row[k] for k in ("rank", "pid", "epoch", "live_proofs", "local_spans",
                           "active_slots", "graph") if k in row} for row in after["worker"]]
@@ -169,6 +193,12 @@ async def observe(c, op, data, *, slot=None):
             await finish(c, slot, scratch)
         if isinstance(exc, Invalid):
             raise
+        if data.get("selection") and hasattr(exc, "observation"):
+            timed_out = isinstance(exc.__cause__, TimeoutError) or str(exc) in (
+                "LIGHT inference deadline exceeded", "LIGHT request timed out")
+            return result(op, "OBSERVATION_TIMEOUT" if timed_out else "INTERRUPTED",
+                          progress=exc.observation, reason=str(exc), gate_open=c.gate.open,
+                          cleanup={"confirmed": True, "open_windows": 0})
         raise Invalid(str(exc), exc.outcome or "OBSERVATION_INTERRUPTED") from exc
     if dynamic:
         report.update(await finish(c, slot, scratch, report["facts"]))

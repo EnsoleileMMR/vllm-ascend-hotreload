@@ -1,4 +1,5 @@
 """Rank-local V3 writes. The only entry to capture observation is an explicit arm ticket."""
+import os
 from time import perf_counter_ns
 
 from ..live.definitions import Definitions
@@ -37,6 +38,9 @@ def _record(owner, arm, reverting, elapsed):
         _recapture(graphs, elapsed)
         return {"window": arm["id"], "captures": {}, "result": "NOT_INSTALLED"}
     probe = Restored(patch, owner.plan, reverting=reverting)
+    fields = arm.get("selection", {}).get("parameters")
+    if fields:
+        probe.kernels.events.selected = fields
     boundaries = []
     with_kernels = any(check.startswith("triton.") for check in arm["checks"])
 
@@ -78,7 +82,7 @@ def _record(owner, arm, reverting, elapsed):
                 events[desc] = [e for e in delta.export() if e["capture"]]
     selected = {k: proof[k] for k in ("expected_parameters", "unidentified")} if with_kernels else {}
     return {"window": arm["id"], "captures": rows, "proof": selected, "checks": arm["checks"],
-            "events": events}
+            "events": events, "fields": fields, "targets": sorted(names)}
 
 
 def rebuild(owner, data, *, reverting=False):
@@ -91,7 +95,16 @@ def rebuild(owner, data, *, reverting=False):
     graphs._light_retire = True
     try:
         if arm and (not arm.get("ranks") or owner.worker.rank in arm["ranks"]):
-            return _record(owner, arm, reverting, elapsed)
+            event = _record(owner, arm, reverting, elapsed)
+            # Scalar attribution only. No executable, graph or pool references.
+            event["origin"] = dict(instance=arm.get("instance"), tx_id=owner.tx,
+                                   rank=owner.worker.rank, pid=os.getpid(), epoch=owner.epoch,
+                                   binding=owner.active.digest if owner.active is not None else "base",
+                                   generation=graphs.rebuilds, programs=digest(graphs.inventory.entries()),
+                                   descriptors=digest(graphs.inventory.descriptors),
+                                   recovery=data.get("_recovering", False))
+            event["checksum"] = digest(event)
+            return event
         _recapture(graphs, elapsed)
     finally:
         graphs._atomic_rebuild = False
@@ -134,7 +147,7 @@ def transition(owner, action, data):
                                         generation=row["graph"]["rebuilds"])
         return row
     elapsed = {}
-    result = owner._switch(action, dict(data, _elapsed=elapsed))
+    result = owner._switch(action, dict(data, _elapsed=elapsed, _recovering=action == "abort"))
     result.update(elapsed)
     owner._atomic_tx = None
     return result

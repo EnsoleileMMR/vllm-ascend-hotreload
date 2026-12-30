@@ -231,7 +231,8 @@ class Restored:
                 capturing = bool(self.capture and self.capture())
                 self.kernels.counts[symbol] += 1
                 self.kernels.captures[symbol] += int(capturing)
-                self.kernels.events.record(symbol, route.fresh, (), {}, program, capturing, caller=label)
+                self.kernels.events.record(symbol, route.fresh, (), {}, program, capturing, caller=label,
+                                           path="compiled_cache")
             return record
 
         def close():

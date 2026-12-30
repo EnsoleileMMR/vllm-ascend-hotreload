@@ -4,10 +4,11 @@ from math import isfinite
 from ..managed.ipc import MAX_IN, encode
 from ..managed.receipts import valid_id
 from vllm_ascend_hotreload.tools import protocol as v2
+from . import selection
 
 SCHEMA = "hr.agent/3"
 Invalid, require = v2.Invalid, v2.require
-READ = v2.READ | {"checkpoint.list", "checkpoint.info", "checkpoint.startup"}
+READ = v2.READ | {"checkpoint.list", "checkpoint.info", "checkpoint.startup", "receipt"}
 DECISIONS = {"commit", "abort", "rollback.execute", "checkpoint.restore"}
 TICKET_TARGET = {"apply": "plan_id", "abort": "tx_id", "rollback": "point_id", "restore": "checkpoint_id"}
 STATIC = {"binding", "python.binding", "triton.binding", "graph.binding", "graph.capture",
@@ -16,14 +17,16 @@ KERNEL = {"triton.launch", "triton.params", "triton.artifact", "triton.retired"}
 DYNAMIC = KERNEL | {"python.execution", "graph.replay", "output.tokens", "output.logits", "timing"}
 SELECT = {"checks", "objects", "descriptors", "ranks"}
 OPTIONS = {
-    "diff": {"spec"}, "resolve": {"diff_id", "max_level"},
+    "diff": {"spec"}, "resolve": {"diff_id", "max_level", "hints"},
     "apply": {"plan_id", "lease_ms", "observe_id"}, "abort": {"tx_id", "observe_id"},
     "commit": {"tx_id", "dry_run"}, "status": {"tx_id", "receipt_id"},
-    "collect": SELECT | {"tx_id", "inputs", "baseline_id", "source", "positions", "vocab_ids", "max_bytes"},
-    "arm": SELECT | {"plan_id", "tx_id", "point_id", "checkpoint_id", "on", "source"},
+    "collect": SELECT | {"tx_id", "inputs", "baseline_id", "source", "positions", "vocab_ids", "max_bytes",
+                         "selection", "view_version"},
+    "arm": SELECT | {"plan_id", "tx_id", "point_id", "checkpoint_id", "on", "source", "selection", "view_version"},
+    "receipt": {"from_request", "selection", "view_version"},
     "baseline": {"plan_id", "inputs", "reuse", "positions", "vocab_ids", "max_bytes"},
     "import_reference": {"checkpoint_id", "reference_id"},
-    "last": set(), "recorded": SELECT | {"evidence_id"},
+    "last": set(), "recorded": SELECT | {"evidence_id", "compare_to", "view_version"},
     "rollback.status": set(), "rollback.info": set(), "rollback.preflight": {"parent_id", "point_id"},
     "rollback.execute": {"parent_id", "point_id", "observe_id"},
     "checkpoint.list": set(), "checkpoint.info": {"name", "checkpoint_id"},
@@ -42,6 +45,8 @@ OK = v2.SUCCEEDED | {"OBSERVER_ARMED", "REFERENCE_IMPORTED", "CHECKPOINT_CREATED
 
 
 def owned(op, data):
+    if op == "resolve" and data.get("hints") is True:
+        return True
     return op in {"apply", "commit", "abort", "arm", "rollback.execute", "checkpoint.restore"} or (
         op == "collect" and "tx_id" in data)
 
@@ -100,7 +105,7 @@ def validate(op, data):
     for k, v in data.items():
         if k.endswith("_id") or k in {"instance", "name", "if_current"}:
             require(valid_id(v) and v not in (".", ".."), "invalid " + k)
-        if k in ("reuse", "dry_run", "detail", "keep_old"):
+        if k in ("reuse", "dry_run", "detail", "keep_old", "hints"):
             require(type(v) is bool, "expected boolean " + k)
         if k in SELECT | {"positions", "vocab_ids"}:
             _ids(v, numbers=k in {"ranks", "positions", "vocab_ids"})
@@ -120,6 +125,17 @@ def validate(op, data):
         require(not (data.get("dry_run") and "observe_id" in data), "a preflight cannot consume a ticket")
         if op != "checkpoint.info":
             require(("name" in data) == ("if_current" in data), "named mutation requires if_current")
+    if op == "receipt":
+        selection.expand(op, data)
+        return
+    if op == "recorded" and "view_version" in data:
+        require(type(data["view_version"]) is int and data["view_version"] == selection.VIEW
+                and "checks" not in data and valid_id(data.get("compare_to", "none"))
+                and data.get("compare_to") not in (".", ".."), "invalid record view")
+        return
+    require("compare_to" not in data, "compare_to requires an unfiltered record view")
+    if "selection" in data or "view_version" in data:
+        data = selection.expand(op, data)
     if op in {"arm", "collect", "recorded"}:
         checks = set(data.get("checks", ()))
         require(checks, "select at least one check", "CHECKS_REQUIRED")
@@ -142,7 +158,8 @@ def validate(op, data):
             require(source == "capture" and checks <= {"graph.capture", "triton.params", "triton.artifact"}
                     and data.keys() & set(TICKET_TARGET.values()) == {key}, "invalid arm target")
         elif op == "collect":
-            require((source != "capture" and bool(checks & DYNAMIC)) == ("inputs" in data),
+            dynamic = (checks & DYNAMIC) - set(data.get("_capture_only", ()))
+            require((source != "capture" and bool(dynamic)) == ("inputs" in data),
                     "dynamic checks need explicit inputs, static observations do not")
             require("baseline_id" not in data or checks & {"output.tokens", "output.logits"},
                     "comparison requires output")

@@ -190,6 +190,61 @@ class Graphs:
             if any(self.replays[key] != count for key, count in terminal.items()):
                 self.replays["unexpected"] += 1
 
+    @contextmanager
+    def route_probe(self):
+        """Optional root-entry witness alongside replay_probe, scoped to this window."""
+        import sys
+        model = getattr(self.runner, "model", None)
+        install = getattr(model, "register_forward_pre_hook", None)
+        hooks = getattr(model, "_forward_pre_hooks", None)
+        route = dict(root_observable=False, eager=0, unknown=0, fallback=0, other=0)
+        if not callable(install) or hooks is None:
+            yield route
+            return
+        dispatch = []
+        context = getattr(sys.modules.get("vllm.forward_context"), "get_forward_context", None)
+
+        def wrap(original, label, kind):
+            def in_dispatch(entry, *args, **kwargs):
+                dispatch.append(kind)
+                try:
+                    return original(entry, *args, **kwargs)
+                finally:
+                    dispatch.pop()
+            return in_dispatch
+
+        def entered(module, args):
+            # Forward context is thread-local. Do not retain its tensor-bearing fields.
+            try:
+                mode = getattr(context(), "cudagraph_runtime_mode", None) if context else None
+                name = getattr(mode, "name", mode)
+                if module is not model:
+                    route["unknown"] += 1
+                elif (type(name) is str and name == "NONE") or (name is None and not self.plan):
+                    route["eager"] += 1
+                    # An ordinary eager prefill is not evidence of fallback.
+                    if dispatch and dispatch[-1] == "full":
+                        route["fallback"] += 1
+                elif type(name) is str and name in ("FULL", "PIECEWISE"):
+                    route["other"] += 1
+                else:
+                    route["unknown"] += 1
+            except Exception:
+                # A rank-local sampling failure must not abort a collective forward.
+                route["unknown"] += 1
+
+        handle = install(entered)
+        try:
+            route["root_observable"] = True
+            with self._observe(False, wrap):
+                yield route
+        finally:
+            if hooks.get(handle.id) is not entered or hooks is not model._forward_pre_hooks:
+                raise RuntimeError("route observer ownership changed")
+            handle.remove()
+            if handle.id in hooks:
+                raise RuntimeError("route observer was not removed")
+
     def recording_labels(self, candidate):
         owners = getattr(candidate, "capture_owners", ())
         if not owners:

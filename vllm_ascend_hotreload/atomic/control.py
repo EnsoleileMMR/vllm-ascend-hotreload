@@ -8,7 +8,7 @@ from ..managed.definition_plan import Delivery
 from ..managed.ipc import private
 from ..managed.planner import digest, Rejected
 from ..managed.receipts import Records
-from . import planning, recovery
+from . import planning, recovery, selection
 from .protocol import READ, Invalid, owned, require, result, validate
 
 
@@ -170,13 +170,31 @@ async def dispatch(ctl, path, state, op, data):
         from .checkpoints import dispatch as manage
         return await manage(ctl, path, state, op, data)
     if op in ("collect", "arm", "abort", "rollback.preflight", "baseline"):
+        if data.get("selection") and data.get("objects") and data.get("source") != "base":
+            subject = book.pending if "tx_id" in data else book.current
+            if op == "arm" and "plan_id" in data:
+                data = selection.aliases(data, planning.pinned(book.plans, state, data["plan_id"]))
+            elif op == "collect" and subject and (not data.get("tx_id") or (
+                    data["tx_id"] == subject["tx_id"] and data.get("owner") == subject["owner"])):
+                data = selection.aliases(data, subject["plan"])
         if "plan_id" in data:
             plan = planning.pinned(book.plans, state, data["plan_id"])
+            if (op == "arm" and data.get("selection", {}).get("parameters") and not data.get("objects")):
+                selection.unique(set((plan.get("source") or {}).get("launches", ())), "Triton")
             if op == "baseline" and set(plan["runtime"]["actions"]) & {"checkpoint_cpu_mirrors", "check_trial_state"}:
                 return await guarded_baseline(ctl, path, state, data, plan)
         answer = await ctl.request(path, state, "v3." + op, data)
         if op == "abort" and answer.get("code") == "ABORTED":
             book.pending = None
+            if answer.get("integrity"):
+                answer["participant_count"] = state["topology"]["tp"]
+        if op == "collect" and answer.get("code") == "OBSERVED":
+            if data.get("inputs") and book.pending:
+                from . import readonly
+                readonly.remember(ctl, data, answer)
+            if data.get("selection") and not data.get("detail"):
+                from .views import compact
+                answer = compact(answer)
         return answer
     require(state["code"] == "READY", "other operation pending", "TX_BUSY")
     if op == "diff":
@@ -223,7 +241,8 @@ def _save_reply(book, rid, fp, reply):
     # release. A late disk error here cannot change either the decision or
     # an isolation result, and must never invite a second write.
     try:
-        book.records.save(rid, fp, reply)
+        disk = dict(reply, hints=[], hints_omitted="EPHEMERAL") if reply.get("hints") else reply
+        book.records.save(rid, fp, disk)
     except OSError:
         logging.getLogger(__name__).exception("V3 reply could not be persisted for %s", rid)
         return dict(reply, receipt_durable=False, receipt_warning="REPLY_PERSISTENCE_UNCONFIRMED")
@@ -247,6 +266,9 @@ async def handle(ctl, msg):
             data["owner"] = digest(token)
         else:
             require("owner" not in msg, "unexpected owner")
+        if op == "receipt":
+            from . import readonly
+            return dict(readonly.receipt(ctl, data), session=ctl.folder.name)
         if op == "status" and "receipt_id" in data:
             item = book.records.get(data["receipt_id"])
             require(item, "unknown request", "UNKNOWN_REQUEST")

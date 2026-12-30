@@ -64,6 +64,14 @@ class _Probe:
             next(iter(self.members.values())).errors += 1
             return
         member.calls += 1
+        # Optional V3 fallback, only on the existing temporary entry probe.
+        observer = getattr(self, "argument_observer", None)
+        if observer is not None:
+            import sys
+            try:
+                observer(member.site, sys._getframe(1))
+            except Exception:
+                member.errors += 1
         if self.capture and self.capture():
             if member.target.in_model:
                 member.capture_calls += 1
