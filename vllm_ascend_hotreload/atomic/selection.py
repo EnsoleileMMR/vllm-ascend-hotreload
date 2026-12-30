@@ -2,7 +2,7 @@
 import re
 
 from ..managed.receipts import valid_id
-from ..tools.protocol import require
+from vllm_ascend_hotreload.tools.protocol import require
 
 ENUMS = {
     "graph": ("inventory", "binding", "capture", "replay", "route"),
