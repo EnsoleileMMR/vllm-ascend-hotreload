@@ -17,13 +17,39 @@ def compact(report):
             if k not in ("observations", "facts", "raw", "terminations", "active")}
 
 
+def sample(event, field):
+    """One uncollapsed, typed dispatch value. Do not promote a declaration to a sample."""
+    key = field.removeprefix("triton.")
+    item = dict(path=event.get("path", "host_dispatch"), count=event.get("count", 1), site=event.get("site"))
+    if field == "grid":
+        actual, source = event.get("grid"), "resolved_grid"
+    elif field == "artifact":
+        from ..verifier.archive import specialization
+        actual, source = event.get("binary"), "compiled_handle_digest"
+        if actual and "parameters" in event:
+            item["specialization"] = specialization(event)
+    else:
+        actual = event.get("parameters", {}).get(key)
+        source = event.get("parameter_sources", {}).get(key, "terminal_argument")
+        compiled = event.get("compiled_options", {}).get(key)
+        if item["path"] == "compiled_cache":
+            actual, source = compiled, "compiled_metadata"
+        if key in ("num_warps", "num_stages"):
+            item["compiled"] = compiled
+            if actual is None and compiled is not None:
+                actual, source = compiled, "compiled_metadata"
+            elif compiled is not None and compiled != actual:
+                item["argument_differs_from_compiled"] = True
+    return dict(item, actual=actual, value_source=source if actual is not None else None)
+
+
 def _field(row, field):
     """Host dispatch, compiled options and actual device execution stay distinct."""
     key = field.removeprefix("triton.")
     name = "artifact" if field == "artifact" else "grid" if field == "grid" else None
     recorded = row.get("recorded_fields")
     result = row["result"]
-    item = dict(_pick(row, *_KEYS, "count", "capture_window"), field=field,
+    item = dict(_pick(row, *_KEYS, "count", "capture_window", "available_source"), field=field,
                 result=result, device_completion="NOT_OBSERVED")
     if recorded and field not in [x.removeprefix("capture.") for x in recorded]:
         return dict(item, result="NOT_RECORDED")
@@ -32,7 +58,7 @@ def _field(row, field):
     # expected_source is emitted only after a positive, fully attributed launch.
     attributed = (result == "NOT_OBSERVED" and row.get("expected_source") == "installation"
                   and row.get("count", 0) > 0 and row["count"] == row.get("intercepted"))
-    if (result not in _MEASURED and not attributed) or not row.get("launches"):
+    if result == "NOT_HIT" or (result not in _MEASURED and not attributed) or not row.get("launches"):
         return item
     expected = row.get("expected", {}).get(key) if not name else None
     if expected is not None:
@@ -41,26 +67,12 @@ def _field(row, field):
     missing = False
     mismatch = False
     for e in row["launches"]:
-        sample = dict(path=e.get("path", "host_dispatch"), count=e["count"], site=e["site"])
-        if name == "grid":
-            actual, source = e.get("grid"), "resolved_grid"
-        elif name == "artifact":
-            from ..verifier.archive import specialization
-            actual, source = e.get("binary"), "compiled_handle_digest"
-            sample["specialization"] = specialization(e)
-        else:
-            actual = e["parameters"].get(key)
-            source = e.get("parameter_sources", {}).get(key, "terminal_argument")
-            if key in ("num_warps", "num_stages"):
-                sample["compiled"] = e.get("compiled_options", {}).get(key)
-                if actual is None and sample["compiled"] is not None:
-                    actual, source = sample["compiled"], "compiled_metadata"
-                elif sample["compiled"] is not None and sample["compiled"] != actual:
-                    sample["argument_differs_from_compiled"] = True
+        item_sample = sample(e, field)
+        actual = item_sample["actual"]
         missing |= actual is None
         mismatch |= (expected is not None and actual is not None
                      and (type(actual) is not type(expected) or expected != actual))
-        samples.append(dict(sample, actual=actual, value_source=source if actual is not None else None))
+        samples.append(item_sample)
     item["result"] = ("NOT_OBSERVED" if missing else "PARAMETER_MISMATCH" if mismatch
                       else "MATCH" if expected is not None else "OBSERVED")
     if len(samples) == 1:
@@ -131,7 +143,8 @@ def project(data, rows, graph=None):
                 cov = r.get("coverage", dict(result="NOT_OBSERVED", points=[], omitted=[]))
                 summary["execution"][-1]["coverage"] = dict(
                     result=cov["result"], points=len(cov["points"]), coordinate=cov.get("coordinate"),
-                    hit=cov.get("hit_points"),
+                    hit=cov.get("hit_points"), mapped=len(cov["points"]), missed=cov.get("missed_points"),
+                    unmapped=len(cov["omitted"]),
                     omitted=cov["omitted"][:6], sample=cov["points"][:8])
                 count("python.coverage", dict(head, result=cov["result"]))
             for arg in args:
@@ -180,6 +193,8 @@ def project(data, rows, graph=None):
     for name in s.keys() - summary.keys():
         missing.append(dict(check=name, result="NOT_OBSERVED"))
     total = sum(ok for ok, _ in facts) + len(missing)
-    return dict(view_version=VIEW, selectors=s, summary=summary, evidence=dict(
+    from .answers import project as answers
+    return dict(view_version=VIEW, answer_version=1, selectors=s, summary=summary,
+                answers=answers(rows, s, data.get("ranks"), source=data.get("source")), evidence=dict(
         scope="selected", complete=bool(total and not missing and (graph is None or graph["complete"])),
         expected=total, measured=total-len(missing), missing=missing))

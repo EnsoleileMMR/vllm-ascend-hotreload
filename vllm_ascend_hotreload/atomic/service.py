@@ -14,7 +14,7 @@ from ..live.tool_service import isolate
 
 class State:
     def __init__(self):
-        self.slot = self.point = self.facts = None
+        self.slot = self.point = self.facts = self.restored_link = None
         self.previous = {}
         self.local_replies = set()
         self.captures = []
@@ -144,7 +144,7 @@ async def dispatch(c, op, data):
         if op == "rollback.preflight":
             return await preflight(c, data)
         if op == "rollback.execute":
-            check = await preflight(c, data)
+            check = await preflight(c, data, describe=False)
             if not check["available"]:
                 return check
             point = a.point

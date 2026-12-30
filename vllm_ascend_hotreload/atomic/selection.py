@@ -18,7 +18,8 @@ FIELDS = re.compile(r"(?:(?:arg|triton)\.|capture\.(?:triton\.)?)?[A-Za-z_][A-Za
 
 
 def features():
-    return {"verify_selectors": list(NAMES), "view_version": VIEW,
+    return {"verify_selectors": list(NAMES), "view_version": VIEW, "answer_version": 1,
+            "recorded_parameters": True, "base_triton": True, "rollback_reference": True,
             "execution": list(EXECUTION), **{k: list(v) for k, v in ENUMS.items()},
             "sources": ["direct", "base", "capture"], "max_fields": 32,
             "max_logit_bytes": 262144, "inference": "explicit_only",
@@ -37,6 +38,8 @@ def pack(op, options):
     """Keep legacy calls byte-compatible. Never reinterpret a low-level check."""
     args = {k: v for k, v in options.items() if v is not None}
     if op == "recorded" and "checks" not in args:
+        if "parameters" in args:
+            args["parameters"] = _items("parameters", args["parameters"])
         return op, dict(args, view_version=VIEW)
     if op not in ("arm", "collect"):
         return op, args
@@ -111,8 +114,8 @@ def expand(op, data):
     if op == "arm":
         require(s.keys() <= {"parameters", "graph"} and graph <= {"capture"} and not args,
                 "arm only observes rebuilding graphs and their kernel fields")
-    require(not (source == "base" and (direct or captured or graph or s.get("execution") == "retired")),
-            "base only supports enrolled Python sites")
+    require(not (source == "base" and (captured or graph or s.get("execution") == "retired")),
+            "base observes live enrolled entries, not capture or retirement")
     if "descriptors" in data:
         require(graph or captured, "descriptor requires a graph selection")
     checks = {k for k in FLAGS if k in s}
@@ -124,7 +127,7 @@ def expand(op, data):
         checks.add("graph.replay")
     if args or s.get("execution") in ("entry", "coverage"):
         checks.add("python.execution")
-    if s.get("execution") == "entry" and source != "base":
+    if s.get("execution") == "entry":
         checks.add("triton.launch")
     if s.get("execution") == "retired":
         checks.add("triton.retired")

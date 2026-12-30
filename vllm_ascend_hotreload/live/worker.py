@@ -505,6 +505,9 @@ class Participant:
             # A host-only ownership transfer after the synchronized commit.
             return self.transition(action, data)
         if action == "status":
+            if data.get("recovery_sources") and self.managed and self.stage == "clean":
+                from ..atomic.base import available
+                return dict(self.status(), base_available=available(self), synced=False)
             if data.get("checkpoint_identity") and self.managed:
                 from ..atomic.sources import rank_environment
                 from .tool_window import inspect

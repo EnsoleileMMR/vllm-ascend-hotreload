@@ -75,6 +75,40 @@ class PythonEvidence(TestCase):
         return report
 
     @local
+    def test_unique_predicate_order_and_short_circuit(self):
+        self.install("def run(self, x, flag, *, hidden=None):\n"
+                     "    if x > 0 and flag:\n        return x + 1\n    return x")
+        rows = self.observe(lambda: (self.a.run(-5, True), self.b.run(5, True)))
+        a, b = [rows[k]["coverage"] for k in ("a", "b")]
+        self.assertEqual(a["omitted"], [])
+        self.assertEqual([r["previous_index"] for r in a["points"]], [1, 0])
+        self.assertEqual([r["count"] for r in a["points"]], [1, 0])
+        self.assertEqual([r["count"] for r in b["points"]], [1, 1])
+        self.assertEqual((a["hit_points"], a["missed_points"]), (1, 1))
+
+    @local
+    def test_repeated_operands_remain_ambiguous(self):
+        self.install("def run(self, x, flag, *, hidden=None):\n"
+                     "    if x > 0 and flag and flag:\n        return x + 1\n    return x")
+        rows = self.observe(lambda: self.a.run(1, True))
+        self.assertIn("AMBIGUOUS_MOVE_OR_REPEAT", [r["reason"] for r in rows["a"]["coverage"]["omitted"]])
+
+    @local
+    def test_call_reached_does_not_imply_normal_return(self):
+        self.install("def run(self, x, flag, *, hidden=None):\n"
+                     "    if hidden is not None:\n        return x.copy(**hidden)\n"
+                     "    if flag and x > 0:\n        return x + 1\n    return x")
+        def run():
+            self.a.run({}, True, hidden={})
+            with self.assertRaises(TypeError):
+                self.b.run({}, True, hidden={"bad": 1})
+        rows = self.observe(run)
+        for k, expected in (("a", 1), ("b", 0)):
+            points = rows[k]["coverage"]["points"]
+            self.assertEqual([p["count"] for p in points if p["precision"] == "call"], [1])
+            self.assertEqual([p["count"] for p in points if p["precision"] == "return"], [expected])
+
+    @local
     def test_same_function_different_receiver_and_short_circuit(self):
         self.install(candidate())
         def hit():

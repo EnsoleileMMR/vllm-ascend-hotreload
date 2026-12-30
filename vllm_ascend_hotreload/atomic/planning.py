@@ -13,6 +13,7 @@ class Book:
         self.diffs = OrderedDict()
         self.plans = OrderedDict()
         self.current = self.parent = self.pending = None
+        self.undone = None
 
     def pin(self, store, record):
         key = digest(record)
@@ -39,9 +40,39 @@ async def freeze(ctl, cost):
     return snapshot
 
 
+def rolled_back(book, revision):
+    """Remember only the last changed paths and content IDs. Never read or write the checkout."""
+    removed = book.current["plan"].get("source") if book.current else None
+    restored = book.parent["plan"].get("source") if book.parent else None
+    before = {v["path"]: v for v in (removed or {}).get("files", ())}
+    after = {v["path"]: v for v in (restored or {}).get("files", ())}
+    changes = {}
+    for path in sorted(before.keys() | after.keys()):
+        base = (before.get(path) or after[path])["base"]
+        a, b = (table[path]["target"] if path in table else base for table in (before, after))
+        if a != b:
+            changes[path] = (base, a, b)
+    book.undone = revision, changes
+    return dict(action="PRESERVED", checked=False, affected_paths=list(changes), inspect="diff")
+
+
+def _workspace(book, state, files):
+    if not book.undone or book.undone[0] != state["revision"]:
+        return {}
+    items = []
+    for path, (base, removed, restored) in book.undone[1].items():
+        current = files[path]["target"] if path in files else base
+        status = ("ALIGNED" if current == restored else
+                  "REAPPLY_RISK" if current == removed else "EDITED_SINCE")
+        items.append(dict(path=path, status=status, workspace=current, restored=restored, removed=removed))
+    return {"workspace": dict(action="PRESERVED", checked=bool(items), scope="rollback_paths",
+                              status="CHECKED" if items else "UNKNOWN", paths=items)}
+
+
 async def diff(ctl, state, data):
     book = ctl.atomic
     cost = dict(freeze_ns=0, requests=0, extra_requests=0)
+    extra = {}
     if "spec" in data:
         meta = {"spec": data["spec"]}
         changes = [{"spec_digest": digest(data["spec"])}]
@@ -50,14 +81,15 @@ async def diff(ctl, state, data):
         active = book.source(state)
         old = {v["path"]: v for v in (active or {}).get("source", {}).get("files", ())}
         new = {v["path"]: v for v in snapshot.report()["files"]}
+        extra = _workspace(book, state, new)
         changes = [dict(path=p, previous=old[p]["target"] if p in old else new[p]["base"],
                         target=new[p]["target"] if p in new else old[p]["base"])
                    for p in sorted(old.keys() | new.keys()) if old.get(p) != new.get(p)]
         if not changes:
-            return result("diff", "NO_CHANGE", changes=[], cost=cost)
+            return result("diff", "NO_CHANGE", changes=[], cost=cost, **extra)
         meta = {"snapshot": snapshot.id}
     key = book.pin(book.diffs, dict(instance=state["instance"], revision=state["revision"], **meta))
-    return result("diff", "DIFF_READY", diff_id=key, changes=changes, cost=cost, **meta)
+    return result("diff", "DIFF_READY", diff_id=key, changes=changes, cost=cost, **meta, **extra)
 
 
 def pinned(store, state, key):
@@ -125,7 +157,7 @@ async def resolve(ctl, path, state, data, transfer):
     diff_id = data["diff_id"]
     change = pinned(book.diffs, state, diff_id)
     cost = dict(requests=0, extra_requests=0)
-    plan, _ = await prepare(ctl, path, state, change, data.get("max_level", "L2"), transfer, cost=cost)
+    plan, frozen = await prepare(ctl, path, state, change, data.get("max_level", "L2"), transfer, cost=cost)
     layout = await ctl.request(path, state, "v3.layout", {"recapture": plan["runtime"]["recapture"]})
     require(layout["code"] == "LAYOUT", "live layout unavailable", layout["code"])
     key = book.pin(book.plans, plan)
@@ -142,6 +174,9 @@ async def resolve(ctl, path, state, data, transfer):
     extra = {}
     if data.get("hints"):
         extra["hints"] = readonly.hints(ctl, plan, layout, objects, data["owner"])
+        if frozen is not None and source:
+            from ..live.python_points import preview
+            extra["coverage_hints"] = preview(source, frozen, (book.current or {}).get("snapshot"))
     else:
         readonly.discard(ctl, key)
     return result("resolve", "PLANNED", plan_id=key, diff_id=diff_id, plan=public, layout=layout,

@@ -68,9 +68,10 @@ def rollback_info(c, *, detail=False):
                 revision=c.epoch, gate_open=c.gate.open, isolated=bool(c.quarantined))
 
 
-async def stable(c, *, identity=False):
+async def stable(c, *, identity=False, sources=False):
     guard(c)
-    rows = await tx.ranks(c, "status", {"checkpoint_identity": True} if identity else None)
+    fields = {"checkpoint_identity": True} if identity else {"recovery_sources": True} if sources else None
+    rows = await tx.ranks(c, "status", fields)
     tx._healthy(c, rows)
     facts = inspect(c, rows)
     confirmed(all(r["lineage"] == c.code_stack for r in rows), "active lineage changed")
@@ -79,13 +80,20 @@ async def stable(c, *, identity=False):
     return rows
 
 
-async def preflight(c, data):
+async def preflight(c, data, *, describe=True):
     info = rollback_info(c, detail=True)
     require(info["depth"] == 1, "no direct parent", "NO_HISTORY")
     require(info["available"], "service is busy", "TX_BUSY")
     for key in ("point_id", "parent_id"):
         require(data.get(key, info[key]) == info[key], "recovery point changed", "STALE_PARENT")
-    rows = await stable(c)
+    rows = await stable(c, sources=describe and info["parent_id"] == "base")
+    if describe:
+        base = info["parent_id"] == "base"
+        names = sorted(set.intersection(*(set(r.get("base_available", [])) for r in rows))) if base else []
+        info["observable"] = dict(source="base" if base else "direct", base_kernels=names,
+                                  capture_requires_arm=bool(info["recapture"]),
+                                  capture=["graph.capture", "parameters"] if info["recapture"] else [],
+                                  inference="explicit_only", guaranteed_hit=False)
     blockers = []
     for row in rows:
         if info["recapture"] and graph_room(row) < 2:
@@ -117,6 +125,8 @@ class Candidate:
         self.idle = data.get("lease_ms", 5000) / 1000
         self.waited, self.timer = 0., None
         self.calls, self.windows, self.reports = 0, 0, []
+        self.report_index = []
+        self.reference_parent = self.restored_link = None
         self.timings = {}
         self.recapture_ns = {}
         self.decided, self.preparing = False, False
@@ -127,7 +137,9 @@ class Candidate:
 
     def verification(self):
         return {"state": "OBSERVED" if self.reports or self.windows else "UNVERIFIED", "inference_requests": self.calls,
-                "evidence_ids": self.reports[:], "probes_opened": self.windows}
+                "evidence_ids": self.reports[:], "probes_opened": self.windows,
+                **({"evidence_index": self.report_index[:], "index_truncated": len(self.reports) > 32}
+                   if self.report_index else {})}
 
     def view(self):
         t = monotonic()
@@ -213,6 +225,9 @@ class Candidate:
         try:
             before = await stable(c)
             self.initial = stamp(before)
+            if not self.undo and c._atomic.observations and c._atomic.observations.samples:
+                from ..verifier import archive
+                self.reference_parent = digest(archive.version(c))
             if self.graphs:
                 reserve = 2 + (2 if not self.undo and (c._atomic.point or {}).get("recapture") else 0)
                 if any(graph_room(r) < reserve for r in before):
@@ -310,6 +325,13 @@ class Candidate:
                                   spec=self.spec, revision=c.epoch+1, recapture=self.graphs,
                                   parent_id=self.parent, plan_id=self.plan_id, participants=self.initial,
                                   runtime=self.out["plan"])
+            if self.reference_parent and "trial_buffers" not in self.out:
+                self.new_point["reference_parent"] = self.reference_parent
+        elif c._atomic.point.get("reference_parent") and "trial_buffers" not in self.out:
+            # No references to the consumed point, source or executable history.
+            point = c._atomic.point
+            self.restored_link = dict(subject=point["reference_parent"], before=digest(point["participants"]),
+                                      publication_id=point["publication_id"], recapture=self.graphs)
         return self.hold("rollback.execute" if self.undo else "commit",
                          "ROLLED_BACK" if self.undo else "COMMITTED", after)
 
@@ -419,6 +441,12 @@ class Candidate:
         await tx._release(c)
         confirmed(not c.quarantined and c._waiting_release is self, "lost release")
         self.timer.cancel()
+        if self.decided:
+            c._atomic.restored_link = None
+            if self.restored_link:
+                from ..verifier import archive
+                c._atomic.restored_link = archive.Record.seal(dict(self.restored_link, **ack,
+                    current=digest(archive.version(c)), after=digest(c._atomic.facts)))
         c._atomic.previous = dict(tx_id=self.tx_id, state=self.receipt["code"],
                                   published=c.active_digest, resident=c.active_digest)
         c._atomic.slot = c._waiting_release = None

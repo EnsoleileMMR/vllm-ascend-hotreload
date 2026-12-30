@@ -1,6 +1,6 @@
-# Verifier 精简接口 · V3 P0 源码初版
+# Verifier 精简接口 · V3
 
-基于 [main 4995f61](https://github.com/EnsoleileMMR/vllm-ascend-hotreload/commit/4995f615cf38bdc49511e0e8d308d2835aed5d98)。用于独立开发实例。接口版本为 `hr.agent/3`，精简视图 `view_version=1`。A5 功能验证范围见随包实测报告。模型初次运行可能触发冷编译，建议在稳定版先用普通请求预热。若验证超时，先确认当前事务和清理状态。
+用于独立开发实例。接口版本为 `hr.agent/3`，精简视图 `view_version=1`。通过 `status.features` 确认服务能力。模型初次运行可能触发冷编译，建议在稳定版先用普通请求预热。若验证超时，先确认当前事务和清理状态。
 
 ## 1　安装与入口
 
@@ -128,9 +128,26 @@ Logits 仅支持单 wave、单 prompt、固定长度、无推测解码且可归�
 h verify --last
 h verify --recorded --evidence-id "$E" --full
 h verify --recorded --evidence-id "$E2" --compare-to "$E1"
+h verify --recorded --evidence-id "$E2" --compare-to "$E1" --parameters GROUP_DIM
 h verify --performance reload,pause --from-request "$RID"
 h verify --recovery binding,state,graph --from-request "$UNDO_RID"
 ```
+
+支持 `answer_version=1` 的服务在命名取证结果和历史投影中提供 `answers[]`，最近一次报告在 `last.report` 下。八类选择器保持不变。先看调用状态和清理，再读所需行的 `measured / expected`、`unit`、`hit`、`comparison` 和 `gaps`。完整观测可以得出零命中或不一致。缺 Rank 时不推断全体未命中。实际图规格见 `actual_descriptors`。
+
+`recorded` 的 `comparison.rows` 保留原始观测比较。判断所选字段请读 `answers` 中 `check=parameters` 的行。上下文变化另见 `context_changed`。显式缩小范围时双方必须都记录过该字段，使用 `capture.NAME` 指定捕图来源。多变体不能配对时返回 `NOT_COMPARABLE`。提交回执的 `verification.evidence_index` 只索引最近 32 个命名窗口，不延长原始报告存活期。计时的空值代表缺测。
+
+回滚前 `h rollback --dry-run` 的 `observable` 只列能力。需要重捕证据时显式 `verify --arm --on rollback --point-id "$POINT" --object "$K" --graph capture --parameters BLOCK_SIZE`，将票据传给 `rollback --observe-id`。回退后用 `--parameters capture.BLOCK_SIZE --graph replay` 查重捕与回放。稳定 V0 上的 `source=base` 限已登记原入口。未登记、不能可靠拦截、身份失配、已证实不存在分别见 `NOT_MANAGED / UNOBSERVABLE / STALE_TARGET / NOT_INSTALLED`。
+
+```bash
+h verify --source base --object "$K" --execution --parameters BLOCK_SIZE \
+  --output tokens --input request.json --baseline-id "$B" --reuse
+h diff
+```
+
+对应 `await v.collect(source="base", objects=[kernel], execution=True, parameters=["BLOCK_SIZE"], inputs=q, output="tokens", baseline_id=b, reuse=True)`。此处 `reuse` 只引用本实例最近一次已释放的直接父版恢复证明，不续期、不补采、不转移回滚权。要求原样本未受保护、未过期，输入与部署、参与者、受管状态和图布局对应。原有 `baseline --reuse` 语义不变。工作区始终保留，下一次 `diff` 按文件报告 `REAPPLY_RISK / EDITED_SINCE / ALIGNED`。
+
+显式 `resolve --hints` 可获取 `coverage_hints` 冻结源码预估。运行时通过 `execution=coverage` 查看唯一可映射的短路操作数、调用和返回点。到达调用指令不证明调用正常返回。重复或无法定位的表达式继续报告缺口。
 
 - E 是取证返回的 evidence_id。RID 是原写请求的 request_id，可在写入时用 --request-id 指定。已完成提交用 RID 查时长，撤销、显式回滚或检查点恢复用对应请求 ID 查恢复证据。不能传 tx_id 或决议摘要 receipt_id。状态不明时用 `h status --request-id "$RID"`。回执表示当时的状态。
 - `code=OBSERVED` 表示取证操作完成。精简视图读取 `evidence.complete`、`evidence.missing`、`summary`、`cleanup.confirmed` 及 `cost.requests`。顶层 complete 保留旧协议口径。完整证据可以报告 OUTPUT_MISMATCH。无参考输出仅为 OBSERVED。完整监听得到零次为 NOT_HIT，实际参数仍缺证。缺少观测、未预订和过期分别看 NOT_OBSERVED、NOT_RECORDED、STALE_EVIDENCE。

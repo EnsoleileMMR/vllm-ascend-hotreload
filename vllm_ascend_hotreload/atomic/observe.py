@@ -100,6 +100,9 @@ async def _measure(c, op, data, slot, book, settings):
 
     def check(control, groups, doc, candidate):
         _check(control, groups, doc, candidate)
+        if ref and ref["kind"] == "restored_parent":
+            require(samples.layout(groups["worker"]) == ref["layout"],
+                    "restored graph layout changed", "STALE_EVIDENCE")
         if data.get("selection"):
             selection.scope(data, groups["worker"], captures)
     if not slot:
@@ -120,7 +123,7 @@ async def _measure(c, op, data, slot, book, settings):
     if selected:
         from . import views
         graph = graph_view.project(data, before, after, captures, rows) if "graph" in selected else None
-        extra = views.project(data, rows, graph)
+        extra = views.project(dict(data, ranks=data.get("ranks") or [r["rank"] for r in facts]), rows, graph)
     missing = evidence.missing(rows)
     spans["projection_ns"] = perf_counter_ns() - start
     measured = sum(len(w.prompts) for w in batch)
@@ -129,7 +132,7 @@ async def _measure(c, op, data, slot, book, settings):
     key = data.get("baseline_id")
     if op == "baseline":
         numbers = [r["numeric"] for r in after["worker"]] if spec else None
-        key = book.sample(c, settings, facts, data, output, numbers)
+        key = book.sample(c, settings, facts, data, output, numbers, graph_layout=samples.layout(after["worker"]))
     report = result(op, "BASELINE_RECORDED" if op == "baseline" else "OBSERVED", mode="LIGHT",
         evidence_id=window, window_id=window, tx_id=slot.tx_id if slot else None,
         plan_id=slot.plan_id if slot else data.get("plan_id"), request_id=data["request_id"],
@@ -139,7 +142,8 @@ async def _measure(c, op, data, slot, book, settings):
         {r["object"] for r in rows if r.get("object")}), requested_scope={
             k: data[k] for k in ("objects", "ranks", "descriptors") if k in data},
         source="observed" if op == "baseline" else data.get("source", "direct"), baseline_id=key,
-        reference=dict(kind=ref["kind"], subject=ref["subject"]) if ref else None,
+        reference={k: ref[k] for k in ("kind", "subject", "id", "publication_id", "receipt_id",
+                   "restored_revision") if k in ref} if ref else None,
         token_digest=output["tokens"] if output and "output.tokens" in data["checks"] else None,
         input_digest=digest(data["inputs"]) if batch else None, terminations=driver.terminations,
         cleanup=dict(confirmed=True, open_windows=0, confirmed_ranks=[r["rank"] for r in facts]),
@@ -153,6 +157,11 @@ async def _measure(c, op, data, slot, book, settings):
         slot.calls += measured
         slot.windows += int(instrumented)
         slot.reports.append(window)
+        if selected:
+            slot.report_index.append(dict(evidence_id=window, selectors=sorted(selected),
+                                          objects_digest=digest(report["objects"]), tested=tested,
+                                          input_digest=report["input_digest"]))
+            slot.report_index = slot.report_index[-32:]
         if "output.tokens" in data["checks"]:
             book.compared_sample(c, slot, ref, output, window, settings, instrumented)
     elif not c._atomic.facts:
@@ -175,6 +184,12 @@ async def observe(c, op, data, *, slot=None):
     if data.get("source") == "base":
         require(not slot and not c.code_stack and c.active_digest == "base",
                 "current subject is not the unpatched version", "NOT_APPLICABLE")
+    if op == "collect" and data.get("reuse"):
+        ref = book.reference(data["baseline_id"])
+        require(ref["inputs"] == data["inputs"] and ref["deployment"] == archive.deployment(c)
+                and (not data.get("positions") or (ref["positions"] == data["positions"]
+                and ref["vocab_ids"] == data["vocab_ids"])), "input or deployment mismatch", "STALE_EVIDENCE")
+        samples.restored(c, ref)  # reject unusable references before admission is paused
     require(all(r < c.tp for r in data.get("ranks", ())), "rank outside deployment")
     dynamic = "inputs" in data
     fenced = dynamic and not slot

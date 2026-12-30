@@ -21,12 +21,12 @@ OPTIONS = {
     "apply": {"plan_id", "lease_ms", "observe_id"}, "abort": {"tx_id", "observe_id"},
     "commit": {"tx_id", "dry_run"}, "status": {"tx_id", "receipt_id"},
     "collect": SELECT | {"tx_id", "inputs", "baseline_id", "source", "positions", "vocab_ids", "max_bytes",
-                         "selection", "view_version"},
+                         "selection", "view_version", "reuse"},
     "arm": SELECT | {"plan_id", "tx_id", "point_id", "checkpoint_id", "on", "source", "selection", "view_version"},
     "receipt": {"from_request", "selection", "view_version"},
     "baseline": {"plan_id", "inputs", "reuse", "positions", "vocab_ids", "max_bytes"},
     "import_reference": {"checkpoint_id", "reference_id"},
-    "last": set(), "recorded": SELECT | {"evidence_id", "compare_to", "view_version"},
+    "last": set(), "recorded": SELECT | {"evidence_id", "compare_to", "view_version", "parameters"},
     "rollback.status": set(), "rollback.info": set(), "rollback.preflight": {"parent_id", "point_id"},
     "rollback.execute": {"parent_id", "point_id", "observe_id"},
     "checkpoint.list": set(), "checkpoint.info": {"name", "checkpoint_id"},
@@ -128,6 +128,11 @@ def validate(op, data):
     if op == "receipt":
         selection.expand(op, data)
         return
+    if "parameters" in data:
+        require(op == "recorded" and "view_version" in data and "compare_to" in data,
+                "field comparison requires two named reports")
+        selection.expand("recorded", dict(view_version=data["view_version"],
+                                          selection={"parameters": data["parameters"]}))
     if op == "recorded" and "view_version" in data:
         require(type(data["view_version"]) is int and data["view_version"] == selection.VIEW
                 and "checks" not in data and valid_id(data.get("compare_to", "none"))
@@ -146,9 +151,11 @@ def validate(op, data):
         require(source in ("capture", "direct", "base"), "unsupported source")
         if source == "base":
             require(op == "collect" and "tx_id" not in data and data.get("objects")
-                    and checks & {"python.execution", "python.binding", "binding"}
-                    and not checks & (KERNEL | {"triton.binding", "graph.capture"}),
-                    "base observations require explicit named Worker Python sites")
+                    and checks & {"python.execution", "python.binding", "binding", "triton.binding",
+                                  "triton.params", "triton.artifact", "triton.launch"}
+                    and not checks & {"triton.retired", "graph.capture", "graph.replay", "graph.binding"}
+                    and (data.get("selection") or not checks & (KERNEL | {"triton.binding"})),
+                    "base observations require explicit enrolled Worker targets")
         if source == "capture":
             require(checks <= STATIC | {"triton.params", "triton.artifact"} and checks & (KERNEL | {"graph.capture"}),
                     "invalid capture selection")
@@ -158,6 +165,9 @@ def validate(op, data):
             require(source == "capture" and checks <= {"graph.capture", "triton.params", "triton.artifact"}
                     and data.keys() & set(TICKET_TARGET.values()) == {key}, "invalid arm target")
         elif op == "collect":
+            if "reuse" in data:
+                require(data.get("selection") and "tx_id" not in data and "baseline_id" in data,
+                        "restored reference requires a stable named output comparison")
             dynamic = (checks & DYNAMIC) - set(data.get("_capture_only", ()))
             require((source != "capture" and bool(dynamic)) == ("inputs" in data),
                     "dynamic checks need explicit inputs, static observations do not")
