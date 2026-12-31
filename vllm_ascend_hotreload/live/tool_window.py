@@ -167,7 +167,8 @@ class Window:
                 if data.get("atomic") and "kernel" in data["checks"]:
                     from ..atomic.base import call_linker
                     probe.kernels.events.link = call_linker()
-            probe.start(patch, entries=shared, only=names)
+            probe.start(patch, entries=shared, only=names,
+                        observe_body=bool(data.get("atomic") and data.get("selection")))
             if data.get("selection") and plan.kind != "triton":
                 probe.window.select(probe, data["selection"], names)
             self.probes[index] = probe

@@ -144,6 +144,37 @@ class Identity(unittest.TestCase):
         self.g.pop("terminal_replays")
         self.assertFalse(self.view()["complete"])
 
+    def test_recovery_direct_and_captured_parameters_remain_independent(self):
+        from vllm_ascend_hotreload.verifier.v3 import selection, views
+        _, request = selection.pack("collect", dict(
+            source="base", objects=["kernel"], execution=True, graph="capture,replay",
+            parameters="BLOCK_SIZE,grid,capture.BLOCK_SIZE,capture.grid"))
+        request = selection.expand("collect", request)
+        request.update(prior_tx="undo", instance="dev1")
+        self.assertEqual(request["_capture_only"], [])
+        self.worker.update(active=None, stage="clean", active_slots=[
+            dict(origin="LIVE_BASE", site="s", digest="base", identities={"kernel": "id"},
+                 scope=dict(required=["kernel"], parameters={"kernel": {"BLOCK_SIZE": 64}}))])
+        event = dict(symbol="kernel", site="s", capture=True, count=8, warmup=False,
+                     parameters={"BLOCK_SIZE": 64}, grid=[1])
+        proof = dict(expected_parameters={"kernel": {"BLOCK_SIZE": 64}}, unidentified=0)
+        direct = dict(event, capture=False, count=1, grid=[4], parameters={"BLOCK_SIZE": 128})
+        self.worker["live_proofs"] = {"0": dict(proof, calls={"kernel": 1}, observations=[direct])}
+        self.origin.update(binding="base", tx_id="undo", recovery=True)
+        self.record.update(checks=["triton.params", "graph.capture"], events={"1": [event]}, proof=proof)
+        self.record["checksum"] = digest({k: v for k, v in self.record.items()
+                                          if k not in ("checksum", "generation", "graph_id")})
+        caps = graph_view.captures_for(request, self.group, self.group, [self.record])
+        rows = evidence.project(request, self.group, self.group, caps, None, None, {}, None, True)
+        graph = graph_view.project(request, self.group, self.group, caps, rows)
+        self.assertEqual(graph["joins"][0]["result"], "HIT")
+        result = views.project(request, rows, graph)
+        params = {(p["source"], p["field"]): p for p in result["answers"] if p["check"] == "parameters"}
+        self.assertEqual(params["direct", "BLOCK_SIZE"]["result"], "PARAMETER_MISMATCH")
+        self.assertEqual(params["capture", "BLOCK_SIZE"]["result"], "MATCH")
+        self.assertEqual(params["direct", "grid"]["actual"], [4])
+        self.assertEqual(params["capture", "grid"]["actual"], [1])
+
     def test_capture_parameter_and_artifact_join_one_terminal_without_claiming_direct_launch(self):
         self.data.update(selection=dict(graph=["replay"], parameters=["capture.BLOCK", "capture.artifact"]),
                          checks=["triton.params", "triton.artifact", "graph.replay"],

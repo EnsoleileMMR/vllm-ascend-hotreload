@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from ..contracts.messages import Invalid, require
-from ..contracts.wire import decode, valid_id
+from ..contracts.wire import decode
 from ..managed.cli import _JsonParser
 from .client import Rollback, Verifier
 from .optimization import LIMIT, OptimizationLog
@@ -20,7 +20,7 @@ def _input(path):
     require(len(buf) <= LIMIT, "manifest exceeds 64 KiB")
     data = decode(buf)
     require(type(data) is dict and data.keys() <= {"operation_id", "verify_id", "case", "trial", "baseline",
-            "decision", "note", "change", "baseline_source", "trial_source"}
+            "decision", "note", "change", "baseline_source", "trial_source", "bracket"}
             and {"operation_id", "case", "trial"} <= data.keys(), "invalid optimization manifest")
     return data
 
@@ -33,9 +33,8 @@ def _parse(argv):
         p.add_argument("--target", required=True)
         p.add_argument("--session")
         view = p.add_mutually_exclusive_group()
-        view.add_argument("--brief", dest="style", action="store_const", const="brief", help="one line in Chinese")
-        view.add_argument("--human", dest="style", action="store_const", const="human", help="Chinese evidence summary")
-        p.add_argument("--round-id", help="optional display label for --brief or --human, never stored")
+        view.add_argument("--compact", action="store_true", help="bounded JSON summary with evidence IDs")
+        view.add_argument("--detail", action="store_true", help="include retained evidence from local receipts")
         mode = p.add_mutually_exclusive_group(required=True)
         mode.add_argument("--last", action="store_true")
         if kind == "optimization":
@@ -43,22 +42,21 @@ def _parse(argv):
             mode.add_argument("--id")
         else:
             mode.add_argument("--request-id", help="V3 operation request ID, not tx_id or receipt_id")
-            p.add_argument("--verify-id", help="optional matching collect request ID")
-    args = parser.parse_args(argv)
-    if args.round_id is not None and (not args.style or not valid_id(args.round_id)):
-        parser.error("--round-id requires a valid ID and --brief or --human")
-    return args
+            p.add_argument("--verify-id", action="append" if kind == "rollback" else "store",
+                           help="matching collect request ID (repeatable for rollback)")
+    return parser.parse_args(argv)
 
 
 async def _dispatch(args):
+    view = dict(compact=args.compact, detail=args.detail)
     if args.kind == "optimization":
         log = OptimizationLog(args.target, session=args.session)
         if args.file is not None:
-            return await log.record(**_input(args.file))
-        return await log.read(args.id)
+            return await log.record(**_input(args.file), **view)
+        return await log.read(args.id, **view)
     cls = Verifier if args.kind == "verifier" else Rollback
     require(not (args.last and args.verify_id), "use --request-id when linking an observation")
-    return await cls(args.target, session=args.session, protocol=3).log(args.request_id, verify_id=args.verify_id)
+    return await cls(args.target, session=args.session, protocol=3).log(args.request_id, verify_id=args.verify_id, **view)
 
 
 async def execute(argv):
@@ -71,9 +69,5 @@ def main(argv):
         reply = asyncio.run(_dispatch(args))
     except (ValueError, Invalid, OSError, RecursionError) as exc:
         reply = dict(code=getattr(exc, "code", "INVALID_INPUT"), reason=str(exc)[:240])
-    if args.style:
-        from . import render_log
-        print(render_log(reply, style=args.style, round_id=args.round_id))
-    else:
-        print(json.dumps(reply, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+    print(json.dumps(reply, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     return 0 if reply["code"] in ("LOG", "LOG_RECORDED") else 1

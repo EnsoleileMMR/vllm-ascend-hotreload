@@ -35,14 +35,26 @@ def _facts(rows, selected, source):
             if selected.get("execution") == "coverage":
                 cov = row.get("coverage", {})
                 points = cov.get("points", [])
+                omitted = cov.get("omitted", ())
+                reasons = sorted({p["reason"] for p in omitted if isinstance(p.get("reason"), str)})
                 yield dict(head, check="python.coverage", result=cov.get("result", "NOT_OBSERVED"),
                            entry=row["result"], mapped=len(points), hit_points=cov.get("hit_points"),
                            missed_points=sum(p.get("result") == "NOT_HIT" for p in points),
-                           omitted=len(cov.get("omitted", ())))
+                           omitted=len(omitted), **({"unmapped_reasons": reasons[:4]} if reasons else {}))
             for arg in args:
                 item = row.get("arguments", {}).get(arg, {})
+                samples = item.get("samples", ())
+                # Explicitly requested, bounded scalars only. Never copy Tensor,
+                # string or object payloads into the log projection.
+                values = {}
+                if (item.get("result") == "OBSERVED" and len(samples) == 1
+                        and samples[0].get("count") == item.get("count") and item.get("count", 0) > 0
+                        and "value" in samples[0]):
+                    value = samples[0]["value"]
+                    if value is None or type(value) in (bool, int, float):
+                        values["scalar"] = value
                 yield dict(head, check="parameters", field="arg."+arg,
-                           result=item.get("result", "NOT_OBSERVED"), **_pick(item, "count", "reason"))
+                           result=item.get("result", "NOT_OBSERVED"), **values, **_pick(item, "count", "reason"))
             continue
         item = dict(head, check=check, result=row["result"])
         if check == "graph.replay":

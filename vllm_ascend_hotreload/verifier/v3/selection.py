@@ -20,7 +20,7 @@ FIELDS = re.compile(r"(?:(?:arg|triton)\.|capture\.(?:triton\.)?)?[A-Za-z_][A-Za
 
 def features():
     return {"verify_selectors": list(NAMES), "view_version": VIEW, "answer_version": 1,
-            "recorded_parameters": True, "base_triton": True, "rollback_reference": True,
+            "recorded_parameters": True, "base_triton": True, "base_graph_window": True, "rollback_reference": True,
             "requested_coverage": True, "triton_argument_types": ["int", "bool"],
             "compact_record": True, "graph_context": True,
             "execution": list(EXECUTION), **{k: list(v) for k, v in ENUMS.items()},
@@ -117,8 +117,14 @@ def expand(op, data):
     if op == "arm":
         require(s.keys() <= {"parameters", "graph"} and graph <= {"capture"} and not args,
                 "arm only observes rebuilding graphs and their kernel fields")
-    require(not (source == "base" and (captured or graph or s.get("execution") == "retired")),
-            "base observes live enrolled entries, not capture or retirement")
+    if source == "base":
+        require(s.get("execution") != "retired", "base has no retired implementation")
+        if captured or graph:
+            # This source selects the *direct* entries only. The graph witness is
+            # still pinned to the current program by captures_for, never by name.
+            require(op == "collect" and data.get("objects") and
+                    (direct or args or s.get("execution") or s.get("binding")),
+                    "combine graph facts only with an explicit live base observation")
     if "descriptors" in data:
         require(graph or captured, "descriptor requires a graph selection")
     checks = {k for k in FLAGS if k in s}
