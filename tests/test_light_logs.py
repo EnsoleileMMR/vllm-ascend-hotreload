@@ -54,7 +54,7 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(log["verification"]["evidence_id"], r["evidence_id"])
             self.assertTrue(log["verification"]["wave"]["wave_ns"])
             self.assertIn("已发布", render_log(log))
-            self.assertIn("Python 入口", render_log(r, style="brief"))
+            self.assertIn("调用了目标函数", render_log(r, style="brief"))
             self.assertNotIn("prompts", json.dumps(log))
             self.assertEqual((await self.ver.log())["request_id"], r["request_id"])
             self.assertTrue(self.gate.open)

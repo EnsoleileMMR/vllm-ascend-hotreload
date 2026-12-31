@@ -1,57 +1,66 @@
-"""Opt-in text views of historical facts. No log lookup, writes or live queries."""
+"""Optional Chinese summaries of a single V3 reply. No I/O, inference or acceptance policy."""
 from ..contracts.wire import valid_id
 
-_EVENTS = {"COMMITTED": "已发布", "CANDIDATE_INSTALLED": "候选已安装，未发布",
-           "ROLLED_BACK": "已回滚", "CHECKPOINT_RESTORED": "检查点已恢复",
-           "ABORTED": "已放弃候选", "LEASE_EXPIRED": "租约超时已恢复",
-           "RESTORED_AFTER_ERROR": "操作失败，已恢复原版"}
-_ERRORS = {"NO_LOG": "无记录", "UNKNOWN_REQUEST": "找不到请求", "WRONG_OPERATION": "操作类型不符",
-           "EVIDENCE_MISMATCH": "证据不属于该操作", "INVALID_RECEIPT": "回执无效",
-           "AMBIGUOUS_SESSION": "请指定会话", "NO_TERMINAL_RECEIPT": "无超时恢复回执",
-           "LOG_UNAVAILABLE": "无法读取日志", "INVALID_INPUT": "输入无效"}
-_HITS = {"triton.launch": "主机发射", "python.execution": "Python 入口",
-         "graph.capture": "捕图", "graph.replay": "回放", "graph.provenance": "捕获并回放"}
-_STATUS = {"MATCH": "一致", "OBSERVED": "已观测", "HIT": "命中", "NOT_HIT": "未命中",
-           "PARTIAL_HIT": "部分命中", "NOT_APPLICABLE": "不适用", "UNKNOWN": "未知",
-           "NOT_OBSERVED": "未观测", "NOT_INSTALLED": "未安装", "NOT_RECORDED": "无记录",
-           "PARAMETER_MISMATCH": "参数不符", "DIFFERENT": "不一致", "GRAPH_MISMATCH": "图不符",
-           "OUTPUT_MISMATCH": "不一致", "NOT_COMPARABLE": "不可比"}
-_METRICS = {"output_tok_s": "输出吞吐(tok/s)", "ttft_ms": "TTFT(ms)", "tpot_ms": "TPOT(ms)",
-            "qps": "QPS", "e2e_p95_ms": "端到端 P95(ms)", "e2e_ms": "端到端(ms)"}
+_EVENTS = {"COMMITTED": "新版已发布", "CANDIDATE_INSTALLED": "候选版本已安装，尚未发布",
+           "ROLLED_BACK": "已回滚", "CHECKPOINT_RESTORED": "已恢复到指定检查点",
+           "ABORTED": "已放弃候选版本，恢复到本次修改前的版本",
+           "LEASE_EXPIRED": "试用超时，已恢复到本次修改前的版本",
+           "RESTORED_AFTER_ERROR": "操作失败，已恢复到操作前的版本"}
+_ERRORS = {"NO_LOG": "没有找到日志", "UNKNOWN_REQUEST": "找不到这次请求", "WRONG_OPERATION": "操作类型不符",
+           "EVIDENCE_MISMATCH": "测试记录与这次操作不匹配", "INVALID_RECEIPT": "回执无效",
+           "AMBIGUOUS_SESSION": "存在多个会话，请指定会话", "NO_TERMINAL_RECEIPT": "找不到超时恢复记录",
+           "LOG_UNAVAILABLE": "无法读取日志", "INVALID_INPUT": "输入无效", "INVALID_LOG": "日志校验失败",
+           "INCOMPLETE_LOG": "日志没有写完整"}
+_ACTIONS = {"triton.launch": "向设备下发了算子", "python.execution": "调用了目标函数",
+            "graph.capture": "将目标实现录入了计算图", "graph.replay": "回放了计算图",
+            "graph.provenance": "回放了包含目标实现的计算图"}
+_CHECKS = {"binding": "绑定的版本", "graph.binding": "计算图绑定", "output.logits": "模型输出分数",
+           "python.coverage": "修改点", "graph.route": "执行路径", "resources": "资源用量",
+           "triton.params": "算子参数", "triton.artifact": "编译产物", "performance.wave": "请求耗时",
+           "timing": "请求耗时", "triton.retired": "旧算子调用"}
+# Display units and direction of a numerical change, not a judgement about the experiment.
+_METRICS = {"output_tok_s": ("输出速度", "Token/秒", "提高", "降低"),
+            "ttft_ms": ("首个 Token 的等待时间", "毫秒", "增加", "缩短"),
+            "tpot_ms": ("后续每个 Token 的生成时间", "毫秒", "增加", "缩短"),
+            "qps": ("请求处理速度", "次/秒", "提高", "降低"),
+            "e2e_p95_ms": ("请求总耗时的第 95 百分位", "毫秒", "增加", "缩短"),
+            "e2e_ms": ("请求总耗时", "毫秒", "增加", "缩短")}
 
 
 def _text(value, limit=48):
-    # Never let caller-provided labels, decisions or source names create extra log lines.
+    """Keep free text on one line, including when writing to a terminal."""
     if type(value) not in (str, int, float, bool):
-        return "?"
+        return "未知"
     s = str(value)
     return "".join(c if c.isprintable() else " " for c in s[:limit]) + ("…" if len(s) > limit else "")
 
 
-def _join(parts, limit=6):
-    unique = list(dict.fromkeys(p for p in parts if p))
-    if len(unique) > limit:
-        return "，".join(unique[:limit]) + f"（另 {len(unique)-limit} 项见 JSON）"
-    return "，".join(unique)
+def _say(items, limit=4):
+    clauses = list(dict.fromkeys(s for s in items if s))
+    if not clauses:
+        return ""
+    extra = f"另有 {len(clauses)-limit} 项，详见原始日志。" if len(clauses) > limit else ""
+    return "。".join(clauses[:limit]) + "。" + extra
 
 
 def _event(op, rb):
     code = op.get("code")
     if op.get("isolated") or code == "QUARANTINED":
-        return "已隔离，结果未确认"
-    if not op:
-        return ""
+        return "服务已隔离，操作结果尚未确认", False
     allowed = {"RELEASED": {"COMMITTED", "ROLLED_BACK", "CHECKPOINT_RESTORED", "RESTORED_AFTER_ERROR"},
                "RECOVERY_RECEIPT": {"ABORTED", "LEASE_EXPIRED", "RESTORED_AFTER_ERROR"},
                "INSTALLED": {"CANDIDATE_INSTALLED"}}
     if (code not in allowed.get(op.get("state"), ()) or op.get("missing")
-            or (rb is not None and rb.get("restoration") != "CONFIRMED")):
-        return "恢复未确认" if rb is not None else "操作未确认"
-    version = _text(op.get("resident"))[:8]
-    return _EVENTS.get(code, "操作未确认") + " " + version
+            or op.get("cleanup_confirmed") is False
+            or (rb is not None and rb.get("restoration") != "CONFIRMED")
+            or (code == "ROLLED_BACK" and rb is None)):
+        return ("恢复未确认，不能据此判断服务已恢复正常" if rb is not None else "尚无法确认操作是否生效"), False
+    if code == "ROLLED_BACK":
+        return "已回滚到" + ("初始版本" if op.get("resident") == "base" else "上一个版本"), True
+    return _EVENTS[code], True
 
 
-def _tokens(v, rows):
+def _tokens(v, rows, brief):
     out = v.get("output") or {}
     codes = {r[k] for r in rows for k in ("comparison", "result") if k in r}
     if out.get("tokens"):
@@ -60,237 +69,293 @@ def _tokens(v, rows):
         return ""
     if codes & {"DIFFERENT", "OUTPUT_MISMATCH"}:
         pos = out.get("first_diff_index")
-        return "Token 不一致" + (f"（首差下标 {pos}）" if type(pos) is int else "")
+        return "生成结果不一致" + (f"，首处差异在第 {pos+1} 个 Token" if type(pos) is int else "")
     n = (v.get("cost") or {}).get("generated_tokens")
-    label = f"{n} Token" if type(n) is int and n > 0 else "Token"
     if codes == {"MATCH"} and v.get("baseline_id") and not any(a.get("gap_count") for a in rows):
-        return label + " 与基线一致"
-    return label + (" 无基线对比" if not v.get("baseline_id") else " 对比未确认")
+        count = f" {n} 个 " if type(n) is int and n > 0 else " "
+        return ("本次" if brief else "测试生成的") + count + "Token 与基线一致"
+    if v.get("code") == "BASELINE_RECORDED":
+        return "本次输出仅作为后续对照"
+    return "没有基线，无法判断输出是否一致" if not v.get("baseline_id") else "尚不能确认输出是否一致"
 
 
-def _hit(a, code):
-    name = _HITS[a["check"]]
-    if a.get("descriptor") is not None:
-        name = "图规格 " + _text(a["descriptor"]) + " " + name
-    count = ""
-    if "hits" in a and "expected_count" in a:
-        count = f" {_text(a['hits'])}/{_text(a['expected_count'])} Rank"
-    elif "rank" in a:
-        count = f" Rank {_text(a['rank'])}"
-    if code != "HIT" or not count:
-        name += _STATUS.get(code, _text(code))
-    return name + count
+def _execution(a, code, identify, brief):
+    check = a["check"]
+    what = _ACTIONS[check]
+    if check.startswith("graph.") and a.get("descriptor") is not None:
+        what += "（规格 " + _text(a["descriptor"]) + "）"
+    if identify and a.get("object") and not check.startswith("graph."):
+        what += " " + _text(a["object"].split(".")[-1])
+    hits, total = a.get("hits"), a.get("expected_count")
+    if code == "NOT_HIT":
+        return "本次测试没有" + what.replace("了", "", 1)
+    if code == "PARTIAL_HIT":
+        return f"在 {_text(total)} 个受测进程中，只有 {_text(hits)} 个{what}"
+    if code != "HIT" or (total is not None and (hits != total or not total)):
+        return "无法确认是否" + what.replace("了", "")
+    if brief and check == "graph.provenance":
+        return "已回放目标计算图"
+    if type(total) is int:
+        subject = "进程" if brief else "受测进程"
+        return f"{total} 个{subject}" + ("都" if total > 1 else "") + what
+    return (f"进程 {_text(a['rank'])}" if "rank" in a else "测试中") + what
 
 
 def _parameter(a, code):
     field = _text(a.get("field"))
-    source = {"capture": "捕图 ", "direct": "实测 "}.get(a.get("source"), "")
-    label = source + field
-    if field == "artifact" and "actual" in a:
-        label = source + "编译产物 " + _text(a["actual"])[:8]
-    elif not field.startswith("arg.") and "actual" in a:
-        actual = a["actual"]
-        if field == "grid" and type(actual) in (list, tuple):
-            actual = "×".join(_text(x) for x in actual[:3])
-        label += "=" + _text(actual)
-    elif code in ("MATCH", "OBSERVED"):
-        label += " " + _STATUS[code]
+    if field.startswith("arg."):
+        return "已记录函数参数的检查结果" if code in ("OBSERVED", "MATCH") else "无法确认函数参数"
+    name = {"artifact": "编译产物", "grid": "执行网格"}.get(field, field)
+    prefix = "录制计算图时，" if a.get("source") == "capture" else ""
+    value = a.get("actual")
+    if code in ("DIFFERENT", "PARAMETER_MISMATCH"):
+        if value is not None and "reference" in a:
+            return f"{prefix}{name} 实测为 {_text(value)}，预期为 {_text(a['reference'])}"
+        return prefix + name + " 与预期不符"
     if code not in ("MATCH", "OBSERVED"):
-        label += " " + _STATUS.get(code, _text(code))
-        if "reference" in a and not field.startswith("arg."):
-            label += "（参考 " + _text(a["reference"]) + "）"
-    return label
+        return prefix + "无法确认 " + name + " 的实际值"
+    if value is None:
+        return prefix + name + (" 与预期一致" if code == "MATCH" else " 已记录，未提供统一取值")
+    if field == "grid" and type(value) in (list, tuple):
+        value = "×".join(_text(x) for x in value[:3])
+    if field == "artifact":
+        return prefix + "编译产物的编号为 " + _text(value)[:8]
+    if field == "grid":
+        return prefix + "执行网格为 " + _text(value)
+    return prefix + "实测 " + name + " 为 " + _text(value)
 
 
-def _proof(v, brief):
-    scope, clean = v.get("scope") or {}, v.get("cleanup") or {}
-    graph = v.get("graph") or {}
-    warnings, hits, params, other, tokens, objects = [], [], [], [], [], []
-    details = []
-    if scope.get("complete") is False or graph.get("complete") is False:
-        warnings.append("所选证据不全")
+def _auxiliary(a, code):
+    check = a["check"]
+    name = _CHECKS.get(check, "检查项 " + _text(check))
+    if code == "NOT_APPLICABLE":
+        return name + "不适用于本次测试"
+    if code not in ("MATCH", "OBSERVED", "HIT"):
+        return name + ("与预期不符" if code in ("DIFFERENT", "OUTPUT_MISMATCH", "GRAPH_MISMATCH") else "未能确认")
+    if check == "python.coverage" and type(a.get("hit_points")) is int:
+        return f"共映射 {_text(a.get('mapped'))} 个修改点，测试触发了 {a['hit_points']} 个"
+    if check == "graph.route":
+        return {"MIXED": "本次请求同时使用了直接执行和计算图", "EAGER": "本次请求直接执行了代码"}.get(
+            a.get("route"), "已记录计算图的执行路径")
+    return name + "与预期一致" if code == "MATCH" else "已记录" + name
+
+
+def _proof(v, brief, rb):
+    scope, clean, graph = v.get("scope") or {}, v.get("cleanup") or {}, v.get("graph") or {}
+    warnings, facts, other, tokens, details = [], [], [], [], []
     if clean.get("confirmed") is False or clean.get("open_windows"):
-        warnings.append("清理未确认")
+        warnings.append("尚未确认临时探针已清理")
+    if scope.get("complete") is False or graph.get("complete") is False:
+        warnings.append("部分检查缺少证据")
     answers = v.get("answers") or []
-    # Suppress redundant success details only for the same descriptor and Rank set.
+    # Only collapse a capture/replay pair when provenance explicitly links this subject and scope.
     linked = {(a.get("descriptor"), tuple(a.get("ranks", [])), a.get("object"))
               for a in answers if a.get("check") == "graph.provenance" and a.get("hit") == "HIT"}
     replayed = {(d, ranks, None) for d, ranks, _ in linked}
     direct = {(a.get("object"), a.get("field"), tuple(a.get("ranks", []))): a["actual"] for a in answers
               if a["check"] == "parameters" and a.get("source") == "direct"
               and a.get("result") == "MATCH" and "actual" in a}
+    repeated = set()
+    checks = {a["check"] for a in answers}
+    multiple = len({a.get("object") for a in answers if a.get("object")}) > 1
     for a in answers:
         check = a["check"]
-        code = a.get("hit") or a.get("result") or a.get("comparison")
-        if a.get("comparison") in ("DIFFERENT", "NOT_COMPARABLE") and code != "PARAMETER_MISMATCH":
-            code = a["comparison"]
-        obj = _text(a["object"].split(".")[-1]) if a.get("object") else ""
-        if obj:
-            objects.append(obj)
         if a.get("truncated") or a.get("gap_count"):
-            warnings.append("明细截断或缺证")
+            warnings.append("部分记录缺失或被截断")
         if check == "output.tokens":
             tokens.append(a)
             continue
+        code = a.get("hit") or a.get("result") or a.get("comparison")
+        if a.get("comparison") in ("DIFFERENT", "NOT_COMPARABLE") and code != "PARAMETER_MISMATCH":
+            code = a["comparison"]
         issue = code not in ("MATCH", "HIT", "OBSERVED", "NOT_APPLICABLE")
         ranks = tuple(a.get("ranks", []))
-        where = obj + " " if issue and obj else ""
-        if check in _HITS:
-            key = (a.get("descriptor"), ranks, a.get("object"))
+        obj = a.get("object")
+        label = _text(obj.split(".")[-1]) + " " if obj and (issue or multiple) else ""
+        if check in _ACTIONS:
+            key = (a.get("descriptor"), ranks, obj)
             if code == "HIT" and ((check == "graph.capture" and key in linked) or
                                   (check == "graph.replay" and key in replayed)):
                 continue
-            (warnings if issue else hits).append(where + _hit(a, code))
+            phrase = _execution(a, code, not label and not brief, brief)
+            (warnings if issue else facts).append(label + phrase)
         elif check == "parameters":
-            key = (a.get("object"), a.get("field"), ranks)
-            if (brief and code == "MATCH" and a.get("source") == "capture"
-                    and key in direct and "actual" in a and direct[key] == a["actual"]):
+            key = (obj, a.get("field"), ranks)
+            if (code == "MATCH" and a.get("source") == "capture" and key in direct
+                    and "actual" in a and direct[key] == a["actual"]):
+                repeated.add(label + _parameter(dict(a, source="direct"), code))
                 continue
-            if brief and not issue and a.get("field") in ("grid", "artifact"):
+            if not issue and a.get("field") in ("grid", "artifact"):
                 details.append(a)
             else:
-                (warnings if issue else params).append(where + _parameter(a, code))
-        elif check == "python.coverage" and "hit_points" in a and not issue:
-            other.append(f"修改点命中 {_text(a['hit_points'])}/{_text(a.get('mapped'))}")
-        elif check == "graph.route" and "route" in a and not issue:
-            other.append("图路由 " + _text(a["route"]))
-        elif check in ("performance.wave", "timing") and not issue and type((v.get("wave") or {}).get("wave_ns")) is int:
-            other.append(f"请求耗时 {v['wave']['wave_ns']/1e6:.1f} ms")
+                (warnings if issue else facts).append(label + _parameter(a, code))
         else:
-            name = {"binding": "绑定", "output.logits": "Logits", "graph.route": "图路由",
-                    "performance.wave": "请求耗时", "resources": "资源"}.get(check, _text(check))
-            (warnings if issue else other).append(name + _STATUS.get(code, _text(code)))
+            (warnings if issue else other).append(label + _auxiliary(a, code))
     rebuilt = graph.get("rebuilt") or {}
-    if rebuilt.get("expected"):
-        hits.append(f"覆盖重建图 {_text(rebuilt.get('covered'))}/{_text(rebuilt['expected'])}")
-    output = _tokens(v, tokens)
-    if details and not params:
-        params.extend(_parameter(a, a.get("result")) for a in details[:3])
-    if not hits and not warnings and not params and not output and not other:
-        other.append("无观测明细")
-    if not any(a.get("check") in _HITS for a in answers) and any(a.get("check") == "binding" for a in answers):
-        other.append("未查执行")
-    if brief:
-        return [_join(warnings, 3), _join(hits, 4), _join(params, 3), output,
-                "" if hits or params else _join(other, 2)]
-    cost = v.get("cost") or {}
-    info = []
-    if "requests" in cost:
-        info.append(_text(cost["requests"]) + " 次请求")
-    if type(cost.get("elapsed_ns")) is int:
-        info.append(f"取证耗时 {cost['elapsed_ns']/1e6:.1f} ms")
-    if "expected" in scope:
-        info.append(f"所选证据 {_text(scope.get('measured'))}/{_text(scope['expected'])}")
-    if clean.get("confirmed") is True and not clean.get("open_windows"):
-        info.append("探针清理已确认")
-    return [_join(warnings), _join(objects, 3), _join(hits), _join(params, 8), _join([output, *other]), _join(info)]
+    if rebuilt.get("expected") and "covered" in rebuilt:
+        total, covered = _text(rebuilt["expected"]), _text(rebuilt["covered"])
+        if not checks.intersection(("graph.replay", "graph.provenance")):
+            facts.append("未检查计算图是否实际回放")
+        if total == covered:
+            facts.append(f"检查覆盖了全部 {total} 张重建的计算图")
+        else:
+            facts.append(f"重建的 {total} 张计算图中，本次检查覆盖了 {covered} 张")
+    if repeated and not brief:
+        facts = ["录制计算图和直接调用时，" + p if p in repeated else p for p in facts]
+    if details and not facts:
+        facts.extend(_parameter(a, a.get("result")) for a in details[:3])
+    if "binding" in checks and not checks.intersection(_ACTIONS):
+        warnings.append("检查了版本绑定，未验证实际执行")
+    if not facts:
+        facts.extend(other)
+    elif "python.coverage" in checks or "output.logits" in checks:
+        facts.extend(other)
+    output = _tokens(v, tokens, brief)
+    if not (facts or warnings or output):
+        warnings.append("没有可用的测试明细")
+    if rb and not brief and not checks.intersection(("graph.replay", "graph.provenance")):
+        output = _say([output]) + "没有记录恢复后是否回放了计算图"
+    return _say(warnings, 3), _say(facts, 4 if brief else 6), _say([output])
 
 
 def _history(row, brief):
     op, rb, v = row.get("operation") or {}, row.get("rollback"), row.get("verification") or {}
-    title = _event(op, rb) or ("基线已记录" if v.get("code") == "BASELINE_RECORDED" else "独立观测")
-    parts = [title]
-    if op and not brief:
-        info = [_text(op.get("code"))]
-        if op.get("state") in ("RELEASED", "RECOVERY_RECEIPT", "INSTALLED") and op.get("ranks"):
-            info.append(f"{len(op['ranks'])} 个 Rank 绑定一致")
-        if op.get("missing"):
-            info.append("未确认 " + _join(_text(k) for k in op["missing"]))
-        if op.get("cleanup_confirmed") is True:
-            info.append("清理已确认")
-        if op.get("gate_open") is True and not op.get("isolated") and op.get("state") != "UNCONFIRMED":
-            info.append("已恢复接单")
-        if type(op.get("admission_closed_ns")) is int:
-            info.append(f"暂停接单 {op['admission_closed_ns']/1e6:.1f} ms")
-        parts.append(_join(info))
-    if rb is not None and rb.get("restoration") == "CONFIRMED":
-        impact = rb.get("impact") or {}
-        changes = [f"{_text(c.get('field'))} {_text(c.get('installed'))}→{_text(c.get('parent'))}"
-                   for c in impact.get("parameter_changes", []) if c.get("comparable")]
-        if changes:
-            parts.append("声明 " + _join(changes, 2))
-        if not brief:
-            checks = rb.get("checks") or {}
-            parts.append(_join(k + "已核对" for k, key in (("绑定", "binding"), ("受管状态", "state"), ("图绑定", "graph"))
-                               if checks.get(key) == "OBSERVED"))
-    if v:
-        evidence = [p for p in _proof(v, brief) if p]
-        if row.get("link") == "CANDIDATE":
-            label = "候选取证" if brief or op.get("code") != "COMMITTED" else "发布前候选取证"
-        elif rb:
-            label = "恢复后取证" if rb.get("restoration") == "CONFIRMED" else "关联取证"
-        else:
-            label = "同版本取证" if row.get("link") == "SAME_REVISION" else ""
-        if label and evidence:
-            evidence[0] = label + " " + evidence[0]
-        parts.extend(evidence)
-    elif rb is not None:
-        parts.append("未附恢复后推理证据")
+    if op:
+        title, confirmed = _event(op, rb)
     else:
-        state = (op.get("verification") or {}).get("state")
-        parts.append("未验证实际执行" if state == "UNVERIFIED" else "未附执行明细")
-    if rb and not brief and not any(a.get("check") in ("graph.replay", "graph.provenance")
-                                    for a in v.get("answers", [])):
-        parts.append("未附图回放证据")
+        title = "已记录基线" if v.get("code") == "BASELINE_RECORDED" else "本次只查看测试结果"
+        confirmed = False
+    if confirmed and not brief and op.get("ranks"):
+        title += f"，{len(op['ranks'])} 个计算进程使用的版本一致"
+    parts = [title + "。"]
+    if confirmed and rb and op.get("code") == "ROLLED_BACK":
+        changes = (rb.get("impact") or {}).get("parameter_changes") or []
+        observed = {(a["object"], a.get("field")): a["actual"] for a in v.get("answers", [])
+                    if a.get("check") == "parameters" and a.get("object") and a.get("source") == "direct"
+                    and a.get("result") == "MATCH" and "actual" in a}
+        declarations = []
+        for c in changes:
+            if not c.get("comparable") or "installed" not in c or "parent" not in c:
+                continue
+            key = (c.get("object"), c.get("field"))
+            if brief and key in observed and observed[key] == c["parent"]:
+                continue
+            declarations.append(f"配置中的 {_text(c.get('field'))} 从 {_text(c['installed'])} 恢复为 {_text(c['parent'])}")
+        parts.append(_say(declarations, 2))
+    if v:
+        warnings, facts, output = _proof(v, brief, rb)
+        parts.append(warnings)
+        when = ""
+        if row.get("link") == "CANDIDATE" and op.get("code") == "COMMITTED" and confirmed:
+            when = "发布前，" if brief else "发布前的测试中，"
+        elif rb and confirmed:
+            when = "恢复后，" if brief else "恢复后的测试中，"
+        elif row.get("link") == "SAME_REVISION" and confirmed:
+            when = "发布后的测试中，"
+        if facts:
+            parts.append(when + facts)
+        if output:
+            parts.append(output if facts else when + output)
+    elif rb is not None:
+        parts.append("没有恢复后的推理测试记录。")
+        if not brief and (rb.get("checks") or {}).get("graph") == "OBSERVED":
+            parts.append("已核对计算图绑定，未验证实际回放。")
+    elif (op.get("verification") or {}).get("state") == "UNVERIFIED":
+        parts.append("未验证实际执行。")
+    else:
+        parts.append("没有关联测试记录，无法判断修改是否实际执行。")
+    if confirmed and not brief:
+        if rb and (rb.get("checks") or {}).get("state") == "OBSERVED":
+            parts.append("已核对受保护的数据。")
+        if op.get("gate_open") is True:
+            pause = op.get("admission_closed_ns")
+            duration = ""
+            if type(pause) is int and pause > 0:
+                unit = f"{pause/1e9:.2f} 秒" if pause >= 1e9 else f"{pause/1e6:.2f} 毫秒"
+                duration = f"暂停接单 {unit}后，"
+            parts.append(duration + "服务已恢复接单。")
     return parts
 
 
+def _number(value):
+    if type(value) is int:
+        return str(value)
+    if value and abs(value) < .01:
+        return f"{value:.3g}"
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
 def _metric(metrics, key, brief):
-    name = _METRICS.get(key, _text(key))
-    value = metrics["trial"][key]
-    before = (metrics.get("baseline") or {}).get(key)
+    name, unit, up, down = _METRICS.get(key, (_text(key), "", "增加", "减少"))
+    value, before = metrics["trial"][key], (metrics.get("baseline") or {}).get(key)
+    suffix = " " + unit if unit else ""
     if before is None:
-        return f"{name} {value:.6g}"
+        return f"{name}为 {_number(value)}{suffix}"
     delta = (metrics.get("delta_pct") or {}).get(key)
-    change = f"{delta:+.2f}%" if delta is not None else "变化率不可用"
-    if brief and delta is not None:
-        if key in _METRICS:
-            name = name.split("(")[0]
-        return f"{name} {change}"
-    return f"{name} {before:.6g}→{value:.6g}（{change}）"
+    if delta is None or not before:
+        change = "无法计算变化率"
+    elif delta == 0:
+        change = "没有变化"
+    else:
+        amount = f"{abs(delta):.2f}%" if abs(delta) >= .01 else "不到 0.01%"
+        change = (up if delta > 0 else down) + " " + amount
+    if brief and delta is not None and before:
+        return name + change
+    left, right = _number(before), _number(value)
+    if left == right and before != value:
+        left, right = str(before), str(value)
+    return f"{name}从 {left} 变为 {right}{suffix}，{change}"
 
 
 def _experiment(row, brief):
     case, metrics = row["case"], row["metrics"]
-    trial = metrics["trial"]
-    name = next((_text(case[k]) for k in ("name", "workload", "dataset", "recipe", "input_digest") if k in case), "")
-    case_info = [_text(case["mode"]) if "mode" in case else ""]
+    mode = case.get("mode", "")
+    mode = {"EAGER": "即时执行模式", "FULL_DECODE_ONLY": "解码图模式"}.get(str(mode).upper(), _text(mode))
+    scene = []
+    if case.get("model") and not brief:
+        scene.append(_text(case["model"]))
+    if mode:
+        scene.append(mode)
+    if "concurrency" in case:
+        scene.append(_text(case["concurrency"]) + " 路并发")
     if "input_tokens" in case and "output_tokens" in case:
-        case_info.append(f"输入{_text(case['input_tokens'])}/输出{_text(case['output_tokens'])}")
+        scene.append(f"每次输入 {_text(case['input_tokens'])} 个 Token、生成 {_text(case['output_tokens'])} 个")
     else:
-        case_info.append(name)
-    case_info += [label + _text(case[k]) for label, k in (("并发", "concurrency"), ("请求", "requests")) if k in case]
-    if not brief and "warmup" in case:
-        case_info.append("预热" + _text(case["warmup"]))
+        scene.append(next((_text(case[k]) for k in ("name", "workload", "dataset", "recipe", "input_digest")
+                           if k in case), ""))
+    if "warmup" in case and not brief:
+        scene.append("预热 " + _text(case["warmup"]) + " 次")
+    if "requests" in case:
+        scene.append("实测 " + _text(case["requests"]) + " 次")
     if case.get("instrumented") is True:
-        case_info.append("有探针")
-    parts = [_join(case_info)]
+        scene.append("测量时开启了探针")
+    parts = ["，".join(filter(None, scene)) + "。"]
     if (row.get("operation") or {}).get("state") == "UNCONFIRMED" or row.get("restoration") == "UNCONFIRMED":
-        parts.insert(0, "关联操作未确认")
-    if not brief:
-        parts += [_join([_text(case["model"]) if "model" in case else "", "TP" + _text(case["tp"]) if "tp" in case else "",
-                         name, _text(case["tool"]), "调用方提供测量值"])]
-        if row.get("change"):
-            parts.append("改动 " + _text(row["change"], 120))
+        parts.insert(0, "无法确认关联操作是否生效。")
     if not metrics.get("baseline"):
-        parts.append("未提供性能基线")
+        parts.append("未提供性能基线，无法判断性能变化。")
+    trial = metrics["trial"]
     keys = [k for k in _METRICS if k in trial] + [k for k in trial if k not in _METRICS]
     if brief:
-        parts.append(_join(_metric(metrics, k, True) for k in keys[:3]))
+        parts.append("，".join(_metric(metrics, k, True) for k in keys[:3]) + "。")
     else:
-        parts.extend(_join(_metric(metrics, k, False) for k in keys[i:i+2]) for i in range(0, min(8, len(keys)), 2))
+        parts.extend(_metric(metrics, k, False) + "。" for k in keys[:8])
         if len(keys) > 8:
-            parts.append(f"另 {len(keys)-8} 项指标见 JSON")
-    refs = row.get("artifacts") or {}
+            parts.append(f"另有 {len(keys)-8} 项指标，详见原始日志。")
     samples = []
-    for k, label in (("baseline", "基线"), ("trial", "候选")):
-        ref = refs.get(k) or {}
-        if ref.get("failures") or not brief and ("samples" in ref or "failures" in ref):
-            samples.append(label + _join(prefix + _text(ref[x]) for x, prefix in
-                                         (("samples", "样本"), ("failures", "失败")) if x in ref))
-    parts.append(" / ".join(samples))
-    if not brief and row.get("decision"):
-        parts.append("Agent 记录 " + _text(row["decision"], 120))
+    for k, label in (("baseline", "基线"), ("trial", "本轮")):
+        ref = (row.get("artifacts") or {}).get(k) or {}
+        if not brief and "samples" in ref:
+            samples.append(label + "有 " + _text(ref["samples"]) + " 条样本")
+        if ref.get("failures"):
+            samples.append(label + "有 " + _text(ref["failures"]) + " 次请求失败")
+    if not brief:
+        samples.insert(0, "数据由调用方提供")
+        if case.get("tool"):
+            samples[0] += "，使用 " + _text(case["tool"]) + " 测量"
+    parts.append(_say(["，".join(samples)]))
+    if not brief and row.get("change"):
+        parts.append("调用方填写的改动说明为「" + _text(row["change"], 120) + "」。")
     return parts
 
 
@@ -305,22 +370,22 @@ def render_log(result, *, style="human", round_id=None):
         from ..verifier.v3.log import observation
         result = dict(kind="verifier", verification=observation(result), request_id=result.get("request_id"))
     elif code not in ("LOG", "LOG_RECORDED"):
-        # A raw operation reply lacks the decision and participant checks of the log reader.
-        label = "已隔离" if result.get("isolated") or code == "QUARANTINED" else _ERRORS.get(code)
-        return f"[回执] {label or '未确认'}（{_text(code)}）"
+        # A command reply alone does not contain the independent checks of the log reader.
+        if result.get("isolated") or code == "QUARANTINED":
+            return "服务已隔离，操作结果尚未确认。"
+        return _ERRORS.get(code, "仅凭这条应答无法确认操作结果") + "。"
     kind = result.get("kind")
-    titles = {"verifier": "验证", "rollback": "恢复", "optimization": "优化"}
+    op, v = result.get("operation") or {}, result.get("verification") or {}
+    titles = {"verifier": "热加载" if op else "验证", "rollback": "恢复", "optimization": "性能对照"}
     if kind not in titles:
         raise ValueError("expected a verifier, rollback or optimization log")
-    op, v = result.get("operation") or {}, result.get("verification") or {}
+    if kind == "rollback" and op.get("code") == "ROLLED_BACK":
+        titles[kind] = "回滚"
     impact = (result.get("rollback") or {}).get("impact") or {}
     tx = impact.get("publication_id") or op.get("tx_id") or v.get("tx_id")
-    prefix = " · ".join(x for x in (round_id, _text(tx)[:8] if tx else "", titles[kind]) if x)
+    short = _text(tx)[:8] if tx else ""
+    prefix = " · ".join(filter(None, (round_id or short, titles[kind])))
     parts = _experiment(result, brief) if kind == "optimization" else _history(result, brief)
-    if not brief:
-        ref = result.get("log_id") or result.get("request_id")
-        label = "日志 " if result.get("log_id") else "请求 "
-        trace = [label + _text(ref, 72) if ref else "", "修订 " + _text(op["revision"]) if "revision" in op else "",
-                 "观测请求 " + _text(v["request_id"], 72) if v.get("request_id") and v["request_id"] != ref else ""]
-        parts.append(_join(trace))
-    return f"[{prefix}] " + ("｜" if brief else "\n  ").join(p for p in parts if p)
+    if not brief and round_id and short:
+        parts.append("关联编号 " + short)
+    return f"【{prefix}】" + ("" if brief else "\n").join(p for p in parts if p)
