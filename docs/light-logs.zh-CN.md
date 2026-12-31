@@ -43,6 +43,44 @@ hr log optimization --target "$TARGET" --session "$SESSION" --last --human
 - 想解释算法意图时，可以在 `change` 中用一句话写清改动。`--human` 将这段文字标为调用方说明，不根据函数名推断算法。Agent 的决策、完整请求 ID、各进程的原始字段等保留在 JSON 中。要确认回滚发生过，请查恢复记录。
 - 显示不补测、不修改验证结果，不更改退出码。命令成功表示日志读写成功，仍可能看到未命中、证据缺口或输出不一致。文本有长度限制，自动化判断请用原 JSON。
 
+### 如何读多进程的结果
+
+Python 函数被调用、修改点被执行和输出正确是三项独立事实。调用者选取了修改点覆盖检查时，两个计算进程可能产生这样的摘要。
+
+```text
+【验证】本次只查看测试结果。2 个进程都调用了目标函数 run。进程 0 执行了全部 2 处修改，进程 1 执行了 2 处修改中的 1 处。
+```
+
+- 每个进程单独计数。两个进程各执行 1 处时，不能推断它们合起来执行了 2 处。没有命中、无法跟踪和进程缺报会分别说明。执行到某个修改点也不能证明函数正常返回。
+- 同一检查的共有字段与 `by_rank` 中的差异按进程编号合并。Triton 的实测参数、图回放规格、输出比对等若存在进程差异，会列出对应进程。进程编号沿用回执，未必等同于物理卡号。
+- V3 最多保留 16 个进程的差异明细。简报最多展开 4 组不同结果。原始回执已截断时，显示层无法补全未记录的证据。
+
+### 扩展说明和指标
+
+可在调用 `render_log` 的 Python 进程初始化时按需注册。下面是三种独立的示例。
+
+```python
+from vllm_ascend_hotreload.tools.log_semantics import register, register_metric
+
+register("config.effective", semantic="comparison", name="缓存大小")
+register_metric("cache_hit_rate", "缓存命中率", unit="%")
+
+@register("cache.lookup")
+def describe_lookup(row):
+    return "本次查到了缓存" if row.get("result") == "HIT" else "未能确认缓存命中"
+```
+
+| 通用语义 | 描述依据 |
+|---|---|
+| `execution` | 调用或下发情况，使用 `hit`、`hits` 与 `expected_count`。名称填写肯定动作，如“调用了新模块”。 |
+| `coverage` | 使用 `mapped`、`hit_points`、`missed_points`、`omitted` 描述覆盖范围。 |
+| `comparison` | 使用 `result`、`actual` 与 `reference` 描述取值及差异。 |
+| `observation` | 仅描述记录中已有的观测状态。 |
+| `recovery` | 描述恢复记录中已核对的项目，不触发回滚。 |
+| `register_metric` | 按指标名和单位显示测量值，使用已记录的变化率。百分数指标的相对变化与百分点之差含义不同。 |
+
+注册只改变当前进程的文字表达。已经注册的名字不能覆盖。独立 CLI 进程使用仓库内置注册表。若希望 CLI 也支持新项，将同样的注册写入 `tools/log_semantics.py`。自定义函数只接收当前证据的副本，需保持轻量、无副作用，框架不从日志加载代码。新字段仍需由取证工具提供并经 V3 日志字段白名单投影。注册不会扩展采集权限。未知项或自定义函数异常时显示已有状态，自动化判断仍应读取 JSON。
+
 ### case.json 示例
 
 替换两个请求 ID 和实测数据。下列数字仅用于说明格式。
