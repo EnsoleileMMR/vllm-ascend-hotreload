@@ -42,6 +42,83 @@ def enroll(owner, patch):
     owner._base_launchers = dict(list(registry.items())[-512:])
 
 
+def cold_links(owner, patch, selected):
+    """Read the existing V0 registry and undo slots only during named inspection.
+
+    No extra work at install. An old registration alone is not an edge between
+    versions. Prove the actual previous and current receivers for this patch.
+    """
+    joint = getattr(patch, "joint", None)
+    if (not joint or patch is not owner.active or getattr(owner, "before", None) is not None or owner.layers
+            or joint.prior is not None or getattr(patch, "anchored", False)):
+        return {}
+    registry = getattr(owner, "_base_launchers", {})
+    links = {}
+    for symbol in joint.launches:
+        if selected and symbol not in selected:
+            continue
+        entry = registry.get(symbol)
+        if not isinstance(entry, tuple) or not entry[1]:
+            continue
+        module, _, name = symbol.rpartition(".")
+        live, original, identity = entry[0](), entry[1](), entry[2]
+        if (not live or original is None or not identity or joint.live.get(module) is not live
+                or sys.modules.get(module) is not live):
+            continue
+        current = vars(live).get(name)
+        key = (id(live), name)
+        slot = joint.slots.entries.get(key)
+        if slot is not None:
+            if (key not in joint.slots.written or slot[0] is not live or slot[1] != name
+                    or slot[2] is not original or slot[3] is not current):
+                continue
+        elif current is not original:
+            continue
+        try:
+            if digest(launcher_identity(original)) == identity:
+                links[symbol] = identity
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            continue
+    return links
+
+
+def call_linker():
+    """Recognise one direct kernel[grid](...) site in the same live global helper.
+
+    A helper's code may be replaced in place and its line numbers may move.
+    Only the function object, globals and terminal verified at dispatch survive
+    that change. Do not normalise aliases, multiple uses or compiled-cache paths.
+    """
+    import dis
+    from types import FunctionType
+    from ..live.kernel_window import _terminal
+    cache = {}
+
+    def link(frame, symbol, kernel):
+        module, _, leaf = symbol.rpartition(".")
+        code, scope = frame.f_code, frame.f_globals
+        fn = scope.get(code.co_name)
+        if (scope.get("__name__") != module or not isinstance(fn, FunctionType)
+                or fn.__code__ is not code or fn.__globals__ is not scope
+                or fn.__qualname__ != code.co_name or fn.__module__ != module):
+            return None
+        launcher = scope.get(leaf)
+        if launcher is None or _terminal(launcher) is not kernel:
+            return None
+        key = (id(code), id(fn), symbol, frame.f_lineno)
+        if key not in cache and len(cache) < 512:
+            uses, line = [], None
+            for op in dis.get_instructions(code):
+                if op.starts_line is not None:
+                    line = op.starts_line
+                if op.opname == "LOAD_GLOBAL" and op.argval == leaf:
+                    uses.append(getattr(getattr(op, "positions", None), "lineno", line))
+            cache[key] = (digest([symbol, id(scope), id(fn), fn.__qualname__])
+                          if uses == [frame.f_lineno] else None)
+        return cache.get(key)
+    return link
+
+
 def available(owner):
     registry = getattr(owner, "_base_launchers", {})
     return sorted(name for name, entry in registry.items()

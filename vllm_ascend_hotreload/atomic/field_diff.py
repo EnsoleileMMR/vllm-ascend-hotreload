@@ -2,7 +2,7 @@
 from collections import defaultdict
 
 from ..managed.ipc import encode
-from .views import _field, _pick, sample
+from .views import _field, _pick, sample, value_counts
 
 
 def _values(row, key):
@@ -11,7 +11,9 @@ def _values(row, key):
         if arg.get("result") != "OBSERVED" or not arg.get("samples") or arg.get("reason"):
             return None
         return {"argument": [s["value"] for s in arg["samples"]]}
-    if _field(row, key)["result"] not in ("MATCH", "PARAMETER_MISMATCH", "OBSERVED"):
+    if (_field(row, key)["result"] not in ("MATCH", "PARAMETER_MISMATCH", "OBSERVED")
+            or "intercepted" in row and (row["intercepted"] != row.get("count")
+                or row.get("count") != sum(e.get("count", 0) for e in row.get("launches", ())))):
         return None
     values = defaultdict(dict)
     for e in row["launches"]:
@@ -39,7 +41,8 @@ def _context(row, key):
 
 
 def compare(row, a, b, key, reason):
-    answer = dict(_pick(row, "object", "source", "descriptor", "rank"), check="parameters", field=key,
+    answer = dict(_pick(row, "object", "source", "descriptor", "rank", "paired_by", "callsite"),
+                  check="parameters", field=key,
                   result="NOT_COMPARABLE")
     if reason:
         return dict(answer, reason=reason)
@@ -51,6 +54,9 @@ def compare(row, a, b, key, reason):
     # Distinct values on the same path have no stable per-call correspondence.
     # A shuffled set must never conceal a changed argument at a specific call.
     if any(len(v) != 1 for table in (left, right) for v in table.values()):
+        if not key.startswith("arg."):
+            for label, record in (("current_values", a), ("reference_values", b)):
+                answer[label] = value_counts(sample(event, key) for event in record["launches"])
         return dict(answer, reason="AMBIGUOUS_VARIANTS")
     if key.startswith("arg."):
         new, old = left["argument"][0], right["argument"][0]

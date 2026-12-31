@@ -152,6 +152,8 @@ def objects(checks, row, selected, *, mixed=False, named=False):
             base = slot.get("origin") == "LIVE_BASE"
             if base:
                 common.update(origin="LIVE_BASE", patch_installed=False)
+            elif name in slot.get("cold_bindings", {}):
+                common["cold_binding"] = slot["cold_bindings"][name]
             for check in sorted(checks):
                 if check == "binding" or check == kind + ".binding":
                     yield dict(common, check=check, result="OBSERVED" if base else "MATCH",

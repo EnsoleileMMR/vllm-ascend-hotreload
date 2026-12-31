@@ -24,6 +24,39 @@ class ReadOnly(unittest.IsolatedAsyncioTestCase):
     stage = fixture.Atomic.stage
     plan = fixture.Atomic.plan
 
+    async def test_plain_publish_has_no_verifier_projection_or_new_credential_fields(self):
+        self.serve((1, 2))
+        fixture.Atomic.no_verifier(self)
+        with patch("vllm_ascend_hotreload.live.tx_metrics._enabled", return_value=False), \
+                patch("vllm_ascend_hotreload.atomic.recovery.impact") as impact, \
+                patch("vllm_ascend_hotreload.atomic.recovery.sources") as sources, \
+                patch("vllm_ascend_hotreload.atomic.diagnostics.compilation") as timing, \
+                patch("vllm_ascend_hotreload.atomic.base.cold_links") as links:
+            staged = await self.stage()
+            committed = await self.call("commit", "COMMITTED", tx_id=self.tx)
+            for hook in (impact, sources, timing, links):
+                hook.assert_not_called()
+        for answer in (staged, committed):
+            self.assertIsNone(answer["cost"]["triton_compile_ns"])
+            self.assertNotIn("triton_compilation", answer["cost"])
+            self.assertEqual(answer["verification"]["inference_requests"], 0)
+            self.assertEqual(answer["verification"]["probes_opened"], 0)
+        self.assertNotIn("impact", self.control._atomic.point)
+        self.assertNotIn("impact", committed["transaction"])
+        for participant in committed["transaction"]["after"]:
+            self.assertFalse({"graph_kind", "graph_entries", "cold_parameters"} & participant.keys())
+        pre = await self.call("rollback.preflight", "PREFLIGHT")
+        self.assertTrue(pre["scope_complete"])
+        self.assertEqual(pre["affected_objects"], sorted(pre["spec"]["targets"]))
+        restored = await self.call("rollback.execute", "ROLLED_BACK")
+        self.assertEqual(restored["restored_objects"], pre["affected_objects"])
+        self.assertNotIn("impact", restored["transaction"])
+        receipt = await self.receipt(restored["request_id"], recovery=["binding", "graph"])
+        proof = receipt["summary"]["recovery"]
+        self.assertEqual(proof["binding"]["restored_objects"], pre["affected_objects"])
+        self.assertEqual([r["rebuilt_descriptors"] for r in proof["graph"]["by_rank"]], [2, 2])
+        self.assertTrue(self.gate.open)
+
     async def receipt(self, request_id, code="RECEIPT", **selection):
         with patch.object(self.svc, "discover", side_effect=AssertionError("live query")):
             return await self.call("receipt", code, from_request=request_id, selection=selection, view_version=1)
@@ -34,7 +67,13 @@ class ReadOnly(unittest.IsolatedAsyncioTestCase):
         aborted = await self.call("abort", "ABORTED", tx_id=self.tx)
         view = await self.receipt(aborted["request_id"], recovery=["binding", "graph", "state"])
         self.assertEqual(view["summary"]["recovery"]["state"]["result"], "NOT_APPLICABLE")
-        self.assertEqual(view["evidence"]["missing"], [{"check": "recovery.state", "result": "NOT_APPLICABLE"}])
+        self.assertEqual(view["evidence"]["missing"], [])
+        self.assertEqual(view["not_applicable"], ["recovery.state"])
+        self.assertTrue(view["requested"]["complete"])
+        self.assertEqual(view["requested"]["measured"], 2)
+        graph = view["summary"]["recovery"]["graph"]
+        self.assertEqual(graph["replay"], "NOT_OBSERVED")
+        self.assertEqual([r["rebuilt_descriptors"] for r in graph["by_rank"]], [2, 2])
         participants = view["summary"]["recovery"]["graph"]["participants"]
         self.assertEqual([r["generation"] for r in participants], [2, 2])
         self.assertEqual(view["cost"]["requests"], 0)

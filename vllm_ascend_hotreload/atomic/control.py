@@ -8,7 +8,7 @@ from ..managed.definition_plan import Delivery
 from ..managed.ipc import private
 from ..managed.planner import digest, Rejected
 from ..managed.receipts import Records
-from . import planning, recovery, selection
+from . import diagnostics, planning, recovery, selection
 from .protocol import READ, Invalid, owned, require, result, validate
 
 
@@ -142,6 +142,8 @@ async def decide(ctl, path, state, op, data):
         book.parent, book.current = book.current, pending
         book.undone = None
     elif reply["code"] == "ROLLED_BACK":
+        impact = recovery.released(check, book.current, reply)
+        reply.update(impact=impact, restored_objects=impact.get("affected_objects", []))
         try:
             reply["workspace"] = planning.rolled_back(book, ack["revision"])
         except (KeyError, AttributeError, TypeError, ValueError):
@@ -319,7 +321,7 @@ async def handle(ctl, msg):
             except (Invalid, Rejected) as exc:
                 if ctl.uncertain:
                     raise
-                return result(op, exc.code, reason=str(exc)[:300], **meta)
+                return result(op, exc.code, reason=str(exc)[:300], **diagnostics.details(exc), **meta)
 
         if op in READ:
             return await invoke()
@@ -342,4 +344,4 @@ async def handle(ctl, msg):
             return _save_reply(book, rid, fp, reply)
         if not isinstance(exc, (Invalid, Rejected)):
             logging.getLogger(__name__).exception("V3 operation %s", op)
-        return result(op, getattr(exc, "code", "UNAVAILABLE"), reason=str(exc)[:300], **meta)
+        return result(op, getattr(exc, "code", "UNAVAILABLE"), reason=str(exc)[:300], **diagnostics.details(exc), **meta)

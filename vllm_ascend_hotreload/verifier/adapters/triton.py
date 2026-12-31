@@ -40,6 +40,7 @@ class Launches:
         self.events = {}
         self.overflow = False
         self.selected = None
+        self.link = None
 
     def record(self, symbol, kernel, args, kwargs, compiled, capture, *, caller=None, path="jit_run"):
         if kwargs.get("warmup", False):
@@ -58,6 +59,7 @@ class Launches:
             grid = tuple(grid)
         else:
             grid = None
+        caller_id = None
         if not caller:
             frame = sys._getframe(1)
             for _ in range(16):
@@ -66,6 +68,12 @@ class Launches:
                 module = frame.f_globals.get("__name__", "")
                 if module.startswith(("vllm.", "vllm_ascend.")):
                     caller = f"{module}.{frame.f_code.co_name}:{frame.f_lineno}"
+                    if self.link and not capture and path == "jit_run":
+                        try:
+                            caller_id = self.link(frame, symbol, kernel)
+                        except Exception:
+                            # A missing optional link must never lose the actual dispatch.
+                            caller_id = None
                     break
                 frame = frame.f_back
             del frame
@@ -75,8 +83,13 @@ class Launches:
             # retained are different facts; do not substitute the former for the latter.
             wanted = {k.removeprefix("capture.").removeprefix("triton.") for k in self.selected
                       if not k.startswith("arg.")}
-            source = tuple(sorted((k, bound[k], "keyword" if k in kwargs else "positional")
-                                  for k in wanted if type(bound.get(k)) is int))
+            # A bool is a scalar only for an explicitly selected kernel argument.
+            # Include its type in the compression key (False == 0 in Python).
+            names = getattr(kernel, "arg_names", ())
+            source = tuple(sorted((k, bound[k], "keyword" if k in kwargs else "positional",
+                                   type(bound[k]).__name__) for k in wanted
+                                  if type(bound.get(k)) is int or (type(bound.get(k)) is bool
+                                  and k in names and k not in ("num_warps", "num_stages", "warmup"))))
             effective = []
             if wanted & {"num_warps", "num_stages"}:
                 meta = getattr(compiled, "metadata", None)
@@ -84,7 +97,7 @@ class Launches:
                     value = meta.get(k) if type(meta) is dict else getattr(meta, k, None)
                     if type(value) is int:
                         effective.append((k, value))
-            tag += ((path, source, tuple(effective)),)
+            tag += ((path, source, tuple(effective), caller_id),)
         if tag not in self.events and len(self.events) >= 512:
             self.overflow = True
             return
@@ -96,9 +109,11 @@ class Launches:
             event = dict(symbol=symbol, site=site, capture=capture, binary=binary, parameters=dict(params),
                          grid=list(grid) if grid else None, warmup=False, count=n)
             if extra:
-                path, actual, effective = extra[0]
-                event["parameters"].update({k: v for k, v, _ in actual})
-                event.update(path=path, parameter_sources={k: src for k, _, src in actual},
+                path, actual, effective, caller_id = extra[0]
+                if caller_id:
+                    event["caller_id"] = caller_id
+                event["parameters"].update({k: v for k, v, _, _ in actual})
+                event.update(path=path, parameter_sources={k: src for k, _, src, _ in actual},
                              compiled_options=dict(effective))
             result.append(event)
         return result

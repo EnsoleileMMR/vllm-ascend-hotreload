@@ -86,11 +86,14 @@ async def preflight(c, data, *, describe=True):
     require(info["available"], "service is busy", "TX_BUSY")
     for key in ("point_id", "parent_id"):
         require(data.get(key, info[key]) == info[key], "recovery point changed", "STALE_PARENT")
-    rows = await stable(c, sources=describe and info["parent_id"] == "base")
+    rows = await stable(c, sources=describe)
     if describe:
+        # Project the existing preflight status replies before the admission fence.
+        info.update(recovery.impact(info, rows))
         base = info["parent_id"] == "base"
         names = sorted(set.intersection(*(set(r.get("base_available", [])) for r in rows))) if base else []
         info["observable"] = dict(source="base" if base else "direct", base_kernels=names,
+                                  affected_base_kernels=sorted(set(names).intersection(info["affected_objects"])),
                                   capture_requires_arm=bool(info["recapture"]),
                                   capture=["graph.capture", "parameters"] if info["recapture"] else [],
                                   inference="explicit_only", guaranteed_hit=False)
@@ -200,12 +203,16 @@ class Candidate:
         finally:
             self.timings[action] = self.timings.get(action, 0) + perf_counter_ns() - t
 
-    def cost(self):
+    def cost(self, workers, through):
         # One read of the existing RPC results. Parallel rank spans overlap,
         # and the recapture span includes retirement and synchronization.
-        return dict(requests=0, extra_requests=0, transaction_phases_ns=self.timings.copy(),
+        cost = dict(requests=0, extra_requests=0, transaction_phases_ns=self.timings.copy(),
                     rank_recapture_ns=self.recapture_ns.copy(),
                     triton_compile_ns=None)
+        if workers and "local_spans" in workers[0]:
+            from .diagnostics import add_compilation
+            add_compilation(cost, workers, self.tx_id, through)
+        return cost
 
     def check_current(self, groups):
         c = self.c
@@ -277,7 +284,7 @@ class Candidate:
             return await self.commit()
         self.renew()
         return result("apply", "CANDIDATE_INSTALLED", **self.view(), participants=self.built,
-                      cost=self.cost(), cleanup={"confirmed": True, "open_windows": 0})
+                      cost=self.cost(built, "rebuild"), cleanup={"confirmed": True, "open_windows": 0})
 
     async def ready(self):
         rows = await tx.ranks(self.c, "status")
@@ -371,10 +378,11 @@ class Candidate:
                       published=self.parent, resident=self.parent, gate_open=True,
                       cleanup={"confirmed": True}, integrity=self.integrity(after),
                       verification=self.verification(), timings_ns=self.timings,
-                      admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns, cost=self.cost(), **verified)
+                      admission_closed_ns=tx_metrics.clock()-c.gate_closed_ns, cost=self.cost(rows, "abort"), **verified)
 
     def integrity(self, rows):
         return dict(participants=rows, managed_state_restored=True, restored=True, cleanup_confirmed=True,
+                    graph_scope=recovery.graph_scope(self.initial, rows, self.out["workers"]),
                     checkpoint=self.out.get("trial_buffers", {}).get("verified"),
                     inference_verification="UNVERIFIED", requests=0)
 
@@ -397,7 +405,8 @@ class Candidate:
         return result(op, code, tx_id=self.tx_id, reason=reason, released=False, release_pending=True,
                       revision=epoch, gate_open=False, published=self.parent, resident=actual,
                       transaction=receipt, receipt_id=self.guard["receipt_id"], point=self.new_point,
-                      scratch=self.out.get("trial_buffers"), cost=self.cost(),
+                      scratch=self.out.get("trial_buffers"),
+                      cost=self.cost(self.out["workers"], "commit" if self.decided else "abort"),
                       integrity=self.integrity(rows) if self.undo or not self.decided else None,
                       cleanup={"confirmed": True}, verification=self.verification(), timings_ns=self.timings)
 

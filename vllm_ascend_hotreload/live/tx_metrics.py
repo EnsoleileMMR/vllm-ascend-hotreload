@@ -130,6 +130,10 @@ def compilation(run):
             if getattr(self, "_compile_timer", None) is not None:
                 raise RuntimeError("compiler counter still in use")
             self._compile_timer = CompileWindow()
+            if data.get("atomic") and data.get("tx"):
+                # Per-RPC event lists are drained even on status and tool-close.
+                # Keep only scalar counters through the existing listener's life.
+                self._compile_timer.atomic = dict(tx=data["tx"], hits=0, misses=0, miss_ns=0, hit_ns=0)
         timer = getattr(self, "_compile_timer", None)
         if timer is None:
             return run(self, action, data)
@@ -138,6 +142,18 @@ def compilation(run):
             result = run(self, action, data)
             spans = result.setdefault("local_spans", {})
             spans.update(compiler_available=timer.enabled, compiler_events=timer.calls)
+            summary = getattr(timer, "atomic", None)
+            if summary is not None:
+                for event in timer.calls:
+                    if (not isinstance(event, dict) or type(event.get("ns")) is not int
+                            or event["ns"] < 0 or type(event.get("hit")) is not bool):
+                        timer.enabled = False
+                        continue
+                    summary["hits" if event["hit"] else "misses"] += 1
+                    summary["hit_ns" if event["hit"] else "miss_ns"] += event["ns"]
+                if (action in ("rebuild", "commit", "abort")
+                        and data.get("atomic") and data.get("tx") == summary["tx"]):
+                    spans["atomic_compiler"] = dict(summary, available=timer.enabled)
             timer.calls = []
             return result
         finally:

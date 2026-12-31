@@ -150,7 +150,7 @@ h diff
 显式 `resolve --hints` 可获取 `coverage_hints` 冻结源码预估。运行时通过 `execution=coverage` 查看唯一可映射的短路操作数、调用和返回点。到达调用指令不证明调用正常返回。重复或无法定位的表达式继续报告缺口。
 
 - E 是取证返回的 evidence_id。RID 是原写请求的 request_id，可在写入时用 --request-id 指定。已完成提交用 RID 查时长，撤销、显式回滚或检查点恢复用对应请求 ID 查恢复证据。不能传 tx_id 或决议摘要 receipt_id。状态不明时用 `h status --request-id "$RID"`。回执表示当时的状态。
-- `code=OBSERVED` 表示取证操作完成。精简视图读取 `evidence.complete`、`evidence.missing`、`summary`、`cleanup.confirmed` 及 `cost.requests`。顶层 complete 保留旧协议口径。完整证据可以报告 OUTPUT_MISMATCH。无参考输出仅为 OBSERVED。完整监听得到零次为 NOT_HIT，实际参数仍缺证。缺少观测、未预订和过期分别看 NOT_OBSERVED、NOT_RECORDED、STALE_EVIDENCE。
+- `code=OBSERVED` 表示取证操作完成。命名查询优先读 `requested.complete`、`requested.missing`、`answers`、`cleanup.confirmed` 和 `cost.requests`。原始行仍看顶层 `complete` 和 `comparison.complete`，原采集范围见 `evidence`。完整证据可以报告 OUTPUT_MISMATCH。无参考输出仅为 OBSERVED。完整监听得到零次为 NOT_HIT，实际参数仍缺证。缺少观测、未预订和过期分别看 NOT_OBSERVED、NOT_RECORDED、STALE_EVIDENCE。
 - `--full` 只显示现有明细。历史记录不能追溯采集遗漏字段。跨版本比较遇到输入、选择器、进程、路由或特化条件不对应时检查 comparison 的范围及原因。
 - `resolve --hints` 显式开启请求提示。前后两轮均应开启。仅同一调用者、实例、父版本、布局匹配且以前确实命中过时返回，不自动发送。输入配方只在控制进程内短期保留，最多 8 份，每份最多 32 KiB，有效期至多 600 秒。原始请求重放不从磁盘还原提示。
 - Python 修改点使用 CPython 3.12+ 的局部监测。行号相对安装时的函数体。只要有映射点命中，修改点总体可显示 HIT，所有分支是否覆盖需查看逐点和边计数。无法归因会报告缺口。3.10/3.11 支持受管 Definitions 的有限入参回退，不能据此声明修改分支已命中。参数只读受支持标量及有限 Tensor 形状、类型。
@@ -176,8 +176,60 @@ result = await v.collect(
 
 当一个选择同时覆盖两类已登记对象时，Python 入参和修改点只在 Python 对象上查询，Kernel 字段只在 Triton 对象上查询。图捕获及关联保留两类对象。未知对象、缺失的字段及单独请求错误类型仍会报告缺口。跨快照比较直接发射时保留两个完整 site，只有受管接收对象集合、固定标识、Rank、进程、输入、选择字段和终端调用路径等均匹配时才配对。可用 `await v.recorded(new_id, compare_to=old_id, objects=[kernel])` 过滤对象。
 
-`recovery.state` 仅适用于同步 Eager TP1 受支持的 CPU 暂存区。TP2 或没有此合同时返回 `NOT_APPLICABLE`，并保留在 `evidence.missing` 中。只查询实际需要的项即可。
+`recovery.state` 仅适用于同步 Eager TP1 受支持的 CPU 暂存区。回执能明确排除数据保护合同时，该项为 `NOT_APPLICABLE`，列在 `not_applicable`，不计入观测数、分母或缺口。需要恢复数据却缺少凭据时仍返回 `NOT_RECORDED` 或 `INCOMPLETE`。只选不适用项时 `requested.applicable=false`，测量数为零。
 
-## 7　测试边界
+## 7　一次对比拿到可读结论
 
-源码包含 `tests/test_select_*.py` 及原 V3 回归。Linux 上推荐 CPython 3.12 或 3.13，准备项目测试依赖及 CPU 版 torch。在源码根目录执行 `python -m unittest discover -s tests -t . -p 'test_select_*.py'`。功能验证不包含 AISBench、长稳或内存专项，未涉及 Skill 和开发期 FULL。
+```python
+pair = await v.recorded(
+    new_id, compare_to=old_id, objects=[kernel],
+    parameters=["BLOCK_SIZE", "HAS_INJECTION", "grid"], compact=True,
+)
+if pair["code"] == "RECORDED":
+    print(pair["requested"])  # expected、compared、complete、missing
+    for row in pair["answers"]:
+        print(row.get("field"), row.get("comparison"), row.get("reason"))
+else:
+    print(pair["code"], pair.get("reason"), pair.get("retention"))
+```
+
+```bash
+h verify --recorded --evidence-id "$E2" --compare-to "$E1" --object "$K" \
+  --parameters BLOCK_SIZE,HAS_INJECTION,grid --compact > comparison.json
+```
+
+|Agent 的问题|看哪个字段|证据边界|
+|---|---|---|
+|我的问题都答到了吗|`requested` 逐对象、来源、字段、Rank 和适用的描述符计数。`missing_count` 是缺口总数，`missing` 最多列前 8 项|同一比较中 `MATCH` 和 `DIFFERENT` 都算已比较。`NOT_COMPARABLE` 计为缺口。字段限定为直接下发时，另一份报告额外的捕图行不影响这个分母|
+|参数真正取了什么值|`answers` 中的 `actual`、`value_source` 和 `by_rank`。显式选中的终端 JIT 布尔参数保留 JSON 类型|`false`、`0` 和缺证分开处理。多值时看 `value_counts`、`distinct_values` 和 `values_truncated`。比较歧义时看 `current_values` 和 `reference_values`。最多显示 8 种值，计数不能代替逐调用对应关系|
+|原版和候选能否跨行号对齐|直接下发行里的 `paired_by=ENROLLED_COLD_BINDING` 及 `callsite`，保留双方原始位置|仅从 V0 首次安装登记的绑定可跨越原版边界。要求同实例、对象、Rank、进程、受管存储、输入和唯一的同一全局调用函数。多处引用、编译缓存绕过、缺少绑定或调用点凭据时不猜配。历史旧记录不会被补造身份|
+|回滚会动什么|`rollback --dry-run` 的 `affected_objects`、`observable.affected_base_kernels`、`parameter_changes`。已确认的回退看 `restored_objects`|`observable.base_kernels` 仍是可观测全集。影响范围包含本次重新绑定的依赖。`parameter_source=DECLARATION` 表示安装声明，动态参数要另取证。`summary.recovery.graph` 提供每卡库存模式、代次变化与当前重建描述符数，实际回放仍需 `graph=replay`|
+|报告失效或对象过滤后如何追查|`retention`、`unavailable_side`、`graph_context` 和 `reference_graph_context`|本进程按写入顺序最多保留 64 份或 8 MiB。最近 128 个淘汰 ID 只保留原因 `REPORT_LIMIT` 或 `BYTE_LIMIT`。更早或未知 ID 返回 `UNKNOWN_OR_EXPIRED`。图事件只关联同一报告中身份和计数匹配的 provenance，标为 `GRAPH_ONLY`，不增加对象下发数|
+|失败原因和成本在哪里|输入超限看 `budget`，冷启动阻塞看 `blockers`，编译看 `cost.triton_compilation` 或回执 `summary.performance.reload.triton_compilation`|不自动拆请求、改参数、安装计时器或重试。只投影有界的原因码、相对路径和符号，缺少明确信息时不推断|
+
+例如两卡都能比较分块和布尔参数，网格在两卡上都有多种无法逐次配对的值。此时 `requested.expected=6`、`compared=4`、`complete=false`。只问前两项可得到 4/4。比较结果是否符合实验目标由调用方决定。
+
+`--compact` 仅用于 V3 命名 `recorded`，与 `--full` 互斥。可在淘汰前保存 `record`、`answers`、`requested` 和关联图事件。`record.answers_digest` 是记录头、范围和回答的内容摘要。文件仅供离线审计，不能导入为可信基线、恢复点或发布凭据。读取不续期，不开探针，不发推理。旧客户端可继续不带新参数调用，跨版本使用前检查 `status.features.requested_coverage` 和 `compact_record`。
+
+输入文件最多读 128 KiB，规范编码后的输入本身限 22,528 字节，完整的管理消息也受协议上限约束。CLI 仍返回 `INVALID_INPUT`，SDK 本地异常可读 `exc.budget`。`encoded_bytes`、`max_bytes` 和 `wave_ranges` 仅反映字节预算。`[[0,2],[2,3]]` 表示按从零开始的左闭右开区间分成两次，保留每波并发。`oversized_waves` 中的单波须由调用方调整。
+
+编译时间复用服务端显式启用的 `ASCEND_HOTRELOAD_TIMINGS=1` 监听窗口，包含窗口内首次推理触发的编译。`through` 标明统计截止阶段。每卡累计缓存未命中事件耗时，所有 Rank 都有实测记录才将各卡累计值的最大值放入 `triton_compile_ns`。缓存命中另列，只命中缓存、无事件、监听不可用或 Rank 不全时总值为 `null`。编译、重捕、推理和暂停可能重叠，不能相加推导总时间。
+
+## 8　何时产生额外工作
+
+V3 保留八类选择器。可以直接执行 `diff → resolve → apply → commit`。未选验证时，`verification.state=UNVERIFIED`。恢复点仍只有直接父版，验证报告不进入恢复凭据。
+
+|入口|处理位置和成本|
+|---|---|
+|普通安装及提交|继续使用既有 V0 弱引用登记和 Worker 状态。不为配对写入补丁字段，不逐阶段遍历 Rank 汇总编译时间，不在建图或发布时计算回滚影响范围|
+|显式查询绑定、Triton 参数或发射|Verifier 在本次窗口读取受管模块、原入口弱引用和当前补丁的撤销槽。只查绑定不发起推理。终端调用位置只在请求相应探针时采集，无法确认同一入口时保留缺口|
+|`recorded`、`last`、`--from-request`|分别查询已保存的报告、最近一次报告或历史回执，不调用 Worker，不关闸。紧凑记录仅供审计|
+|回滚预检及执行|Rollback 复用关闸前已有的预检 RPC，按需带回直接父版参数声明。已有发布版本取自身声明，只有原版对应的声明才来自安装配方的原值。只在收到释放确认后列出恢复对象。缺证或 Rank 互相矛盾时 `scope_complete=false`，空列表不能解释为没有受影响对象|
+|放弃候选与恢复图|放弃候选不消耗父版回退权。用已校验的最终 Worker 回复记录图库存，不改版本指纹，不从图数量推测回放。预检和确认恢复对象属于显式回滚，不能将撤销回执当作预检报告|
+|错误与计时|V3 验证输入单独检查字节预算，普通 spec 的上限不变。冷启动阻塞摘要只在拒绝时生成。默认关闭编译计时，保留 `triton_compile_ns=null`。开启计时后仅利用已有监听器，在相关回复中附加有界统计，不增加 RPC 或设备同步|
+
+回滚范围属于诊断信息。回滚点身份、受管数据恢复、各 Rank 物理状态、清理、持久化决议与接单放行仍由原有事务检查保证。诊断信息不能用于签发、重放或替换恢复凭据。
+
+## 9　测试边界
+
+源码包含 `tests/test_requested_v3.py`、`tests/test_select_*.py` 及原 V3 回归。Linux 上推荐 CPython 3.12 或 3.13，准备项目测试依赖及 CPU 版 torch。在源码根目录执行 `python -m unittest tests.test_requested_v3 tests.test_select_readonly tests.test_select_answers` 可快速复核对比与回执语义。功能验证不包含 AISBench、长稳或内存专项，未涉及 Skill 和开发期 FULL。

@@ -69,7 +69,15 @@ def inspect(owner, data):
     if data.get("atomic") and not rows and data.get("objects"):
         from ..atomic.base import available
         row["base_available"] = sorted(set(data["objects"]).intersection(available(owner)))
-    return dict(row, active_slots=[describe(p, plan) for p, plan in rows])
+    slots = [describe(p, plan) for p, plan in rows]
+    if data.get("atomic") and data.get("selection") and (
+            "binding" in data["selection"] or "kernel" in data.get("checks", ())):
+        from ..atomic.base import cold_links
+        for slot, (patch, _) in zip(slots, rows):
+            links = cold_links(owner, patch, data.get("objects"))
+            if links:
+                slot["cold_bindings"] = links
+    return dict(row, active_slots=slots)
 
 
 def select(slot, checks, objects):
@@ -153,6 +161,9 @@ class Window:
             probe.retired_paths = len(probe.kernels.terminals)
             if data.get("selection"):
                 probe.kernels.events.selected = data["selection"].get("parameters", [])
+                if data.get("atomic") and "kernel" in data["checks"]:
+                    from ..atomic.base import call_linker
+                    probe.kernels.events.link = call_linker()
             probe.start(patch, entries=shared, only=names)
             if data.get("selection") and plan.kind != "triton":
                 probe.window.select(probe, data["selection"], names)

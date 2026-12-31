@@ -23,7 +23,8 @@ def _facts(rows, selected, source):
                     continue
                 item = _field(row, key)
                 details = _pick(item, "actual", "compiled", "value_source", "available_source",
-                                "argument_differs_from_compiled", "variants", "expected_source")
+                                "argument_differs_from_compiled", "variants", "expected_source",
+                                "value_counts", "distinct_values", "values_truncated")
                 if "expected" in item:
                     details.update(reference=item["expected"], against="installation")
                 yield dict(head, check="parameters", field=key, result=item["result"], **details)
@@ -125,6 +126,36 @@ def aggregate(facts, ranks=None, *, comparing=False):
             for key, items in groups.items()]
 
 
+def coverage(items, scope, *, extra=()):
+    """The requested cells alone. A measured difference is complete evidence."""
+    expected = measured = 0
+    missing, skipped = [], []
+    for item in items:
+        if item.get("applicable") is False:
+            skipped.append(item["check"])
+            continue
+        expected += item["expected"]
+        measured += item["measured"]
+        if item["measured"] < item["expected"] and len(missing) < 8:
+            head = _pick(item, *_AXES)
+            for gap in item.get("gaps") or [_pick(item, "rank", "reason", "result")]:
+                missing.append(dict(head, **gap))
+                if len(missing) == 8:
+                    break
+    for gap in extra:
+        expected += 1
+        if len(missing) < 8:
+            missing.append(gap)
+    out = dict(scope=scope, expected=expected, measured=measured, missing_count=expected-measured,
+               missing=missing, truncated=expected-measured > len(missing),
+               complete=bool(expected or skipped) and measured == expected)
+    if scope == "comparison":
+        out["compared"] = measured
+    if skipped:
+        out.update(not_applicable=skipped, applicable=bool(expected))
+    return out
+
+
 def project(rows, selected, ranks=None, *, source=None):
     if ranks is None:
         ranks = sorted({r["rank"] for r in rows if "rank" in r})
@@ -135,10 +166,14 @@ def receipt(summary):
     for group, entries in summary.items():
         for key, item in entries.items():
             observed = item["result"] == "OBSERVED"
-            row = dict(check=group+"."+key, unit="receipt", measured=int(observed), expected=1, result=item["result"])
+            applicable = item["result"] != "NOT_APPLICABLE"
+            row = dict(check=group+"."+key, unit="receipt", measured=int(observed), expected=int(applicable),
+                       applicable=applicable, result=item["result"])
             if not observed:
                 row["reason"] = item["result"]
             if key == "reload":
                 row["fields"] = {k: "OBSERVED" if item.get(k) is not None else "NOT_RECORDED"
                                  for k in ("transaction_phases_ns", "rank_recapture_ns", "triton_compile_ns")}
+                if "triton_compilation" in item:
+                    row["fields"]["triton_compile_ns"] = item["triton_compilation"]["result"]
             yield row

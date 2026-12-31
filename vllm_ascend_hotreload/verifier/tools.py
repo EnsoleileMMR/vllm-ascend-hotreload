@@ -11,6 +11,9 @@ from vllm_ascend_hotreload.tools.protocol import require, Invalid
 
 class Store:
     """Small immutable reports only. Neither LRU owns the actual parent credential."""
+    report_limit = 64
+    byte_limit = 8 * 1024**2
+
     def __init__(self):
         self.samples = OrderedDict()
         self.reports = OrderedDict()
@@ -22,11 +25,17 @@ class Store:
         report["time_ns"] = time_ns()
         rec = archive.Record.seal(report)
         self.reports[key] = rec
-        while len(self.reports) > 64 or (len(self.reports) > 1
-                                        and sum(len(r.data) for r in self.reports.values()) > 8 * 1024**2):
-            self.reports.popitem(last=False)
+        size = sum(len(r.data) for r in self.reports.values())
+        while len(self.reports) > self.report_limit or (len(self.reports) > 1 and size > self.byte_limit):
+            count = len(self.reports)
+            old, removed = self.reports.popitem(last=False)
+            self.evicted(old, "REPORT_LIMIT" if count > self.report_limit else "BYTE_LIMIT")
+            size -= len(removed.data)
         self.latest = (c.light_archive.recent, rec)
         return rec.read()
+
+    def evicted(self, key, reason):
+        """V3 can retain a bounded reason without extending the report lifetime."""
 
     def reference(self, key):
         rec = self.samples.get(key)
@@ -138,8 +147,10 @@ def _payload(slot, role, resources=False):
     return params
 
 
-async def inventory(c, slot=None, *, resources=False, base=None):
+async def inventory(c, slot=None, *, resources=False, base=None, binding=None):
     extra = {"atomic": True, "base_observation": base} if base else {}
+    if binding is not None and not base:
+        extra = dict(atomic=True, selection={"binding": True}, objects=binding)
     return {role: await call(c, "status", dict(_payload(slot, role, resources), **extra))
             for role, call in _roles(c, slot).items()}
 
@@ -175,7 +186,11 @@ async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, ch
     resources = "resources" in checks
     selection = (window_options or {}).get("base_observation")
     if not probe:
-        before = await inventory(c, slot, resources=resources and not batch, base=selection)
+        # A binding-only query can use the same read-only V0 edge as a dispatch
+        # window, without opening a probe or adding a second inventory RPC.
+        binding = data.get("objects", []) if (window_options or {}).get(
+            "selection", {}).get("binding") else None
+        before = await inventory(c, slot, resources=resources and not batch, base=selection, binding=binding)
         spans["inventory_ns"] = perf_counter_ns() - started
     try:
         if probe:
@@ -231,7 +246,7 @@ async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, ch
                         raise tx.Uncertain("invalid probe window or cleanup")
     if not probe:
         started = perf_counter_ns()
-        after = await inventory(c, slot, resources=resources, base=selection) if batch else before
+        after = await inventory(c, slot, resources=resources, base=selection, binding=binding) if batch else before
         spans["inventory_ns"] += perf_counter_ns() - started
     check(c, after, doc, slot)
     if identity(before) != identity(after):
