@@ -35,6 +35,11 @@ class Uncertain(Exception):
     """Engine state cannot be proven. Do not resume user traffic."""
 
 
+def isolate(c, reason):
+    c.gate.quarantine()
+    c.quarantined = str(reason)[:280] or "unconfirmed management operation"
+
+
 class _Unexercised(Refused):
     """No worker ran the entry. Eligible only after a verified abort."""
 
@@ -776,7 +781,7 @@ async def _change_code(c, spec, undo, reject_rank, out, *, immediate=None, work=
     # A trial is one fenced A -> B -> A transaction. The protected parent
     # point survives LRU eviction and is the sole oracle for explicit rollback.
     from ..verifier import light
-    from ..verifier.model import digest as _digest_for_pin
+    from ..contracts.identity import digest as _digest_for_pin
     from ..verifier.planning import scoped_dispatch
     key = _digest_for_pin(spec)
     pinned = key in getattr(c, "light_points", {})

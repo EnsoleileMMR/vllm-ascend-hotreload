@@ -1,6 +1,5 @@
 """Bounded execution & exact-token gate. Called only from a closed code transaction."""
 from dataclasses import asdict
-import asyncio
 import math
 import time
 
@@ -10,7 +9,8 @@ from .planning import configured
 from .report import package
 from .session import Session
 from ..live import transaction as tx, tx_metrics
-from ..managed import progress
+from ..live.observation import Driver, progress as progress
+from .workloads import sample as sample
 
 
 def answer(item, count, scores):
@@ -28,15 +28,6 @@ def answer(item, count, scores):
             raise tx.Refused("invalid selected-token rank", outcome="ACCURACY_FAILED")
         return ids, tuple(group[t].rank for t, group in zip(ids, groups))
     return ids
-
-
-def sample(waves, answers):
-    ids = tuple(tuple(item[0] for item in row) if wave.scores else row
-                for wave, row in zip(waves, answers))
-    ranks = [tuple(item[1] for item in row) if wave.scores else None
-             for wave, row in zip(waves, answers)]
-    return {"tokens": digest(ids), "output": digest(answers), "ids": ids,
-            "waves": [w.key for w in waves], "selected_ranks": ranks}
 
 
 def _validate_windows(built, final, data):
@@ -79,7 +70,7 @@ def _missing(plans, built, current):
     return missing
 
 
-class Run:
+class Run(Driver):
     def __init__(self, c, data, out, old, initial, settings, owner):
         self.c, self.data, self.out, self.initial, self.old = c, data, out, initial, old
         self.owner = owner
@@ -104,71 +95,6 @@ class Run:
 
     def _name(self, parent, wave):
         return digest([VERSION, self.model, self.layout, parent, self.owner, self.dp, wave.key])
-
-    def _budget(self, waves):
-        requests = sum(len(w.prompts) for w in waves) * self.dp
-        tokens = sum(sum(map(len, w.prompts)) + len(w.prompts) * w.count for w in waves) * self.dp
-        if requests > self.budget.requests or tokens > self.budget.tokens:
-            raise ValueError("LIGHT verification budget exceeded")
-
-    async def infer(self, waves, phase):
-        if getattr(self.c, "_trial_buffers", None) is None:
-            return await self._infer(waves, phase)
-        # A wave can run alone on a partial cache hit, or be replayed with
-        # other waves after rollback. Always start it from the same bytes.
-        result = []
-        for wave in waves:
-            await tx.trial_state.reset(self.c, "light_" + phase)
-            result.extend(await self._infer((wave,), phase))
-        return tuple(result)
-
-    async def _infer(self, waves, phase):
-        tick = time.perf_counter_ns()
-        progress.mark(self.c, "verify_" + phase)
-        recovery_side = self.undo or phase == "recovery"
-        limit = self.budget.recovery_seconds if recovery_side else self.budget.seconds
-        deadline = (self.recovery_started if phase == "recovery" else self.started) + limit
-        deadline = min(deadline, getattr(self, "window_deadline", deadline))
-        if time.monotonic() >= deadline:
-            raise tx.Refused("LIGHT inference deadline exceeded")
-        await tx.resume(self.c)
-        result = []
-        try:
-            for wave in waves:
-                if deadline <= time.monotonic():
-                    raise tx.Refused("LIGHT inference deadline exceeded")
-                tracking = getattr(self, "tracking", None)
-                if tracking is not None:
-                    tracking["submitted"] += 1
-                extra = {}
-                if hasattr(self, "terminations"):
-                    self.terminations.append([])
-                    extra.update(ignore_eos=wave.ignore_eos, terminations=self.terminations[-1])
-                    begin_ns = time.perf_counter_ns()
-                values = await asyncio.wait_for(tx._batch(
-                    self.c, [list(p) for p in wave.prompts], wave.count, light=True, scores=wave.scores,
-                    **extra, **({"seed": wave.seed} if wave.seed is not None else {})),
-                    timeout=deadline-time.monotonic())
-                if extra:
-                    self.wave_ns.append(time.perf_counter_ns() - begin_ns)
-                if len(values) != self.dp * len(wave.prompts):
-                    raise tx.Refused("incomplete replica result")
-                result.append(tuple(values))
-                if tracking is not None:
-                    tracking["completed"] += 1
-        except asyncio.TimeoutError as exc:
-            # The finally block must confirm drain before the caller can
-            # enter the abort path. An unknown device state still isolates.
-            raise tx.Refused("LIGHT request timed out", outcome="NOT_HIT") from exc
-        except tx.Uncertain:
-            raise
-        except (IndexError, TypeError, AttributeError, ValueError, RuntimeError) as exc:
-            raise tx.Refused("invalid LIGHT output: " + str(exc)[:160]) from exc
-        finally:
-            await tx.pause(self.c)
-            self.detail["waves"].append({"phase": phase, "keys": [w.key for w in waves],
-                                         "ns": time.perf_counter_ns() - tick})
-        return tuple(result)
 
     async def begin(self, parent, immediate):
         tick = time.perf_counter()

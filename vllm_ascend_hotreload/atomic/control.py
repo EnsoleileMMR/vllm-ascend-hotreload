@@ -8,7 +8,8 @@ from ..managed.definition_plan import Delivery
 from ..managed.ipc import private
 from ..managed.planner import digest, Rejected
 from ..managed.receipts import Records
-from . import diagnostics, planning, recovery, selection
+from . import diagnostics, planning, recovery
+from ..verifier.v3 import selection
 from .protocol import READ, Invalid, owned, require, result, validate
 
 
@@ -202,7 +203,7 @@ async def dispatch(ctl, path, state, op, data):
                 from . import readonly
                 readonly.remember(ctl, data, answer)
             if data.get("selection") and not data.get("detail"):
-                from .views import compact
+                from ..verifier.v3.views import compact
                 answer = compact(answer)
         return answer
     require(state["code"] == "READY", "other operation pending", "TX_BUSY")

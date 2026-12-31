@@ -1,50 +1,19 @@
 """One explicitly selected LIGHT observation, scoped to an existing in-memory subject."""
-from collections import OrderedDict
-from time import monotonic, perf_counter_ns, time_ns
+from time import monotonic, perf_counter_ns
 from uuid import uuid4
 
 from . import active, archive, baseline, light, observations, workloads
 from .model import digest
 from ..live import transaction as tx, definition_history
-from vllm_ascend_hotreload.tools.protocol import require, Invalid
+from ..live.observation import inventory as inventory, identity as identity, observe
+from ..contracts.identity import content as content
+from ..contracts.messages import require, Invalid
+from .reports import ReportStore
 
 
-class Store:
-    """Small immutable reports only. Neither LRU owns the actual parent credential."""
-    report_limit = 64
-    byte_limit = 8 * 1024**2
-
-    def __init__(self):
-        self.samples = OrderedDict()
-        self.reports = OrderedDict()
-        self.latest = None
-        self.published_sample = None
-
+class Store(ReportStore):
     def save(self, c, report):
-        key = report.setdefault("evidence_id", uuid4().hex)
-        report["time_ns"] = time_ns()
-        rec = archive.Record.seal(report)
-        self.reports[key] = rec
-        size = sum(len(r.data) for r in self.reports.values())
-        while len(self.reports) > self.report_limit or (len(self.reports) > 1 and size > self.byte_limit):
-            count = len(self.reports)
-            old, removed = self.reports.popitem(last=False)
-            self.evicted(old, "REPORT_LIMIT" if count > self.report_limit else "BYTE_LIMIT")
-            size -= len(removed.data)
-        self.latest = (c.light_archive.recent, rec)
-        return rec.read()
-
-    def evicted(self, key, reason):
-        """V3 can retain a bounded reason without extending the report lifetime."""
-
-    def reference(self, key):
-        rec = self.samples.get(key)
-        if rec is None:
-            raise Invalid("unknown baseline", "NO_BASELINE")
-        value = rec.read()
-        require(value["id"] == key and value["expires"] >= monotonic(),
-                "expired baseline", "STALE_EVIDENCE")
-        return value
+        return self.save_report(c.light_archive.recent, report)
 
     def remember(self, c, slot, engine):
         # A pending publication has no authority until the controller has
@@ -71,10 +40,6 @@ def store(c):
     if not hasattr(c, "_tool_evidence"):
         c._tool_evidence = Store()
     return c._tool_evidence
-
-
-def content(c):
-    return c.active_digest if c.active_digest != "base" else c.engine_code.active_digest
 
 
 def last(c, detail=False):
@@ -133,35 +98,6 @@ def waves(c, inputs, settings):
         raise Invalid("request exceeds the model or LIGHT budget") from exc
 
 
-def _roles(c, slot):
-    roles = {"worker": tx.ranks}
-    if c.engine_code.code_stack or slot and "engine" in slot.plans:
-        roles["engine"] = tx._cores
-    return roles
-
-
-def _payload(slot, role, resources=False):
-    params = {"tool_inventory": True, "resources": resources}
-    if slot and role in slot.plans:
-        params["pending_tx"] = slot.pending_tx
-    return params
-
-
-async def inventory(c, slot=None, *, resources=False, base=None, binding=None):
-    extra = {"atomic": True, "base_observation": base} if base else {}
-    if binding is not None and not base:
-        extra = dict(atomic=True, selection={"binding": True}, objects=binding)
-    return {role: await call(c, "status", dict(_payload(slot, role, resources), **extra))
-            for role, call in _roles(c, slot).items()}
-
-
-def identity(groups):
-    return digest([(role, row["rank"], row["pid"], row["epoch"], row["stage"], row["verification_tx"],
-                    row["lineage"], row["active_slots"], row.get("resources"),
-                    archive.application._graph(row), archive.application._binding(row))
-                   for role, rows in sorted(groups.items()) for row in rows])
-
-
 def _check(c, groups, doc, slot):
     if slot:
         slot.check_current(groups)
@@ -176,82 +112,8 @@ def _check(c, groups, doc, slot):
 
 
 async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, check=None, window_options=None):
-    check = check or _check
-    checks = set(data.get("checks", ()))
-    watched = "graph" in checks
-    probe = bool(checks & {"execution", "graph", "kernel", "numeric"})
-    before, after, opened = {}, {}, {}
-    spans = {"open_ns": 0, "close_ns": 0, "inventory_ns": 0, "inference_ns": 0}
-    started = perf_counter_ns()
-    resources = "resources" in checks
-    selection = (window_options or {}).get("base_observation")
-    if not probe:
-        # A binding-only query can use the same read-only V0 edge as a dispatch
-        # window, without opening a probe or adding a second inventory RPC.
-        binding = data.get("objects", []) if (window_options or {}).get(
-            "selection", {}).get("binding") else None
-        before = await inventory(c, slot, resources=resources and not batch, base=selection, binding=binding)
-        spans["inventory_ns"] = perf_counter_ns() - started
-    try:
-        if probe:
-            for role, call in _roles(c, slot).items():
-                args = dict(_payload(slot, role, resources), window_id=window, checks=sorted(checks),
-                            objects=data.get("objects", []), watch_graph=watched and role == "worker",
-                            credit=credit, **(window_options or {}))
-                opened[role] = (call, args)
-                before[role] = await call(c, "tool-open", args)
-                if any(row.get("observed_tx") != window or not row.get("entered") for row in before[role]):
-                    raise tx.Uncertain("incorrect window ownership")
-            spans["open_ns"] = perf_counter_ns() - started
-        check(c, before, doc, slot)
-        start = perf_counter_ns()
-        output = None
-        if batch:
-            driver = driver or active.Inference(c)
-            driver.tracking = {"submitted": 0, "completed": 0}
-            if slot:
-                driver.window_deadline = slot.deadline
-            try:
-                output = await driver.sample(batch)
-            except tx.Refused as exc:
-                progress = driver.tracking
-                complete = progress["completed"]
-                failed = {"waves_completed": complete, "waves_started": progress["submitted"],
-                          "completed_requests": sum(len(w.prompts) for w in batch[:complete]),
-                          "incomplete_waves": list(range(complete, len(batch))),
-                          "unstarted_waves": list(range(progress["submitted"], len(batch))),
-                          "reason": str(exc)[:180]}
-                if slot:
-                    slot.interrupted = failed
-                exc.observation = failed
-                raise
-            spans["inference_ns"] = perf_counter_ns() - start
-    finally:
-        closing = perf_counter_ns()
-        failed = []
-        for role, (call, args) in reversed(list(opened.items())):
-            try:
-                after[role] = await call(c, "tool-close", args)
-            except BaseException as exc:
-                failed.append(exc)
-        if failed or opened and len(before) != len(opened):
-            raise tx.Uncertain("unconfirmed cleanup") from (failed[0] if failed else None)
-        if opened:
-            spans["close_ns"] = perf_counter_ns() - closing
-            for group in after.values():
-                for row in group:
-                    if (row.get("observed_tx") != window or row.get("synced") is not True or row["probe_active"]
-                            or any(p["probes"] or p["errors"] or any(p["captures"].values())
-                                   for p in row["live_proofs"].values())):
-                        raise tx.Uncertain("invalid probe window or cleanup")
-    if not probe:
-        started = perf_counter_ns()
-        after = await inventory(c, slot, resources=resources, base=selection, binding=binding) if batch else before
-        spans["inventory_ns"] += perf_counter_ns() - started
-    check(c, after, doc, slot)
-    if identity(before) != identity(after):
-        raise tx.Uncertain("bindings, graph or process changed during observation")
-    return before, after, output, watched, spans
+    return await observe(c, slot, data, doc, batch, window, credit, driver=driver,
+                         check=check or _check, window_options=window_options)
 
 
 def _reference(c, slot, data, batch, doc):

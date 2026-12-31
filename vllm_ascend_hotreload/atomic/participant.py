@@ -4,7 +4,7 @@ from time import perf_counter_ns
 
 from ..live.definitions import Definitions
 from ..live.sites import Binding
-from ..verifier.model import digest
+from ..contracts.identity import digest
 
 
 def _bind(owner, patch):

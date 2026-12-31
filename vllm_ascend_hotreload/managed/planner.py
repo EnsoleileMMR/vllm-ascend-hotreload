@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 
-from .ipc import encode
+from ..contracts.wire import digest as digest, encode
 
 
 class Rejected(Exception):
@@ -18,10 +18,6 @@ def level(value):
     if not isinstance(value, str) or not re.fullmatch("L[0-6]", value):
         raise Rejected("INVALID_LIMIT", "expected an L0 through L6 maximum")
     return int(value[1])
-
-
-def digest(obj):
-    return hashlib.sha256(encode(obj)).hexdigest()
 
 
 @dataclass(frozen=True)

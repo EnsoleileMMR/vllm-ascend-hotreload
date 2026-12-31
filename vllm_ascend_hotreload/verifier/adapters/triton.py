@@ -164,3 +164,8 @@ def observe(target, proposal, stats, base, row):
             events.append({**event, "count": count})
     observed["launches"] = events
     return observed
+
+
+def specialization(event):
+    from ..model import digest
+    return digest([event["binary"], event["parameters"], event.get("grid")])

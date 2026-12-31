@@ -6,10 +6,11 @@ from time import monotonic
 from uuid import uuid4
 
 from .protocol import Invalid, require, result, TICKET_TARGET
-from . import selection
+from ..verifier.v3 import selection
+from ..rollback.point import inverse
 from .transaction import Candidate, rollback_info, stable, preflight, stamp
 from ..live import transaction as tx
-from ..live.tool_service import isolate
+from ..live.transaction import isolate
 
 
 class State:
@@ -148,7 +149,7 @@ async def dispatch(c, op, data):
             if not check["available"]:
                 return check
             point = a.point
-            body = dict(data, spec=point["spec"], plan_id=point["plan_id"], runtime=point["runtime"])
+            body = inverse(point, check, data)
             body["capture"] = a.ticket(c, dict(data, point_id=point["point_id"]), "rollback", point["recapture"])
             return await Candidate(c, body, undo=True).begin()
         if op in ("collect", "baseline", "export_reference", "import_reference"):

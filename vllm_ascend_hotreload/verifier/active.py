@@ -2,13 +2,12 @@
 
 import asyncio
 from dataclasses import asdict
-import time
 from uuid import uuid4
 
-from . import archive, light, recovery, workloads
+from . import archive, recovery, workloads
 from .archive import Missing, Record, require, version
 from .model import FAIL, INCONCLUSIVE, PASS, VERSION, digest
-from .planning import configured
+from ..live.observation import Inference as Inference
 from ..live import definition_history, transaction as tx, tx_metrics
 from ..managed import progress
 
@@ -39,23 +38,6 @@ def last(c, *, detail=False):
                 active_matches=stable if current else None,
                 tested_matches=bool(stable and report["tested"] in (current["worker"], current["engine"])
                                     and report["decision"] not in ("REJECTED", "TRIAL_RESTORED")) if current else None)
-
-
-class Inference(light.Run):
-    """Use the transaction's short-request driver, budget and exact ID policy."""
-
-    def __init__(self, c):
-        self.c = c
-        self.dp = 1
-        self.undo = False
-        self.detail = {"waves": []}
-        self.started = time.monotonic()
-        self.budget = configured()[1]
-
-    async def sample(self, waves):
-        self._budget(waves)
-        self.detail["requests"] = self.detail.get("requests", 0) + sum(len(w.prompts) for w in waves)
-        return light.sample(waves, await self.infer(waves, "active"))
 
 
 def _waves(c, doc, settings):

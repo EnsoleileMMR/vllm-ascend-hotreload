@@ -6,7 +6,7 @@ from time import perf_counter
 from . import definition_history, trial_state, tx_metrics
 from .transaction import Uncertain
 from ..verifier import application, archive
-from ..verifier.model import digest
+from ..contracts.identity import digest
 
 
 @dataclass

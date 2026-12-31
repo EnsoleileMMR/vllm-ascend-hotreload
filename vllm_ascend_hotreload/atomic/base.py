@@ -5,7 +5,7 @@ from weakref import ref
 
 from ..live.active_window import function_identity, launcher_identity
 from ..live.light_owners import check
-from ..verifier.model import digest
+from ..contracts.identity import digest
 
 
 def enroll(owner, patch):

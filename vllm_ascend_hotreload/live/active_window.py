@@ -8,7 +8,7 @@ from .definitions import Definitions
 from .entry_window import EntryWindow
 from .kernel_window import _terminal
 from .restored import Restored, helper_binding, python_helpers, requirements
-from ..verifier.model import digest
+from ..contracts.identity import digest
 
 
 def programs(owner):

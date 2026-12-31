@@ -8,11 +8,7 @@ import uuid
 import zlib
 
 from .ipc import MAX_OUT, decode, directory, encode, private
-from .planner import digest
-
-
-def valid_id(rid):
-    return isinstance(rid, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,72}", rid) is not None
+from ..contracts.wire import digest, valid_id as valid_id
 
 
 class ReplyWindow(MutableMapping):

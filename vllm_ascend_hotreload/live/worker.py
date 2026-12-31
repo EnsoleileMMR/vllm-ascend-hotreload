@@ -383,7 +383,7 @@ class Participant:
             from ..verifier.numeric import Reference
             if options.get("compare"):
                 reference = getattr(self, "_numeric_reference", None)
-                from ..verifier.model import digest
+                from ..contracts.identity import digest
                 if reference is None or reference.key != digest(key):
                     raise RuntimeError("missing numeric reference")
             else:
@@ -964,7 +964,7 @@ class Participant:
         if restored:
             result["device_restored"] = restored
         if capture_event is not None:
-            from ..verifier.model import digest
+            from ..contracts.identity import digest
             result["capture_event"] = dict(capture_event, graph_id=digest(result["graph"]["entries"]),
                                            generation=result["graph"]["rebuilds"])
         if self.parent_probe is not None:

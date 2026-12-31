@@ -241,7 +241,7 @@ def confirm(engine, *, trial=False, contract=None):
         if not all(engine["after"][k] == engine["unwrapped"][k] for k in ("output", "tokens", "logits", "sample_scores")):
             return False
         if engine.get("plan", {}).get("decode_layers"):
-            from ..live import gdn_route
+            from ..contracts import gdn_route
             for side in (engine, engine["restoration"]) if trial else (engine,):
                 for worker in side["workers"]:
                     gdn_route.verify(engine["plan"]["decode_layers"], engine["plan"], worker)

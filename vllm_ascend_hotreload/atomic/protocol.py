@@ -1,18 +1,21 @@
 """Pure wire validation. No Worker, model, or accelerator imports."""
 from math import isfinite
 
-from ..managed.receipts import valid_id
+from ..contracts.wire import valid_id
+from ..contracts import messages
+from ..contracts.messages import Invalid as Invalid, require as require, OK as OK
 from vllm_ascend_hotreload.tools import protocol as v2
-from . import diagnostics, selection
+from . import diagnostics
+from ..verifier.v3 import selection
 
-SCHEMA = "hr.agent/3"
-Invalid, require = v2.Invalid, v2.require
+SCHEMA = messages.V3_SCHEMA
+result = messages.v3_result
 READ = v2.READ | {"checkpoint.list", "checkpoint.info", "checkpoint.startup", "receipt"}
 DECISIONS = {"commit", "abort", "rollback.execute", "checkpoint.restore"}
 TICKET_TARGET = {"apply": "plan_id", "abort": "tx_id", "rollback": "point_id", "restore": "checkpoint_id"}
 STATIC = {"binding", "python.binding", "triton.binding", "graph.binding", "graph.capture",
           "ranks", "resources", "cleanup"}
-KERNEL = {"triton.launch", "triton.params", "triton.artifact", "triton.retired"}
+KERNEL = selection.KERNEL
 DYNAMIC = KERNEL | {"python.execution", "graph.replay", "output.tokens", "output.logits", "timing"}
 SELECT = {"checks", "objects", "descriptors", "ranks"}
 OPTIONS = {
@@ -38,24 +41,11 @@ OPTIONS = {
 REQUIRED = {**v2.REQUIRED, "baseline": {"inputs"}, "import_reference": {"checkpoint_id", "reference_id"},
             "checkpoint.create": {"name"}, "checkpoint.update": {"name", "if_current"},
             "checkpoint.startup": {"checkpoint_id"}}
-OK = v2.SUCCEEDED | {"OBSERVER_ARMED", "REFERENCE_IMPORTED", "CHECKPOINT_CREATED", "CHECKPOINT_UPDATED",
-                     "CHECKPOINT_INFO", "CHECKPOINT_LIST", "CHECKPOINT_RESTORED", "CHECKPOINT_RELEASED",
-                     "ONLINE_READY", "STARTUP_SPEC", "RELEASED"}
-
-
 def owned(op, data):
     if op == "resolve" and data.get("hints") is True:
         return True
     return op in {"apply", "commit", "abort", "arm", "rollback.execute", "checkpoint.restore"} or (
         op == "collect" and "tx_id" in data)
-
-
-def result(op, code, **fields):
-    row = v2.result(op, code, **fields)
-    row["schema"] = SCHEMA
-    if code in OK and code not in v2.SUCCEEDED:
-        row.update(errors=fields.get("errors", []), complete=fields.get("complete", True))
-    return row
 
 
 def exit_code(row):

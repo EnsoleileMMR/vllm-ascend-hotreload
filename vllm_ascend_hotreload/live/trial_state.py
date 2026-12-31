@@ -89,7 +89,7 @@ async def reopen(c, out):
 
 def attestation(out):
     """Bind a release to the complete, finished restore transcript."""
-    from ..verifier.model import digest
+    from ..contracts.identity import digest
     if "trial_buffers" not in out:
         return {}
     info = out["trial_buffers"]

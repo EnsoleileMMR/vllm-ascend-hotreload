@@ -11,7 +11,8 @@ from ..managed.ipc import decode
 from ..managed.planner import Rejected
 from vllm_ascend_hotreload.tools.client import Client
 from .protocol import Invalid, require, result, exit_code, inputs
-from . import diagnostics, selection
+from . import diagnostics
+from ..verifier.v3 import selection
 
 
 def _flags(p, fields):

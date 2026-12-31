@@ -10,6 +10,7 @@ from weakref import ref
 
 from . import test_trial_state as storage
 from vllm_ascend_hotreload import rollback
+from vllm_ascend_hotreload.live import rollback_io
 from vllm_ascend_hotreload.live import trial_state, transaction as tx
 from vllm_ascend_hotreload.managed import tools as control
 from vllm_ascend_hotreload.tools.protocol import Invalid
@@ -165,8 +166,8 @@ class AcrossPublication(unittest.IsolatedAsyncioTestCase):
 
         status = dict(mode="LIGHT", publication_id="first", participants=[], depth=1)
         with patch.object(rollback, "status", return_value=status), \
-                patch.object(rollback.tools, "inventory", inventory), patch.object(tx, "_healthy"), \
-                patch.object(rollback.archive, "physical", return_value=[]):
+                patch.object(rollback_io.tools, "inventory", inventory), patch.object(tx, "_healthy"), \
+                patch.object(rollback_io.archive, "physical", return_value=[]):
             before = self.rpc.await_count
             self.assertTrue((await rollback.preflight(self.c))["available"])
             owner.runner.ids = owner.runner.ids.copy()

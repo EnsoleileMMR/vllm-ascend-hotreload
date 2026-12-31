@@ -1,60 +1,11 @@
 """Immutable, serving-session evidence independent of the trial LRU and receipt history."""
 
-from dataclasses import dataclass
-import hashlib
-import json
-import os
-
+from ..contracts.identity import version as version
+from ..contracts.identity import Missing as Missing, Record as Record, require as require
 from . import application, workloads
-from .model import digest, encode, VERSION
-
-
-class Missing(ValueError):
-    """A trustworthy decision cannot be derived from this archive."""
-
-
-def require(value, reason):
-    if not value:
-        raise Missing(reason)
-
-
-@dataclass(frozen=True)
-class Record:
-    data: bytes
-    checksum: str
-
-    @classmethod
-    def seal(cls, value):
-        data = encode(value)
-        return cls(data, hashlib.sha256(data).hexdigest())
-
-    def read(self):
-        require(hashlib.sha256(self.data).hexdigest() == self.checksum, "verification record checksum mismatch")
-        return json.loads(self.data)
-
-
-def deployment(c):
-    config = c.client.vllm_config
-    compilation = getattr(config, "compilation_config", None)
-    options = ("mode", "cudagraph_mode", "cudagraph_capture_sizes", "max_cudagraph_capture_size",
-               "cudagraph_num_of_warmups", "use_inductor", "use_cudagraph", "backend", "splitting_ops")
-    # Exclude mutable compilation counters, input buffers and module instances.
-    fields = {name: str(getattr(compilation, name, None)) for name in options}
-    return digest([c.instance, os.getenv("ASCEND_HOTRELOAD_SESSION"), workloads.model_key(c), fields,
-                   bool(config.cache_config.enable_prefix_caching), c.tp, c.history_policy])
-
-
-def settings_id(settings):
-    return digest([settings.get(k) for k in ("epoch", "max_num_active_reqs", "max_num_scheduled_tokens",
-                                              "long_prefill_token_threshold", "capacity")])
-
-
-def version(c):
-    from ..live.definition_history import target
-
-    return dict(instance=c.instance, revision=c.epoch, worker=c.active_digest, engine=c.engine_code.active_digest,
-                lineage=list(c.code_stack), engine_lineage=list(c.engine_code.code_stack),
-                publications=digest(c.history), rollback_target=target(c))
+from .workloads import deployment as deployment, settings_id as settings_id
+from .adapters.triton import specialization as specialization
+from .model import digest, encode as encode, VERSION
 
 
 def physical(groups):
@@ -128,7 +79,7 @@ def capture_sites(slot):
     layers = slot.get("decode_layers")
     if not layers:
         return slot["scope"]["graphs"]
-    from ..live import gdn_route
+    from ..contracts import gdn_route
     require(type(layers) is int and 0 < layers <= 8192 and slot["site"] == gdn_route.SITE
             and not slot["scope"]["graphs"], "ambiguous fused decode path")
     return [gdn_route.label(i) for i in range(layers)]
@@ -145,7 +96,7 @@ def _capture(row, slot, before, proof, *, fresh):
         return before
     require(graph.get("kind") == "full" and entries and names, "no per-object decode capture proof")
     if slot.get("decode_layers"):
-        from ..live import gdn_route
+        from ..contracts import gdn_route
         gdn_route.verify(slot["decode_layers"], slot, row)
     records = row.get("member_recordings") or {}
     joint = (row["active"] or {}).get("stats", {}).get("joint", {})
@@ -171,10 +122,6 @@ def _capture(row, slot, before, proof, *, fresh):
                 and graph["terminal_replays"].get(label) == graph["replays"][label], "unproven decoded program")
         programs[label] = dict(program=digest(program), calls={n: counts[n] for n in names})
     return dict(graph=application._graph(row), programs=programs)
-
-
-def specialization(event):
-    return digest([event["binary"], event["parameters"], event.get("grid")])
 
 
 def _direct_targets(fact, slot, execution):

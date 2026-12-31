@@ -4,6 +4,7 @@ import logging
 
 from . import definition_history, transaction as tx
 from .candidate import Slot
+from .transaction import isolate as isolate
 from .. import rollback
 from vllm_ascend_hotreload.tools.protocol import Invalid, require, result, validate
 from ..verifier import application, archive, tools
@@ -30,11 +31,6 @@ def status(c, data):
                   published=tools.content(c), resident=tools.content(c) if state == "STABLE" else None,
                   history=definition_history.snapshot(c), capabilities=["LIGHT", "single", "staged"],
                   limits={"idle_ms": 5000, "max_idle_ms": 10000, "recovery_reserve_ms": 15000})
-
-
-def isolate(c, reason):
-    c.gate.quarantine()
-    c.quarantined = str(reason)[:280] or "unconfirmed management operation"
 
 
 def _reply(c, slot, engine):

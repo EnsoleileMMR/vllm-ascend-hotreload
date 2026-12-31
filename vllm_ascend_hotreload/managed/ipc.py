@@ -1,9 +1,7 @@
 """Bounded one-request Unix RPC. Both ends live in the same private user namespace."""
 
 import asyncio
-import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -11,10 +9,10 @@ import socket
 import stat
 import struct
 
+from ..contracts.wire import MAX_IN as MAX_IN, MAX_OUT as MAX_OUT, decode as decode, encode as encode
+
 MANAGED = "ASCEND_HOTRELOAD_SESSION"
 CONTROL = "control.sock"
-MAX_IN = 24 * 1024
-MAX_OUT = 8 * 1024 * 1024
 # Only a complete, digest-bound definition inventory may use this headroom
 # between the local controller and its frontends. CLI inputs stay at MAX_IN.
 _MAX_SCOPED_IN = 128 * 1024
@@ -40,10 +38,6 @@ def directory(name: str, *, create=False) -> Path:
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", name):
         raise ValueError("invalid deployment name")
     return private(home(create=create) / name, create=create)
-
-
-def encode(obj) -> bytes:
-    return json.dumps(obj, allow_nan=False, separators=(",", ":"), sort_keys=True).encode() + b"\n"
 
 
 def request_fits(body, size):
@@ -75,23 +69,6 @@ def _envelope_fits(message, size):
     elif command not in ("plan", "apply", "trial", "rollback"):
         return False
     return request_fits(body, size)
-
-
-def decode(raw):
-    """Fail before dispatch if a JSON document has ambiguous or non-finite fields."""
-    def mapping(pairs):
-        value = dict(pairs)
-        if len(value) != len(pairs):
-            raise ValueError("duplicate JSON key")
-        return value
-
-    def number(s):
-        value = float(s)
-        if not math.isfinite(value):
-            raise ValueError("non-finite JSON value")
-        return value
-
-    return json.loads(raw, object_pairs_hook=mapping, parse_constant=number, parse_float=number)
 
 
 def _peer(writer):

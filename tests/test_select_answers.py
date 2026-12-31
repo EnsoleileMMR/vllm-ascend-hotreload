@@ -198,7 +198,7 @@ class Restoration(IsolatedAsyncioTestCase):
         count = self.client.calls["generate"]
         with patch("vllm_ascend_hotreload.atomic.samples.layout", return_value="changed"):
             self.assertEqual((await v.collect(**query))["code"], "STALE_EVIDENCE")
-        with patch("vllm_ascend_hotreload.verifier.tools.monotonic", return_value=float("inf")):
+        with patch("vllm_ascend_hotreload.verifier.reports.monotonic", return_value=float("inf")):
             self.assertEqual((await v.collect(**query))["code"], "STALE_EVIDENCE")
         self.assertTrue(self.gate.open)
         await self.stage(3)

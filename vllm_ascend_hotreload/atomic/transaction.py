@@ -1,11 +1,12 @@
 """An admission fence for structural writes, independent of inference and verifier reports."""
 import asyncio
 from time import monotonic, perf_counter_ns
-from uuid import uuid4
 
 from ..live import definition_history as history, transaction as tx, trial_state, tx_metrics
-from ..live.tool_service import isolate
-from ..managed.planner import digest
+from ..live.transaction import isolate
+from ..contracts.wire import digest
+from ..contracts.identity import Record, version
+from ..rollback import checks, point
 from . import recovery
 from .protocol import require, result
 
@@ -16,10 +17,10 @@ def confirmed(test, message):
 
 
 def graph_room(row):
-    limit = row["graph_limit"]
-    used = row["graph"]["rebuilds"]
-    confirmed(type(limit) is int and type(used) is int and min(limit, used) >= 0, "invalid graph budget")
-    return limit - used
+    try:
+        return checks.graph_room(row)
+    except point.IntegrityError as exc:
+        raise tx.Uncertain(str(exc)) from exc
 
 
 def stamp(rows):
@@ -43,29 +44,22 @@ def inspect(c, rows, *, stage="clean", target=None, advance=False):
 
 
 def guard(c):
-    runtime = c._atomic
-    saved = runtime.point
-    confirmed(bool(saved) == bool(history.target(c)), "missing or unexpected recovery point")
-    if saved:
-        entry = c.receipts.get(saved["publication_id"])
-        confirmed(saved["publication_id"] == history.target(c) and saved["version"] == c.active_digest
-                  and saved["revision"] == c.epoch and saved["spec"] == c.history[-1][1]
-                  and saved["parent_id"] == (c.code_stack[-2] if len(c.code_stack) > 1 else "base")
-                  and entry and entry[1] == 200 and entry[2]["code"] == "COMMITTED"
-                  and entry[2]["point_digest"] == digest(saved), "recovery identity changed")
+    publication = history.target(c)
+    try:
+        point.validate(c._atomic.point, publication=publication, version=c.active_digest, revision=c.epoch,
+                       lineage=c.code_stack, spec=c.history[-1][1] if publication else None,
+                       receipt=c.receipts.get(publication) if publication else None)
+    except point.IntegrityError as exc:
+        raise tx.Uncertain(str(exc)) from exc
+    if publication:
         trial_state.resident(c)
 
 
 def rollback_info(c, *, detail=False):
     guard(c)
-    point = c._atomic.point
-    ok = bool(point and c.gate.open and not c.quarantined and c._atomic.slot is None)
-    data = {key: point.get(key) if point else None for key in ("point_id", "parent_id", "publication_id")}
-    if detail and point:
-        data.update(spec=point["spec"], recapture=point["recapture"], participants=point["participants"])
-    return dict(**data, depth=int(point is not None), available=ok, history_policy="single",
-                consumed=bool(getattr(c, "rollback_consumed", False)), published=c.active_digest,
-                revision=c.epoch, gate_open=c.gate.open, isolated=bool(c.quarantined))
+    return point.describe(c._atomic.point, version=c.active_digest, revision=c.epoch, gate_open=c.gate.open,
+                          pending=c._atomic.slot is not None, isolated=c.quarantined, detail=detail,
+                          consumed=getattr(c, "rollback_consumed", False))
 
 
 async def stable(c, *, identity=False, sources=False, admit=False):
@@ -82,33 +76,14 @@ async def stable(c, *, identity=False, sources=False, admit=False):
 
 async def preflight(c, data, *, describe=True):
     info = rollback_info(c, detail=True)
-    require(info["depth"] == 1, "no direct parent", "NO_HISTORY")
-    require(info["available"], "service is busy", "TX_BUSY")
-    for key in ("point_id", "parent_id"):
-        require(data.get(key, info[key]) == info[key], "recovery point changed", "STALE_PARENT")
+    checks.check(info, data)
     rows = await stable(c, sources=describe)
-    if describe:
-        # Project the existing preflight status replies before the admission fence.
-        info.update(recovery.impact(info, rows))
-        base = info["parent_id"] == "base"
-        names = sorted(set.intersection(*(set(r.get("base_available", [])) for r in rows))) if base else []
-        info["observable"] = dict(source="base" if base else "direct", base_kernels=names,
-                                  affected_base_kernels=sorted(set(names).intersection(info["affected_objects"])),
-                                  capture_requires_arm=bool(info["recapture"]),
-                                  capture=["graph.capture", "parameters"] if info["recapture"] else [],
-                                  inference="explicit_only", guaranteed_hit=False)
-    blockers = []
-    for row in rows:
-        if info["recapture"] and graph_room(row) < 2:
-            blockers.append(f"GRAPH_BUDGET_RANK_{row['rank']}")
-        if row.get("rss_limit_kb") and row["memory"]["rss_kb"] >= row["rss_limit_kb"]:
-            blockers.append(f"RSS_LIMIT_RANK_{row['rank']}")
-    if trial_state.resident(c):
-        ranks = await tx.ranks(c, "status", {"tool_inventory": True})
-        if any(r.get("checkpoint_binding") != trial_state.resident(c) for r in ranks):
-            blockers.append("CHECKPOINT_BINDING_CHANGED")
-    info.update(available=not blockers, blockers=blockers, cost={"requests": 0})
-    return result("rollback.preflight", "RECOVERY_BLOCKED" if blockers else "PREFLIGHT", **info)
+    credential = trial_state.resident(c)
+    inventory = await tx.ranks(c, "status", {"tool_inventory": True}) if credential else ()
+    try:
+        return checks.assess(info, rows, describe=describe, credential=credential, inventory=inventory)
+    except point.IntegrityError as exc:
+        raise tx.Uncertain(str(exc)) from exc
 
 
 class Candidate:
@@ -236,8 +211,7 @@ class Candidate:
                 from ..live.resource_budget import summarize
                 tx.admit(self.out, summarize(before), self.tx_id)
             if not self.undo and c._atomic.observations and c._atomic.observations.samples:
-                from ..verifier import archive
-                self.reference_parent = digest(archive.version(c))
+                self.reference_parent = digest(version(c))
             if self.graphs:
                 reserve = 2 + (2 if not self.undo and (c._atomic.point or {}).get("recapture") else 0)
                 if any(graph_room(r) < reserve for r in before):
@@ -330,19 +304,15 @@ class Candidate:
         self.out["workers"] = rows
         await trial_state.reset(c, "rollback_final" if self.undo else "candidate_final", finish=True)
         await tx._confirm_drain(c)
-        self.new_point = None
-        if not self.undo:
-            self.new_point = dict(publication_id=self.tx_id, point_id=uuid4().hex, version=self.candidate,
-                                  spec=self.spec, revision=c.epoch+1, recapture=self.graphs,
-                                  parent_id=self.parent, plan_id=self.plan_id, participants=self.initial,
-                                  runtime=self.out["plan"])
-            if self.reference_parent and "trial_buffers" not in self.out:
-                self.new_point["reference_parent"] = self.reference_parent
-        elif c._atomic.point.get("reference_parent") and "trial_buffers" not in self.out:
-            # No references to the consumed point, source or executable history.
-            point = c._atomic.point
-            self.restored_link = dict(subject=point["reference_parent"], before=digest(point["participants"]),
-                                      publication_id=point["publication_id"], recapture=self.graphs)
+        protected = "trial_buffers" in self.out
+        if self.undo:
+            self.new_point = None
+            self.restored_link = point.consumed_link(c._atomic.point, protected=protected, recapture=self.graphs)
+        else:
+            self.new_point = point.stage(publication=self.tx_id, version=self.candidate, revision=c.epoch+1,
+                                         spec=self.spec, recapture=self.graphs, parent=self.parent,
+                                         plan_id=self.plan_id, participants=self.initial, runtime=self.out["plan"],
+                                         reference_parent=None if protected else self.reference_parent)
         return self.hold("rollback.execute" if self.undo else "commit",
                          "ROLLED_BACK" if self.undo else "COMMITTED", after)
 
@@ -457,9 +427,8 @@ class Candidate:
         if self.decided:
             c._atomic.restored_link = None
             if self.restored_link:
-                from ..verifier import archive
-                c._atomic.restored_link = archive.Record.seal(dict(self.restored_link, **ack,
-                    current=digest(archive.version(c)), after=digest(c._atomic.facts)))
+                c._atomic.restored_link = Record.seal(dict(self.restored_link, **ack,
+                    current=digest(version(c)), after=digest(c._atomic.facts)))
         c._atomic.previous = dict(tx_id=self.tx_id, state=self.receipt["code"],
                                   published=c.active_digest, resident=c.active_digest)
         c._atomic.slot = c._waiting_release = None

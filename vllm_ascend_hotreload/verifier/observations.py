@@ -2,13 +2,8 @@
 from . import archive
 from .application import _graph
 from .model import digest
-from vllm_ascend_hotreload.tools.protocol import result
-
-
-def _hit(value):
-    if type(value) is not int or value < 0:
-        return "NOT_OBSERVED"
-    return "HIT" if value else "NOT_HIT"
+from ..contracts.messages import result
+from .adapters.python import _hit as _hit
 
 
 def _kernel(proof, name, hits, reference):

@@ -1,12 +1,9 @@
-"""Management-only, single-parent recovery tools. No trigger or experiment policy."""
-from .live import definition_history
-from vllm_ascend_hotreload.tools.protocol import result, require
-from .verifier import archive, tools
-from .verifier.model import digest
+"""V2 recovery. Runtime I/O is supplied by the compatibility facade."""
+from ..contracts.messages import result, require
+from ..contracts.identity import digest, content
 
 
-def status(c, info=False):
-    state = definition_history.snapshot(c)
+def status(c, state, info):
     rid = state["rollback_target"]
     slot = getattr(c, "_candidate", None)
     point = c.snapshot_parent if getattr(c, "snapshot_parent", None) else None
@@ -32,40 +29,33 @@ def status(c, info=False):
             extra["checkpoint_bytes"] = sum(r["bytes"] for r in rows)
     return result("rollback.info" if info else "rollback.status",
                   "RECOVERY_INFO" if info else "RECOVERY_STATUS", available=available,
-                  parent_id=parent_id, publication_id=rid, published=tools.content(c),
+                  parent_id=parent_id, publication_id=rid, published=content(c),
                   pending=slot.tx_id if slot else None, depth=state.get("rollback_depth"),
                   consumed=bool(getattr(c, "rollback_consumed", False)), isolated=bool(c.quarantined),
                   history_policy=state.get("history_policy"), mutable=False, **extra)
 
 
-async def preflight(c):
+async def preflight(c, row, inventory, errors):
     """No fence, writes, probes or inference. Execute revalidates under the real transaction lock."""
-    from .live import transaction as tx
-    row = status(c, True)
     # The caller owns c.lock for this read.
     require(row["publication_id"], "no unconsumed parent", "NO_HISTORY")
     require(row["mode"] == "LIGHT" and row["depth"] == 1, "need a protected LIGHT parent", "UNSUPPORTED")
     blockers = []
     try:
-        definition_history.protect(c)
-        doc = c.light_archive.read(c)
-        require(doc is not None, "missing published evidence", "EVIDENCE_MISSING")
-        groups = await tools.inventory(c)
-        tx._healthy(c, groups["worker"])
-        credential = tx.trial_state.resident(c)
-        if any(w.get("checkpoint_binding") != credential for w in groups["worker"]):
+        workers, credential, matches = await inventory(c)
+        if any(w.get("checkpoint_binding") != credential for w in workers):
             blockers.append("CHECKPOINT_BINDING_CHANGED")
-        if digest(archive.physical(groups)) != digest(doc["facts"]):
+        if not matches:
             blockers.append("PHYSICAL_IDENTITY_CHANGED")
         if not c.gate.open or c.quarantined or getattr(c, "_candidate", None):
             blockers.append("GATE_NOT_READY")
         graph_required = any(p["rebuild"] for p in row["participants"])
-        for w in groups["worker"]:
+        for w in workers:
             if graph_required and w["graph"]["rebuilds"] + 2 > w["graph_limit"]:
                 blockers.append("GRAPH_BUDGET_RANK_" + str(w["rank"]))
             if w["rss_limit_kb"] and w["memory"]["rss_kb"] >= w["rss_limit_kb"]:
                 blockers.append("RSS_LIMIT_RANK_" + str(w["rank"]))
-    except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, tx.Refused, tx.Uncertain) as exc:
+    except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, *errors) as exc:
         blockers.append("PREFLIGHT_UNCONFIRMED: " + str(exc)[:180])
     return dict(row, action="rollback.preflight", code="PREFLIGHT" if not blockers else "RECOVERY_BLOCKED",
                 blockers=blockers, available=not blockers, complete=not blockers,
@@ -99,7 +89,7 @@ def integrity(engine):
                               or check.get("recovery") == "PASS" and check.get("clean") is True))
 
 
-async def execute(controller, path, transfer, state, data, precheck):
+async def execute(controller, path, transfer, state, data, precheck, *, release, isolate):
     """Only an explicit rollback request reaches the existing journalled inverse transaction."""
     require(precheck["code"] == "PREFLIGHT" and precheck.get("available"),
             "unavailable parent", precheck["code"])
@@ -115,15 +105,13 @@ async def execute(controller, path, transfer, state, data, precheck):
     code = outcome["code"]
     current = None
     if code in ("ROLLED_BACK", "RESTORED_AFTER_ERROR"):
-        from .managed.tools import release
         controller.uncertain = rid
         await release(controller, path, state, engine)
         controller.uncertain = None
         if code == "RESTORED_AFTER_ERROR":
             current = precheck["published"]
     if code == "RECOVERY_REQUIRED":
-        from .managed.tools import _isolate
-        fenced = await _isolate(controller, path, state)
+        fenced = await isolate(controller, path, state)
         return result("rollback.execute", code, tx_id=rid, isolated=fenced, reason=engine.get("reason"))
     detail = {}
     if data.get("detail"):

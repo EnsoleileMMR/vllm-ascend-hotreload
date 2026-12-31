@@ -109,7 +109,7 @@ def _evidence(plan, groups, *, committed=False, recovery=False):
                     or recovery and plan.get("building") and expected["rebuild"] and delta < 1):
                 raise ValueError("wrong graph layout, entries or generation")
         if expected.get("decode_layers") and (not recovery or plan.get("building")):
-            from ..live import gdn_route
+            from ..contracts import gdn_route
             gdn_route.verify(expected["decode_layers"], plan["spec"], row)
         observed.append({**who, "graph": graph, "binding": binding})
     if counts != {role: len(rows) for role, rows in groups.items()}:

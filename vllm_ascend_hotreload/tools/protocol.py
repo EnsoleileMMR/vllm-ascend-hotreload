@@ -1,8 +1,8 @@
 """Versioned, bounded management messages. No model or accelerator imports."""
-from ..managed.receipts import valid_id
-from ..managed.ipc import encode, MAX_IN
+from ..contracts.wire import encode, MAX_IN, valid_id
+from ..contracts.messages import (Invalid as Invalid, SCHEMA as SCHEMA, SUCCEEDED as SUCCEEDED,
+                                  require as require, result as result)
 
-SCHEMA = "hr.agent/2"
 CHECKS = ("binding", "execution", "kernel", "graph", "ranks", "output", "resources")
 DYNAMIC = frozenset({"execution", "kernel", "graph", "output"})
 READ = frozenset({"last", "recorded", "status", "rollback.status", "rollback.info"})
@@ -24,24 +24,7 @@ REQUIRED = {
     "resolve": {"diff_id"}, "apply": {"plan_id"}, "abort": {"tx_id"}, "commit": {"tx_id"},
     "baseline": {"plan_id", "inputs"}, "recorded": {"evidence_id"},
 }
-SUCCEEDED = {
-    "OBSERVED", "LAST_REPORT", "NO_REPORT", "RECORDED", "BASELINE_RECORDED", "BASELINE_REUSED",
-    "NO_CHANGE", "DIFF_READY",
-    "PLANNED", "CANDIDATE_INSTALLED", "COMMITTED", "ABORTED", "ROLLED_BACK", "RECOVERY_STATUS",
-    "RECOVERY_INFO", "PREFLIGHT", "STATUS", "RECEIPT",
-}
 UNSAFE = {"QUARANTINED", "RECOVERY_REQUIRED", "COMMIT_UNKNOWN", "CLEANUP_UNCONFIRMED", "UNAVAILABLE"}
-
-
-class Invalid(ValueError):
-    def __init__(self, reason, code="INVALID_INPUT"):
-        self.code = code
-        super().__init__(reason)
-
-
-def require(test, reason, code="INVALID_INPUT"):
-    if not test:
-        raise Invalid(reason, code)
 
 
 def validate(op, data, *, envelope=True):
@@ -106,16 +89,6 @@ def validate_inputs(value):
                 and type(w["prompts"]) is list and w["prompts"]
                 and all(type(row) is list and row and all(type(i) is int and i >= 0 for i in row)
                         for row in w["prompts"]), "invalid LIGHT batch")
-
-
-def result(op, code, **values):
-    doc = dict(schema=SCHEMA, action=op, code=code, session=None, instance=None, request_id=None,
-               tx_id=None, plan_id=None, revision=None, published=None, resident=None, tested=None,
-               objects=[], observations=[], missing=[], errors=[], cleanup=None, complete=code in SUCCEEDED)
-    doc.update(values)
-    if code not in SUCCEEDED and not doc["errors"]:
-        doc["errors"] = [dict(stage=op, code=code, reason=doc.get("reason", code))]
-    return doc
 
 
 def exit_code(row):

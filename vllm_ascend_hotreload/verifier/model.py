@@ -2,21 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import hashlib
 import json
 import math
 from typing import Any
 
+from ..contracts.identity import digest as digest, encode as encode
+
 VERSION = "ascend.verify/1"
 PASS, FAIL, INCONCLUSIVE = "PASS", "FAIL", "INCONCLUSIVE"
-
-
-def encode(value):
-    return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
-
-
-def digest(value):
-    return hashlib.sha256(encode(value)).hexdigest()
 
 
 def verdict(states):

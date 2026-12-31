@@ -141,7 +141,7 @@ class Verifier(Client):
         if checks is not None:
             options["checks"] = list(checks)
         if self.protocol == 3:
-            from ..atomic.selection import pack
+            from ..verifier.v3.selection import pack
             op, options = pack(op, options)
         elif checks is None or any(options.get(k) is not None for k in (
                 "binding", "execution", "parameters", "graph", "output", "performance",

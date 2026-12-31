@@ -10,7 +10,7 @@ import time
 from . import transaction as tx, tx_metrics, trial_state
 from vllm_ascend_hotreload.tools.protocol import Invalid, require, result
 from ..verifier import application, archive, baseline, light, tools
-from ..verifier.model import digest
+from ..contracts.identity import digest
 
 
 class Slot:

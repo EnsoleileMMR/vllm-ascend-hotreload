@@ -1,11 +1,12 @@
 """Bounded, deterministic LIGHT requests. Offline hits guide selection only."""
 from dataclasses import asdict, dataclass
-from functools import lru_cache
 from itertools import combinations
 import json
 import os
 from pathlib import Path
 
+from ..contracts import deployment as environment
+from ..contracts.deployment import _versions
 from .model import digest
 
 
@@ -33,32 +34,33 @@ class Wave:
         return self
 
 
-@lru_cache(maxsize=1)
-def _versions():
-    # Inventory is confined to the first management operation. Importing an
-    # accelerator stack here would also change lazy registration and JIT state.
-    from importlib import metadata
-
-    versions = {}
-    for name in ("vllm", "vllm-ascend", "torch", "torch-npu", "triton", "triton-ascend"):
-        try:
-            versions[name] = metadata.version(name)
-        except metadata.PackageNotFoundError:
-            versions[name] = None
-    return versions
-
-
 def model_key(c):
+    return environment.model_key(c, _versions)
+
+
+def sample(waves, answers):
+    ids = tuple(tuple(item[0] for item in row) if wave.scores else row
+                for wave, row in zip(waves, answers))
+    ranks = [tuple(item[1] for item in row) if wave.scores else None
+             for wave, row in zip(waves, answers)]
+    return {"tokens": digest(ids), "output": digest(answers), "ids": ids,
+            "waves": [w.key for w in waves], "selected_ranks": ranks}
+
+
+def deployment(c):
     config = c.client.vllm_config
-    model = config.model_config
-    fields = ("model", "tokenizer", "revision", "tokenizer_revision", "dtype", "quantization", "max_model_len",
-              "seed", "tokenizer_mode", "runner_type", "code_revision", "enforce_eager")
-    return digest({"model": [str(getattr(model, name, None)) for name in fields],
-                   "tp": c.tp, "dp": getattr(getattr(c, "group", None), "dp", 1),
-                   "runtime": _versions(),
-                   "hf": str(getattr(getattr(model, "hf_config", None), "_commit_hash", None)),
-                   "backend": [os.getenv(k) for k in ("VLLM_USE_V2_MODEL_RUNNER", "VLLM_ATTENTION_BACKEND")],
-                   "stack": os.getenv("ASCEND_HOTRELOAD_LIGHT_PROFILE", "")})
+    compilation = getattr(config, "compilation_config", None)
+    options = ("mode", "cudagraph_mode", "cudagraph_capture_sizes", "max_cudagraph_capture_size",
+               "cudagraph_num_of_warmups", "use_inductor", "use_cudagraph", "backend", "splitting_ops")
+    # Exclude mutable compilation counters, input buffers and module instances.
+    fields = {name: str(getattr(compilation, name, None)) for name in options}
+    return digest([c.instance, os.getenv("ASCEND_HOTRELOAD_SESSION"), model_key(c), fields,
+                   bool(config.cache_config.enable_prefix_caching), c.tp, c.history_policy])
+
+
+def settings_id(settings):
+    return digest([settings.get(k) for k in ("epoch", "max_num_active_reqs", "max_num_scheduled_tokens",
+                                              "long_prefill_token_threshold", "capacity")])
 
 
 def index(c):

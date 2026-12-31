@@ -47,7 +47,7 @@ def safe_name(path):
 
 
 def runtime(c, graph):
-    from ..verifier.workloads import model_key, _versions
+    from ..contracts.deployment import model_key, _versions
     config = c.client.vllm_config
     model = config.model_config
     compilation = getattr(config, "compilation_config", None)

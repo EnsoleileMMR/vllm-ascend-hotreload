@@ -20,3 +20,9 @@ def execution(target, record):
     elif record["delta"] <= 0:
         return FAIL, "NOT_HIT"
     return PASS, "EXECUTED"
+
+
+def _hit(value):
+    if type(value) is not int or value < 0:
+        return "NOT_OBSERVED"
+    return "HIT" if value else "NOT_HIT"
