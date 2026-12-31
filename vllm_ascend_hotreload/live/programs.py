@@ -433,6 +433,23 @@ class Registry:
             revision.graph = None
         self.pinned = owners
 
+    def retire_anchor(self, removed, parent, child):
+        """Retire the unreachable undo generation, after the all-rank barrier."""
+        if (not getattr(removed, "anchored", False) or not getattr(parent, "anchored", False)
+                or not child.covers(parent) or not child._owned()):
+            raise RuntimeError("unverified ancestor retirement")
+        for revision in _owners([removed]) - _owners([parent, child]):
+            if revision in self.pinned:
+                raise RuntimeError("ancestor program still owned by a graph")
+            # A retained module or alias can share a JIT object even if the
+            # revision records differ. Never expire a live launcher in place.
+            hidden = {id(k) for k, _ in revision.kernels}
+            for patch in (parent, child):
+                if patch.joint and any(id(obj) in hidden or id(value) in hidden
+                                       for obj, _, value in patch.joint.guards.values()):
+                    raise RuntimeError("shared launcher still owned by a retained binding")
+            self._discard(revision)
+
     def retire(self, removed, live):
         owners = _owners([removed]) - _owners(live)
         if removed is not None and not owners:

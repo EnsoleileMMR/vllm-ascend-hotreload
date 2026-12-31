@@ -102,7 +102,14 @@ class Management(unittest.IsolatedAsyncioTestCase):
     async def query(self, action, **kwargs):
         return await call(self.path, {"action": action, **kwargs})
 
+    def proven_evaluation(self):
+        # This IPC double has no Workers. Supply the same proof boundary as
+        # the publication tests, without accepting a bare reply in production.
+        self.enterContext(patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full"))
+        self.enterContext(patch("vllm_ascend_hotreload.verifier.session.publication", return_value=True))
+
     def evaluation(self, keep=False):
+        self.proven_evaluation()
         return dict(action="evaluate", expected_revision=0, session=self.root.name, request_id="bench",
                     keep_on_success=keep, command_digest="1" * 64, spec=SPEC)
 
@@ -157,6 +164,7 @@ class Management(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("rollback", self.calls)
 
     async def test_cli_command_sees_active_revision(self):
+        self.proven_evaluation()
         import sys
         from vllm_ascend_hotreload.managed import quick
         args = quick.parse(["try", "--spec", "-", "--target", "dev", "--", sys.executable, "-c",
@@ -245,7 +253,10 @@ class Management(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.query("plan", desired=desired))["code"], "INVALID_NATIVE_ARTIFACT")
         self.assertNotIn("plan", self.calls)
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full")
     async def test_jit_trial_cannot_publish_after_a_second_edit(self):
+        # This test isolates the immutable source plan from Worker execution.
+        self.enterContext(patch("vllm_ascend_hotreload.verifier.session.publication", return_value=True))
         from tests.test_restart_equivalence import git
         from tests.test_workspace_triton import BASE
         from vllm_ascend_hotreload.managed.source import Workspace
@@ -276,7 +287,24 @@ class Management(unittest.IsolatedAsyncioTestCase):
         applied = await self.query("apply", trial_id="jit1", request_id="jit-matched")
         self.assertEqual(applied["code"], "COMMITTED", str(applied)[:450])
 
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="light")
+    async def test_light_refuses_an_ack_only_endpoint(self):
+        trial = await self.query("trial", spec=SPEC, request_id="empty")
+        self.assertEqual(trial["code"], "RECOVERY_REQUIRED")
+        self.assertNotIn("baseline_restored", trial)
+        self.assertEqual((await self.query("status"))["code"], "RECOVERY_REQUIRED")
+
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full")
+    async def test_full_refuses_an_ack_only_endpoint(self):
+        trial = await self.query("trial", spec=SPEC, request_id="empty")
+        self.assertEqual(trial["code"], "RECOVERY_REQUIRED")
+        self.assertNotIn("baseline_restored", trial)
+        self.assertEqual((await self.query("status"))["code"], "RECOVERY_REQUIRED")
+
+    # The protocol-only fake above intentionally has no execution window.
+    @patch.dict(os.environ, ASCEND_HOTRELOAD_VERIFICATION="full")
     async def test_plan_trial_apply_rollback(self):
+        self.enterContext(patch("vllm_ascend_hotreload.verifier.session.publication", return_value=True))
         plan = await self.query("plan", spec=SPEC)
         self.assertEqual(plan["modify"], ["worker:0", "worker:1"])
         trial = await self.query("trial", plan_id=plan["plan_id"], request_id="one")

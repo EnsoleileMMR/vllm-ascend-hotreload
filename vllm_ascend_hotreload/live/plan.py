@@ -15,17 +15,24 @@ class Plan:
     recapture: bool
     targets: tuple[str, ...] = ()
     capture_targets: tuple[str, ...] = ()
+    decode_layers: int = 0
     capture_owners: tuple[str, ...] = ()
     probe_rows: tuple[int, ...] = ()
     custom_logprobs: bool = False
     sampling_penalties: bool = False
+    conditional_dispatch: bool = False
 
-    def definitions(self, targets, live, bundle=None, *, engine=False, thresholds=()):
+    def definitions(self, targets, live, bundle=None, *, engine=False, thresholds=(), effects=()):
         """Compose one ordered revision across Python, JIT, native and graph resources."""
         if engine and (bundle or self.recapture):
             raise ValueError("scheduler cannot own device resources")
         levels = list(self.levels)
         links = []
+        if effects:
+            if any(path.startswith("engine.") or kind in ("container", "unresolved") for path, kind, _ in effects):
+                links.append("unsupported_trial_state")
+            else:
+                links.append("check_trial_state")
         if bundle:
             levels = ["L0"]
             if any(m["views"] for m in bundle.get("private_methods", {}).values()):
@@ -58,7 +65,12 @@ class Plan:
             probes = sampling_probes(live[k] for k in targets if k in live)
             if probes:
                 rows.add(3)
-        return replace(self, actions=tuple(actions), levels=tuple(levels), targets=targets, capture_targets=captured,
+        # The dev linker can describe a workspace that only some routes
+        # touch, or a shape-dependent tile cap rather than a fixed constexpr.
+        conditional = bool(bundle and (bundle.get("owned_state") or any(
+            isinstance(value, dict) for site in bundle.get("parameters", {}).values()
+            for value in site.values())))
+        return replace(self, conditional_dispatch=conditional, actions=tuple(actions), levels=tuple(levels), targets=targets, capture_targets=captured,
                        probe_rows=tuple(sorted(n for n in rows if n > 0)[:8]),
                        **{key: key in probes for key in SAMPLING_PROBES})
 
@@ -67,10 +79,14 @@ class Plan:
         for key in SAMPLING_PROBES:
             if not result[key]:
                 result.pop(key)
+        if not self.conditional_dispatch:
+            result.pop("conditional_dispatch")
         if self.probe_rows:
             result["probe_rows"] = list(self.probe_rows)
         else:
             result.pop("probe_rows")
+        if not self.decode_layers:
+            result.pop("decode_layers")
         if self.capture_owners:
             result["capture_owners"] = list(self.capture_owners)
         else:

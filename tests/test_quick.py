@@ -42,6 +42,18 @@ class Quick(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     quick.parse(args.split())
 
+    def test_phase_coverage_is_an_explicit_workload_trial_option(self):
+        request = AsyncMock(side_effect=[dict(session="s", workspace="here", auto_resolve=True),
+                                         dict(code="TRIAL_RESTORED")])
+        with patch.object(quick, "read_spec", return_value=dict(prompts=[[1]], max_tokens=1)):
+            self.run_cli("try --target t --coverage phases --workload batch.json", request)
+        self.assertEqual(request.await_args.kwargs["coverage"], "phases")
+        with redirect_stderr(StringIO()):
+            for args in ("try --coverage phases", "reload --coverage phases --workload w",
+                         "try --coverage invalid --workload w"):
+                with self.assertRaises(SystemExit):
+                    quick.parse(args.split())
+
     def test_launch_passes_native_argv_unmodified(self):
         native = ["vllm", "serve", "/model with spaces", "--data-parallel-size", "2",
                   "--some-future-option", "yes", "--"]
@@ -120,7 +132,7 @@ class Quick(unittest.TestCase):
         request = AsyncMock(side_effect=[status, done])
         reply = self.run_cli("try --target dev --request-id test --expected-revision 4", request)
         request.assert_awaited_with("dev", "trial", session="s", request_id="test", on_busy="refuse",
-                                    restart_equivalent=True, worktree="/real/edit", expected_revision=4, benchmark=3)
+                                    restart_equivalent=True, worktree="/real/edit", expected_revision=4, benchmark=0)
         self.assertEqual(reply["changed"], ["vllm.layer.Helper.method"])
         self.assertEqual(reply["validation"], "unchanged_baseline")
         self.assertEqual(reply["levels"], ["L0"])
@@ -152,6 +164,15 @@ class Quick(unittest.TestCase):
         self.assertNotIn("processes", reply["blockers"][0])
         self.assertTrue(request.await_args.kwargs["auto_resolve"])
         self.assertNotIn("restart_equivalent", request.await_args.kwargs)
+
+    def test_uncertain_commit_cannot_display_a_passing_release(self):
+        original = {"status":"PASS", "clean":True, "active_version":"v2", "recovery":"PASS"}
+        reply = quick.compact({"code":"RECOVERY_REQUIRED", "evidence":{"verification":original}})
+        self.assertEqual(reply["verification"]["status"], "INCONCLUSIVE")
+        self.assertEqual(reply["verification"]["recovery"], "INCONCLUSIVE")
+        self.assertIsNone(reply["verification"]["active_version"])
+        self.assertFalse(reply["verification"]["clean"])
+        self.assertEqual(original["status"], "PASS")
 
     def test_aborted_schedule_is_separate_from_unknown_recovery(self):
         difference = {"code": "TOKENS_CHANGED", "compared_requests": 8, "changed_token_sequences": 1}

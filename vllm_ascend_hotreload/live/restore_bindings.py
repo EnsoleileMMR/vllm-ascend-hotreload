@@ -65,41 +65,47 @@ def _python_body(joint, fn):
     return body, changed
 
 
-def _pin(joint, owner, field):
+def _pin(joint, owner, field, *, inverse=False):
     # Slots independently protect all attributes actually written.
     slot, value = (id(owner), field), read(owner, field)
     if slot not in joint.slots.entries:
+        # A declaration may also be a live dependency. Only pins owned
+        # exclusively by an inverse write may expire with its undo log.
+        if inverse and slot not in joint.startup_guards:
+            joint.undo_guards.add(slot)
+        elif not inverse:
+            joint.undo_guards.discard(slot)
         joint.startup_guards[slot] = owner, field, value
     return value
 
 
-def _remember_body(joint, fn):
+def _remember_body(joint, fn, *, inverse=False):
     if type(fn) in (MethodType, staticmethod, classmethod):
         fn = fn.__func__
     if type(fn) is FunctionType:
         for attr in ("__code__", "__defaults__", "__kwdefaults__"):
-            _pin(joint, fn, attr)
+            _pin(joint, fn, attr, inverse=inverse)
 
 
-def remember(joint, value, kind):
+def remember(joint, value, kind, *, inverse=False):
     """Protect hidden targets from their first withdrawal through later reuse."""
     fn = value
     if kind == "triton":
         for _ in range(5):
             # Read stored values only. A bound method is freshly allocated on
             # each lookup, and an inherited launcher can be shadowed later.
-            _remember_body(joint, _pin(joint, fn, "run"))
+            _remember_body(joint, _pin(joint, fn, "run", inverse=inverse), inverse=inverse)
             for owner in type.__getattribute__(type(fn), "__mro__"):
-                run = _pin(joint, owner, "run")
+                run = _pin(joint, owner, "run", inverse=inverse)
                 if run is not _MISSING:
-                    _remember_body(joint, run)
+                    _remember_body(joint, run, inverse=inverse)
                     break
-            fn = _pin(joint, fn, "fn")
+            fn = _pin(joint, fn, "fn", inverse=inverse)
             if type(fn) is FunctionType:
                 break
         else:
             raise ValueError("startup JIT wrapper changed")
-    _remember_body(joint, fn)
+    _remember_body(joint, fn, inverse=inverse)
 
 
 def stage(joint, scopes, link):

@@ -2,8 +2,10 @@
 
 import asyncio
 from collections import OrderedDict, deque
+import os
 import re
 
+from ..live import tx_metrics
 from .ipc import MAX_OUT, call, encode, private, request_fits
 from .frontends import FrontendGroup
 from .desired import SettingsBlocked, diff, native_manifest, view
@@ -18,13 +20,14 @@ _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
     "plan": _PLAN,
-    "trial": _PLAN | _WRITE | {"plan_id", "benchmark", "graph_scope", "compare_only"},
+    "trial": _PLAN | _WRITE | {"plan_id", "benchmark", "coverage", "graph_scope", "compare_only"},
     "evaluate": _PLAN | _WRITE | {"keep_on_success", "command_digest"},
     "apply": _PLAN | _WRITE | {"plan_id", "trial_id", "require_gain"},
     "rollback": _VERSION | _WRITE | {"to"},
     "limits-reference": _WRITE | {"prior"},
     "restart-reference": _WRITE,
-    "boot-check": set(),
+    "boot-check": set(), "verification-state": set(), "verification-explore": {"wave", "sites"},
+    "verification-weights": set(), "verify-active": {"detail"}, "verify-last": {"detail"},
 }
 
 
@@ -33,6 +36,8 @@ def _validate(msg):
     if not isinstance(action, str) or action not in _ALLOWED:
         return "INVALID_ACTION"
     if msg.keys() - {"action"} - _ALLOWED[action] or ("site" in msg and "worktree" not in msg):
+        return "INVALID_FIELDS"
+    if "detail" in msg and type(msg["detail"]) is not bool:
         return "INVALID_FIELDS"
     if "compare_only" in msg and (msg["compare_only"] is not True or msg.get("auto_resolve") is not True
                                   or msg.get("benchmark", 0) != 0 or msg.keys() & {"logprob_ref", "workload"}):
@@ -83,6 +88,7 @@ class Controller:
         self.lock = asyncio.Lock()
         self.uncertain = None
         self.workspace = workspace
+        self.fixtures_only = os.getenv("ASCEND_HOTRELOAD_FULL_FIXTURES") == "1"
         self.restart = restart or {}
         self.companion = None
         if pd_peer:
@@ -103,12 +109,19 @@ class Controller:
             return await path.read(action, body)
         return await call(path, {"action": action, "instance": state["instance"], "body": body}, timeout=1500)
 
+    @tx_metrics.controller
     async def handle(self, msg, *, decision=None):
         if msg.get("action") == "evaluate" and (
                 decision is None or "session" not in msg or type(msg.get("expected_revision")) is not int
                 or type(msg.get("keep_on_success")) is not bool
                 or not re.fullmatch("[a-f0-9]{64}", str(msg.get("command_digest")))):
             return {"code": "INVALID_FIELDS"}
+        if isinstance(msg.get("action"), str) and msg["action"].startswith("v3."):
+            from ..atomic.control import handle
+            return await handle(self, msg)
+        if isinstance(msg.get("action"), str) and msg["action"].startswith("v2."):
+            from vllm_ascend_hotreload.managed.tools import handle
+            return await handle(self, msg)
         if "session" in msg:
             if msg["session"] != self.folder.name:
                 return {"code": "STALE_SESSION", "reason": "deployment was relaunched, check status and re-plan"}
@@ -145,6 +158,10 @@ class Controller:
                 return {**receipt, "replayed": True}
             if action == "receipt":
                 return {"code": "UNKNOWN_REQUEST"}
+        if action == "verify-last":
+            # Read the last immutable record even while a write owns the gate
+            # or after quarantine. This never touches the worker collective.
+            return await self._verify(msg, await self.discover())
         reserved = self.companion and self.companion.active
         if action == "status":
             registry = await self.discover()
@@ -171,6 +188,7 @@ class Controller:
                     **({"evaluation": self.evaluating} if getattr(self, "evaluating", None) else {}),
                     "policy": getattr(self, "policy", "strict"),
                     **({"native_pid": self.native_pid} if getattr(self, "policy", "strict") == "agent" else {}),
+                    "fixtures_only": self.fixtures_only,
                     **({"workspace": str(self.workspace.root), "auto_resolve": True}
                        if getattr(self, "workspace", None) else {}),
                     **({"restart": {k: v for k, v in self.restart.items() if not k.startswith("_")}}
@@ -185,11 +203,25 @@ class Controller:
         if self.lock.locked():
             return {"code": "BUSY"}
         async with self.lock:
+            if action == "verify-active":
+                return await self._verify(msg, await self.discover())
             try:
                 if action == "evaluate":
                     from .evaluation import run
                     return await run(self, msg, decision)
-                result = await self._dispatch(msg)
+                from .definition_plan import Delivery
+                transfer = Delivery(getattr(self, "workspace", None))
+                try:
+                    result = await self._dispatch(msg, transfer)
+                finally:
+                    if not self.uncertain and transfer.path is not None:
+                        try:
+                            transfer.close()
+                        except (OSError, ValueError):
+                            # A durable commit must remain queryable. Never
+                            # replace its outcome or touch a different file.
+                            import logging
+                            logging.getLogger(__name__).exception("Local signed transfer retained")
                 if action in WRITES and result.get("code") == "NOOP":
                     # Never let retrying a no-op after another publication turn
                     # that old request into a write against a different state.
@@ -210,7 +242,23 @@ class Controller:
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 return {"code": "RECOVERY_REQUIRED" if self.uncertain else "UNAVAILABLE", "request_id": rid}
 
-    async def _dispatch(self, msg, *, publication_id=None):
+    async def _verify(self, msg, members):
+        if len(members) != 1 or members[0][1].get("code") == "API_ONLY":
+            return {"code": "UNSUPPORTED" if members else "STARTING",
+                    "reason": "active LIGHT requires a single managed API"}
+        path, state = members[0]
+        if not state.get("instance"):
+            return {"code": "UNAVAILABLE"}
+        action = msg["action"]
+        if action == "verify-active" and state["code"] != "READY":
+            return {"code": state["code"], "reason": "service is not ready for a verification window"}
+        try:
+            reply = await self.request(path, state, action, {"detail": msg.get("detail", False)})
+            return {**reply, "session": self.folder.name}
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            return {"code": "UNAVAILABLE", "reason": "no verification acknowledgement"}
+
+    async def _dispatch(self, msg, transfer=None, *, publication_id=None, staged=None, defer_rollback=False):
         action = msg["action"]
         diagnostics = {}
         members = await self.discover()
@@ -234,6 +282,16 @@ class Controller:
             path, state = members[0]
         if state["code"] != "READY":
             return state
+        if state.get("history_policy") != "single":
+            transfer = None
+        if self.fixtures_only and action == "apply":
+            raise Rejected("FIXTURE_ONLY", "this deployment only accepts reversible trials")
+        if action == "verification-explore" and not self.fixtures_only:
+            raise Rejected("FIXTURE_ONLY", "discovery requires a dedicated FULL service")
+        if action in ("verification-state", "verification-explore", "verification-weights"):
+            if isinstance(path, FrontendGroup):
+                return {"code": "UNSUPPORTED", "reason": "this FULL audit requires a single managed API"}
+            return await self.request(path, state, action, {k: v for k, v in msg.items() if k != "action"})
         if action == "boot-check":
             from .boot import report
             if self.restart.get("mode") != "cold_boot":
@@ -262,6 +320,7 @@ class Controller:
             raise Rejected("INVALID_BENCHMARK", "use between 3 and 15 samples per trial phase")
         plan = None
         source = None
+        frozen, parent = None, {}
         policy = getattr(self, "restart", {})
         approved = policy.get("mode") in ("approved_cold_target", "cold_directory")
         ref = msg.get("logprob_ref")
@@ -324,6 +383,23 @@ class Controller:
             async def lookup(identity):
                 return await self.request(path, state, "source_targets", identity)
 
+            def running_source():
+                # A consumed rollback leaves a running, resolvable parent. Its old
+                # receipt describes a longer historical path than the live one.
+                active = state.get("active_definition") or state.get("rollback_target")
+                if not active:
+                    return None
+                record = self.records.get(active)
+                if not record or record["result"].get("code") != "COMMITTED":
+                    raise Rejected("UNKNOWN_REVISION", "missing active publication")
+                current = record["result"]["plan"]
+                if state.get("active_definition"):
+                    lineage = state["active_lineage"]
+                    if not 1 <= len(lineage) <= 2 or lineage[-1] != current["spec"]["variant"]:
+                        raise Rejected("UNKNOWN_REVISION", "inconsistent active lineage")
+                    current = {**current, "_live_lineage": lineage}
+                return current
+
             if "desired" in msg:
                 desired, source = native_manifest(msg["desired"])
                 spec = diff(desired, state)
@@ -340,13 +416,16 @@ class Controller:
                 if approved or msg.get("restart_equivalent") or msg.get("auto_resolve"):
                     from .definition_plan import resolve
                     options["grouped"] = True
+                    options["delivery"] = transfer
+                    if msg.get("coverage") == "diff" and self.workspace is not None:
+                        from .restart import freeze
+                        frozen = await asyncio.to_thread(freeze, self.workspace, msg["worktree"],
+                                                         complete=bool(msg.get("auto_resolve")))
+                        options["frozen"] = frozen
                     if approved:
                         options["approval"] = policy
-                    if state.get("rollback_target"):
-                        record = self.records.get(state["rollback_target"])
-                        if not record or record["result"].get("code") != "COMMITTED":
-                            raise Rejected("UNKNOWN_REVISION", "missing active publication")
-                        options["current"] = record["result"]["plan"]
+                    if state.get("active_definition") or state.get("rollback_target"):
+                        options["current"] = running_source()
                 else:
                     from .source_plan import resolve
 
@@ -392,9 +471,10 @@ class Controller:
                 if not whole_jit and (not source or source.get("scope") != "complete_worktree"):
                     raise Rejected("INVALID_SCOPE", "use a complete --restart-equivalent worktree")
                 if state.get("publications") or state.get("rollback_target"):
-                    prior = self.records.get(state["rollback_target"]) if state.get("rollback_target") else None
-                    parent = prior["result"].get("plan", {}) if prior else {}
-                    if (not source.get("parent_lineage") or source["parent_lineage"][-1] !=
+                    parent = running_source() or {}
+                    if (not source.get("parent_lineage")
+                            or "_live_lineage" in parent and source["parent_lineage"] != parent["_live_lineage"]
+                            or source["parent_lineage"][-1] !=
                             parent.get("spec", {}).get("variant")):
                         raise Rejected("ACTIVE_REVISION", "restore the launch baseline before replacing the whole tree")
                 elif source.get("parent_lineage"):
@@ -413,7 +493,8 @@ class Controller:
                             refresh["joint"] = True
                         active = parent if source.get("parent_lineage") else None
                         check = await resolve(self.workspace, refresh, state["revision"], lookup, grouped=True,
-                                              approval=policy if approved else None, current=active, frozen=frozen)
+                                              approval=policy if approved else None, current=active, frozen=frozen,
+                                              delivery=transfer)
                         if check.get("spec") != spec or digest(check.get("source")) != digest(source):
                             raise Rejected("STALE_PLAN", "runtime bindings changed after discovery")
                 if approved:
@@ -470,6 +551,13 @@ class Controller:
             body["compare_only"] = True
         if "graph_scope" in msg:
             body["graph_scope"] = msg["graph_scope"]
+        if "coverage" in msg:
+            from ..live.coverage import MODES, eligible
+            if action != "trial" or msg["coverage"] not in MODES or workload is None:
+                raise Rejected("INVALID_COVERAGE", "coverage requires a trial with a workload")
+            if not eligible(plan.as_dict()["runtime"]) or (source or {}).get("strategy") != "swap_definition":
+                raise Rejected("UNSUPPORTED", "coverage requires an L0 Python definition trial")
+            body["coverage"] = msg["coverage"]
         if benchmark:
             body["benchmark"] = benchmark
         if ref is not None:
@@ -484,6 +572,30 @@ class Controller:
         verify = None
         if action in ("trial", "apply", "rollback"):
             publication = published if action == "rollback" else plan.as_dict()
+            contract = publication.get("verification") or {}
+            if contract.get("mode") == "LIGHT":
+                from ..verifier.application import confirm as light_confirm, reverses
+
+                def verify(engine):
+                    if not light_confirm(engine, trial=action == "trial", contract=contract):
+                        return False
+                    proof = engine["verification"]["plan"]
+                    return (proof["spec"] == publication["spec"] and proof["undo"] == (action == "rollback")
+                            and (action != "rollback" or reverses(engine, prior["result"]["evidence"])))
+
+                if isinstance(path, FrontendGroup):
+                    path.verify_publication = verify
+            elif (contract.get("mode") == "FULL" and not paired
+                  and not publication["spec"]["site"].startswith(("api.", "engine.", "scheduler."))
+                  and publication["runtime"].get("scope") != "frontend_group"):
+                from ..verifier.session import publication as full_publication
+                previous = prior["result"]["evidence"] if action == "rollback" else None
+
+                def verify(engine):
+                    return full_publication(engine, publication, action, previous)
+
+                if isinstance(path, FrontendGroup):
+                    path.verify_publication = verify
             if (publication.get("source") or {}).get("scope") == "complete_worktree":
                 from .restart_reference import verified
                 previous = prior["result"]["evidence"] if action == "rollback" else None
@@ -493,6 +605,12 @@ class Controller:
 
                 if isinstance(path, FrontendGroup):
                     path.verify_publication = verify
+                    path.verify_pending = lambda result: verified(result, publication, action, previous, pending=True)
+        if staged is not None:
+            if action != "apply" or isinstance(path, FrontendGroup) or not verify:
+                raise Rejected("UNSUPPORTED", "candidate requires a single verified API")
+            self.transactions_started += 1
+            return await self.request(path, state, "v2.install", dict(staged, body=body))
         intent = {"code": "IN_PROGRESS", "request_id": rid, "base_revision": expected}
         self.records.save(rid, fingerprint, intent)
         self.transactions_started += 1
@@ -508,7 +626,8 @@ class Controller:
                     await self.companion.isolate(path)
                 raise
         else:
-            reply = await self.request(path, state, action, body)
+            route = "v2.reverse" if defer_rollback and action == "rollback" else action
+            reply = await self.request(path, state, route, body)
         code = reply["code"]
         want = {"trial": "TRIAL_RESTORED", "apply": "COMMITTED", "rollback": "ROLLED_BACK",
                 "limits-reference": "REFERENCE", "restart-reference": "REFERENCE"}[action]
@@ -550,8 +669,19 @@ class Controller:
             code = "RECOVERY_REQUIRED"
         if code not in (want, "BUSY", "REJECTED", "STALE_INSTANCE"):
             code = "RECOVERY_REQUIRED"
+        if defer_rollback and action == "rollback" and code == "REJECTED":
+            from ..verifier.application import recovered_decision
+            code = ("RESTORED_AFTER_ERROR" if recovered_decision(
+                reply, rid, state["instance"], expected, undo=True) else "RECOVERY_REQUIRED")
         if code == "RECOVERY_REQUIRED" and paired:
             await self.companion.isolate(path)
+        if "coverage" in body:
+            from ..live.coverage import checked
+            engine = reply.get("engine", reply)
+            engine["phase_coverage"] = checked(engine, plan.as_dict())
+            if body["coverage"] == "diff":
+                from ..live.diff_coverage import locate
+                engine["diff_coverage"] = await asyncio.to_thread(locate, engine, source, frozen, parent.get("source"))
         result = {"code": code, "request_id": rid, "base_revision": expected,
                   "revision": reply.get("epoch"), "evidence": reply, **diagnostics}
         if "decision" in intent:

@@ -11,7 +11,8 @@ from vllm_ascend_hotreload.live.graph import Graphs
 
 
 class Program:
-    pass
+    def replay(self):
+        return None
 
 
 class FailedPlan(unittest.TestCase):

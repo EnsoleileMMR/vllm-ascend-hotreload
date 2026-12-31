@@ -310,7 +310,7 @@ def _checkpoint_ok(engine, action):
     return True
 
 
-def verified(engine, plan, action, prior=None, *, compare_only=False):
+def verified(engine, plan, action, prior=None, *, compare_only=False, pending=False):
     """A success code alone cannot certify restored or uninstrumented execution."""
     from ..live.family import evidence_groups, local_targets, matches_owner, source_owner
     source, spec = plan["source"], plan["spec"]
@@ -593,6 +593,46 @@ def verified(engine, plan, action, prior=None, *, compare_only=False):
                 return False
         if owner != source_owner(spec) or plan["runtime"].get("owner", "worker") != owner:
             return False
+        if pending and (action != "apply" or engine.get("code") != "VERIFIED_PENDING"):
+            return False
+        if not pending and source.get("history_policy") == "single" and action != "trial":
+            from ..live.definition_history import check_retirement
+            roles = [k[:-1] for k in evidence_groups(plan)]
+            publication = prior.get("engine", prior) if action == "rollback" else engine
+            try:
+                check_retirement(publication, [*parents, spec["variant"]], roles)
+            except RuntimeError:
+                return False
+            if action == "rollback":
+                parents = parents[-1:]
+        contract = plan.get("verification")
+        if contract and contract.get("mode") == "LIGHT":
+            from ..verifier.application import confirm, reverses
+            if (not confirm(engine, trial=action == "trial", contract=contract)
+                    or action == "rollback" and not reverses(engine, prior)):
+                return False
+            applied = engine["verification"]["plan"]
+            if (applied["spec"] != spec or applied["undo"] != (action == "rollback")
+                    or engine["validation"]["snapshot"] != source["snapshot"]
+                    or (applied["parent"] if action == "rollback" else applied["candidate"]) != spec["variant"]
+                    or (applied["candidate"] if action == "rollback" else applied["parent"])
+                    != (parents[-1] if parents else "base") or source.get("approved_pin")):
+                return False
+            groups = evidence_groups(plan)
+            for side, removed in [(engine, action == "rollback")] + (
+                    [(engine["restoration"], True)] if action == "trial" else []):
+                for role, (count, size) in groups.items():
+                    if not group_ok(side[role], role == "engines", count, size, removed):
+                        return False
+                    for row in side[role]:
+                        if (not matches_owner(plan, row, role == "engines", restored=removed)
+                                or row["lineage"] != (parents if removed else [*parents, spec["variant"]])):
+                            return False
+            return True
+        if contract and action in ("apply", "trial"):
+            from ..verifier.session import confirm
+            if not confirm(engine, trial=action == "trial", contract=contract):
+                return False
         groups = evidence_groups(plan)
         worker_count = (groups["workers"][0] if "workers" in groups else
                         sum(label.startswith("worker:") for label in plan["verify"]))
@@ -611,8 +651,12 @@ def verified(engine, plan, action, prior=None, *, compare_only=False):
             return restored(engine, sample(prior.get("engine", prior)["before"]))
         baseline, candidate = sample(engine["before"]), sample(engine["after"])
         check = engine["validation"]
+        tolerance = bool(contract and contract["accuracy"]["mode"] == "tolerant"
+                         and engine.get("verification") and engine["after"].get("numeric_window")
+                         and check.get("accuracy", {}).get("status") == "PASS"
+                         and check.get("exact_match") == (candidate == baseline))
         if (check["basis"] != source["validation"] or check["pin"] != source.get("approved_pin")
-                or check["matches_baseline"] is not (candidate == baseline)
+                or check["matches_baseline"] is not (candidate == baseline or tolerance)
                 or sample(engine["unwrapped"]) != candidate or not workers(engine)):
             return False
         if check["basis"] == "cold_target":
@@ -622,7 +666,7 @@ def verified(engine, plan, action, prior=None, *, compare_only=False):
                     or engine.get("graph_transition") and not matches_graph_target(meta, engine["workers"])
                     or candidate != meta["canary"]):
                 return False
-        elif check["matches_target"] is not None or candidate != baseline:
+        elif check["matches_target"] is not None or candidate != baseline and not tolerance:
             return False
         if action == "trial":
             restore = engine["restoration"]

@@ -530,6 +530,16 @@ def _kind(fn):
     return "python"
 
 
+def _branch_refs(expr, target, universe):
+    if isinstance(expr, ast.IfExp):
+        yield from _branch_refs(expr.body, target, universe)
+        yield from _branch_refs(expr.orelse, target, universe)
+    else:
+        ref = target(expr)
+        if ref in universe:
+            yield ref
+
+
 def _names(module, key, statements, universe, *, saved=()):
     """Resolve direct globals, imported helpers, self methods and launch syntax."""
     refs, launches = set(), set()
@@ -548,20 +558,12 @@ def _names(module, key, statements, universe, *, saved=()):
             parent, field = module.imports.get(obj, (None, None))
             if parent:
                 return ".".join(x for x in (parent, field, expr.attr) if x)
-    def branches(expr):
-        if isinstance(expr, ast.IfExp):
-            yield from branches(expr.body)
-            yield from branches(expr.orelse)
-        else:
-            ref = target(expr)
-            if ref in universe:
-                yield ref
 
     parts = [child for stmt in statements for child in ast.walk(stmt)]
     selected = {}
     for part in parts:
         if isinstance(part, ast.Assign) and len(part.targets) == 1 and isinstance(part.targets[0], ast.Name):
-            selected.setdefault(part.targets[0].id, set()).update(branches(part.value))
+            selected.setdefault(part.targets[0].id, set()).update(_branch_refs(part.value, target, universe))
     for part in parts:
         if part in saved:
             continue
@@ -572,7 +574,7 @@ def _names(module, key, statements, universe, *, saved=()):
         if isinstance(part, ast.Call):
             f = part.func
             if isinstance(f, ast.Subscript) or isinstance(f, ast.Attribute) and f.attr == "run":
-                launches.update(branches(f.value))
+                launches.update(_branch_refs(f.value, target, universe))
                 if isinstance(f.value, ast.Name):
                     launches.update(selected.get(f.value.id, ()))
             elif isinstance(f, ast.Name) and f.id in module.warmup:
@@ -584,7 +586,7 @@ def _names(module, key, statements, universe, *, saved=()):
                   and len(part.args) >= 2 and key):
                 # A device launch passed through an injected (kernel, grid, ...)
                 # dispatcher still needs positive evidence from the inner run().
-                launches.update(branches(part.args[0]))
+                launches.update(_branch_refs(part.args[0], target, universe))
                 if isinstance(part.args[0], ast.Name):
                     launches.update(selected.get(part.args[0].id, ()))
     return refs, launches
@@ -838,15 +840,15 @@ def _pair(row):
     return _parse(row, row.before), _parse(row, row.after)
 
 
-def analyze_group(snapshot, *, aliases=None, _parse_pair=_pair, tables=()):
+def analyze_group(snapshot, *, aliases=None, _parse_pair=_pair, tables=(), restore=frozenset()):
     try:
-        return _group(snapshot, aliases or {}, _parse_pair, tables=tables)
+        return _group(snapshot, aliases or {}, _parse_pair, tables=tables, restore=restore)
     except (Rejected, ImportError, SyntaxError, RecursionError, ValueError) as exc:
         raise NeedsRebuild(snapshot, [{"code": getattr(exc, "code", "UNRESOLVED_DEPENDENCY"),
                                        "reason": str(exc)}]) from exc
 
 
-async def resolve_group(snapshot, workspace, lookup):
+async def resolve_group(snapshot, workspace, lookup, *, restore=frozenset()):
     """Include unchanged consumers in preparation without adding files to the source diff."""
     import asyncio
     from .restart import File, Snapshot
@@ -865,11 +867,12 @@ async def resolve_group(snapshot, workspace, lookup):
             symbols.update(method_kernels(old, new))
             symbols.update(_retiled_kernels(old, new))
             for key, fn in old.defs.items():
-                if joint_jit(fn) and (key not in new.defs or _tree_hash(new.defs[key]) != _tree_hash(fn)):
+                if joint_jit(fn) and (old.name + "." + key in restore or key not in new.defs
+                                      or _tree_hash(new.defs[key]) != _tree_hash(fn)):
                     symbols.add(old.name + "." + key)
             # A specialization-only edit also replaces the kernel object.
             for key, value in new.constants.items():
-                if repr(old.constants.get(key)) != repr(value):
+                if new.name + "." + key in restore or repr(old.constants.get(key)) != repr(value):
                     for kernel, _, _ in _constant_uses(new, key):
                         if kernel in old.defs:
                             symbols.add(old.name + "." + kernel)
@@ -942,7 +945,7 @@ async def resolve_group(snapshot, workspace, lookup):
                     include(parent, optional=True)
         expanded = Snapshot(snapshot.base_tree, tuple(rows))
         try:
-            entries, bundle = analyze_group(expanded, aliases=aliases, _parse_pair=parse_pair, tables=tables)
+            entries, bundle = analyze_group(expanded, aliases=aliases, _parse_pair=parse_pair, tables=tables, restore=restore)
         except NeedsRebuild as exc:
             raise NeedsRebuild(snapshot, exc.report["blockers"]) from exc
         bundled = {item["symbol"] for item in bundle["changes"]}
@@ -1072,7 +1075,7 @@ def _check_retired_imports(files, new, retired):
                 raise Rejected("REMOVED_DEPENDENCY", name + " still imports " + min(paths & retired))
 
 
-def _group(snapshot, aliases=None, parse_pair=_pair, *, tables=()):
+def _group(snapshot, aliases=None, parse_pair=_pair, *, tables=(), restore=frozenset()):
     files, old, new = {}, {}, {}
     moves = {}
     retired = set()
@@ -1133,12 +1136,12 @@ def _group(snapshot, aliases=None, parse_pair=_pair, *, tables=()):
     initializers = {name.rpartition(".")[0] + ".__init__" for name in state} | factories.keys()
     roots.update(readers)
     thresholds = set()
-    private, displaced = {}, {}
+    private, displaced, parent_parameters = {}, {}, {}
     for full, (module, key) in sorted(owners.items()):
         a, b = old[module], new[module]
         f, g = a.defs.get(key), b.defs.get(key)
         if key in b.constants:
-            if repr(a.constants.get(key)) != repr(b.constants[key]):
+            if full in restore or repr(a.constants.get(key)) != repr(b.constants[key]):
                 uses = _constant_uses(b, key, thresholds=thresholds)
                 if full in startup or key in a.constants and not _compatible_tile_uses(a, b, key, uses, thresholds):
                     raise Rejected("CONSTANT_DEPENDENCY", full)
@@ -1154,6 +1157,13 @@ def _group(snapshot, aliases=None, parse_pair=_pair, *, tables=()):
                     if arg in expected and expected[arg] != value:
                         raise Rejected("CONSTANT_DEPENDENCY", f"inconsistent values for {kernel}.{arg}")
                     expected[arg] = value
+                    if key in a.constants:
+                        original = parent_parameters.setdefault(kernel, {})
+                        previous = a.constants[key]
+                        if bound:
+                            previous = dict(value, cap=previous, previous=previous)
+                        if original.setdefault(arg, previous) != previous:
+                            raise Rejected("CONSTANT_DEPENDENCY", f"ambiguous old value for {kernel}.{arg}")
                     changes.setdefault(kernel, "rebuild")
             continue
         if key in a.imports or key in b.imports:
@@ -1173,7 +1183,7 @@ def _group(snapshot, aliases=None, parse_pair=_pair, *, tables=()):
                 binds[full] = "add" if key not in a.imports else "delete" if key not in b.imports else "modify"
             continue
         kinds[full] = _kind(g or f)
-        if f and g and _tree_hash(f) == _tree_hash(g):
+        if f and g and full not in restore and _tree_hash(f) == _tree_hash(g):
             continue
         if full in initializers:
             continue  # Only the isolated allocations, never __init__, will run.
@@ -1448,6 +1458,6 @@ def _group(snapshot, aliases=None, parse_pair=_pair, *, tables=()):
                      **({"private_methods": private} if private else {}),
                      **({"model_helpers": model_helpers} if model_helpers else {}),
                      **({"artifacts": artifacts} if artifacts else {}),
-                     "parameters": parameters,
+                     "parameters": parameters, "original_parameters": parent_parameters,
                      "dependencies": {k: v for k, v in edges.items() if v},
                      "jit": any("triton" in (s["kind"], s.get("previous_kind")) for s in summary)}

@@ -17,6 +17,7 @@ from typing import Any, Callable
 import json
 import sys
 import threading
+from functools import partial
 
 from .triton_variants import NumericalMismatch, catalog
 
@@ -117,6 +118,8 @@ class Launch:
     invoke: Callable[..., Any]
     aliases: tuple[ModuleType, ...] = ()
     outputs: tuple[int, ...] = ()
+    # Only names known to be shape-independent in the native caller.
+    parent_constants: tuple[str, ...] = ()
 
     def guarded(self, grid, args, meta):
         """Observe 256-element guards on both sides of each preflight output."""
@@ -160,8 +163,20 @@ class _Launcher:
     def __getitem__(self, grid):
         def invoke(*args, **meta):
             patch = self.patch
-            if not (patch.installed or patch._probing):
+            if patch.sealed or not (patch.installed or patch._probing):
                 raise RuntimeError("retired Triton binding")
+            if patch._watch is not None:
+                patch._watch.local.symbol = self.target.symbol
+            if patch._probing and self.target.parent_constants:
+                # The private copy calls the same native launcher with the original
+                # ABI. Learn its actual constants before the candidate adapter
+                # transforms the arguments, independently on every Worker.
+                values = dict(zip(self.target.arguments, args))
+                values.update(meta)
+                params = {k: values.get(k) for k in self.target.parent_constants}
+                if (any(type(v) is not int for v in params.values())
+                        or patch.parent_parameters.setdefault(self.target.symbol, params) != params):
+                    raise ValueError("native launch constants absent or shape-dependent")
             if patch._probing and self.target.outputs:
                 compiled = self.target.guarded(grid, args, meta)
             else:
@@ -170,6 +185,16 @@ class _Launcher:
             return compiled
 
         return invoke
+
+
+class _Published:
+    """Serve the validated invoke function without an event, counter or branch."""
+
+    def __init__(self, target):
+        self.target = target
+
+    def __getitem__(self, grid):
+        return partial(self.target.invoke, grid)
 
 
 _mutation = threading.RLock()
@@ -186,11 +211,16 @@ class KernelPatch:
         self.digest = digest
         self.installed = self._probing = self._validated = False
         self._capture = capture
+        self.sealed = False
+        self.fixed_dispatch = False
+        self._watch = None
+        self._proof = {}
         self._bindings = []
         self._modules = {}
         self._scopes = []
         self._callers = []
         self._launchers = {}
+        self.parent_parameters = {}
         self._probes = Counter()
         self._calls = Counter()
         self._captures = Counter()
@@ -233,7 +263,7 @@ class KernelPatch:
             # Never synchronize a device or copy a tensor during graph recording.
             if self._capture():
                 self._captures[symbol] += 1
-            shape = "x".join(map(str, tensor.shape))
+            shape = "x".join(map(str, getattr(tensor, "shape", ())))
             self._shapes[shape if shape in self._shapes or len(self._shapes) < 32 else "other"] += 1
         binary = getattr(compiled, "hash", None)
         if not isinstance(binary, (str, bytes)) or not binary.strip():
@@ -261,6 +291,7 @@ class KernelPatch:
         if self._probing or self.installed:
             raise RuntimeError("validation requires an uninstalled candidate")
         self._validated = False
+        self.parent_parameters.clear()
         self._probes.clear()
         self._probe_binaries.clear()
         self._probing = True
@@ -283,12 +314,19 @@ class KernelPatch:
         identities = {id(obj) for _, _, original, replacement in self._bindings
                       for obj in (original, replacement)}
         declared = {(id(mod), key) for mod, key, _, _ in self._bindings}
+        pair = self._bindings[0][2:] if len(identities) == 2 and self._bindings else None
         for name, mod in sys.modules.copy().items():
             if not name.startswith(("vllm.", "vllm_ascend.")) or type(mod) is not ModuleType:
                 continue
-            for key, value in vars(mod).copy().items():
-                if id(value) in identities and (id(mod), key) not in declared:
-                    return f"{name}.{key}"
+            if pair is not None:
+                before, after = pair
+                for key, value in vars(mod).copy().items():
+                    if (value is before or value is after) and (id(mod), key) not in declared:
+                        return f"{name}.{key}"
+            else:
+                for key, value in vars(mod).copy().items():
+                    if id(value) in identities and (id(mod), key) not in declared:
+                        return f"{name}.{key}"
         for module, key, wrapper in self._callers:
             if vars(module).get(key) is not wrapper:
                 return f"{module.__name__}.{key}"
@@ -318,6 +356,63 @@ class KernelPatch:
                 vars(module)[name] = after if install else before
             self.installed = install
 
+    @property
+    def required(self):
+        return [self.edited_symbol] if self.edited_symbol else list(self._launchers)
+
+    def watch(self):
+        from .live.kernel_window import KernelWindow
+        self._watch = watch = KernelWindow(self._capture)
+        for name in self.required:
+            invocation = self._launchers[name].target.invoke
+            current = getattr(invocation, "jit", None)
+            if current is None:
+                raise ValueError("no terminal JIT identity on launch recipe")
+            watch.add(name, current, getattr(invocation, "expected", {}))
+            original = next(old for _, _, old, new in self._bindings if new.target.symbol == name)
+            watch.add(name, original, retired=True)
+        # A unique terminal needs no intermediate launcher for attribution.
+        # Use the final dispatch even in the verified run. The private preflight
+        # still goes through _Launcher and its guard buffers.
+        if len(self._launchers) == 1:
+            self._publish_targets()
+            self.fixed_dispatch = True
+            watch.on_launch = self._record
+        watch.start()
+
+    def _publish_targets(self):
+        replacements = {k: _Published(v.target) for k, v in self._launchers.items()}
+        self._bindings = [(m, k, old, replacements[new.target.symbol]) for m, k, old, new in self._bindings]
+        self._scopes = [(m, keys, old, replacements[new.target.symbol]) for m, keys, old, new in self._scopes]
+
+    @property
+    def capture_vector(self):
+        return tuple(self._captures[key] for key in self.required)
+
+    @property
+    def capture_members(self):
+        from types import SimpleNamespace
+        return tuple(SimpleNamespace(site=name) for name in self.required)
+
+    def _unwatch(self):
+        if self._watch is not None:
+            self._watch.close()
+            self._proof = self._watch.export()
+            self._watch = None
+
+    def seal(self):
+        with _mutation:
+            if self.sealed or not self.installed or self._drift():
+                raise RuntimeError("Triton binding changed before seal")
+            self._unwatch()
+            if not self.fixed_dispatch:
+                self._publish_targets()
+                for module, key, _, replacement in self._bindings:
+                    vars(module)[key] = replacement
+                if self._drift():
+                    raise RuntimeError("sealed Triton owner drifted")
+            self.sealed = True
+
     def install(self):
         self._swap(True)
         owner = getattr(self, "_programs", None)
@@ -334,6 +429,7 @@ class KernelPatch:
         vars(self).pop("_record", None)
 
     def restore(self):
+        self._unwatch()
         try:
             self._swap(False)
         finally:
@@ -357,7 +453,8 @@ class KernelPatch:
             "site": self.site,
             "variant": self.variant,
             "digest": self.digest,
-            "installed": self.installed,
+            "installed": self.installed, "sealed": self.sealed, "required_launches": self.required,
+            **(self._watch.export() if self._watch else self._proof),
             "bindings": [f"{m.__name__}.{n}" for m, n, _, _ in self._bindings],
             "intact": intact,
             "current": self.installed and intact,
@@ -368,6 +465,7 @@ class KernelPatch:
             "launches": dict(self._calls),
             "recorded_launches": dict(self._captures),
             "not_observed": sorted(set(self._launchers) - set(self._calls)),
+            "parent_parameters": self.parent_parameters.copy(),
             "probe_launches": dict(self._probes),
             "shapes": dict(self._shapes),
             "jit": dict(self._binaries),
@@ -398,7 +496,7 @@ def prepare_signed(site: str, variant: str, proposal: KernelPatch) -> KernelPatc
     owner = sys.modules.get(entry.module)
     if owner is None:
         raise ValueError("approved Triton owner is not loaded")
-    targets, probe, capture, _ = entry.build(entry.variants[0])
+    targets, probe, capture, _ = entry.contract()
     if tuple(t.symbol for t in targets) != entry.kernels:
         raise ValueError("registered kernel set changed")
     launches = []

@@ -48,6 +48,8 @@ def _fresh_kernel(owner, old, source, replacements):
 def _invoke(kernel):
     def launch(grid, *args, **kwargs):
         return kernel[grid](*args, **kwargs)
+    launch.jit = kernel
+    launch.direct = True
     return launch
 
 
@@ -57,7 +59,7 @@ def build_edit(site, identity, source):
     if not found:
         raise ValueError("kernel owner changed or an undeclared caller exists")
     owner, chain = found
-    targets, probe, capture, _ = recipe.build(recipe.variants[0])
+    targets, probe, capture, _ = recipe.contract()
     if tuple(t.symbol for t in targets) != recipe.kernels or any(t.owner is not owner for t in targets):
         raise ValueError("kernel family differs from approved launch contract")
     rebuilt = {}

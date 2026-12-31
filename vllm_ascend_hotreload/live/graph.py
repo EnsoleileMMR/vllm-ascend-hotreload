@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import gc
 import inspect
 import os
+from time import perf_counter_ns
 
 from .graph_runtime import GraphInventory, lifecycle, member_coverage, _signature
 
@@ -92,9 +93,31 @@ def _recapture_group(parallel, tp, world, dist):
     return group
 
 
+def _retire_graphs(old, *, compact):
+    """The postcondition is release of every old program before pool renewal.
+
+    Generational collection suffices for an already empty weakref set. Full
+    collection is still mandatory on a live reference, at maintenance intervals
+    and for managers outside the single-owner full graph protocol.
+    """
+    start = perf_counter_ns()
+    pending = sum(ref() is not None for ref in old)
+    full = bool(pending or not old or not compact)
+    if full:
+        gc.collect()
+    else:
+        gc.collect(0)
+    if any(ref() is not None for ref in old):
+        raise RuntimeError("retired full graph still referenced")
+    return {"graph_gc": perf_counter_ns()-start, "graphs_pending": pending, "full_gc": full}
+
+
 class Graphs:
-    def __init__(self, runner):
+    _light_retire = False
+
+    def __init__(self, runner, worker=None):
         self.runner = runner
+        self.worker = worker
         self.inventory = GraphInventory(runner)
         self.manager = m = self.inventory.owners.get("target")
         self.rebuilds = self.destroyed = 0
@@ -107,6 +130,8 @@ class Graphs:
         self._dispatch_stamp = self.plan_change = None
         self._member_stamp = None
         self.replays = Counter()
+        self.program_replays = Counter()
+        self.members = {}
         self.breakable = self.inventory.wrappers.get("target")
         # The framework owns the capture inputs. Keeping live descriptors here
         # could pin non-comparing fields (e.g. auxiliary execution handles).
@@ -140,7 +165,8 @@ class Graphs:
                 "pending_retirements": sum(ref() is not None for ref in self._retiring.values()),
                 "opaque_graph_handles": sum(type(ref) is int for ref in programs.values()),
                 "segment_graphs": sum(len(k) == 4 and type(k[3]) is int for k in programs),
-                "replays": dict(self.replays),
+                "replays": dict(self.replays), "terminal_replays": dict(self.program_replays),
+                "entries": inventory.entries() if rows == inventory.rows else {},
                 "rebuilds": self.rebuilds, "destroyed_full_graphs": self.destroyed}
 
     @property
@@ -185,23 +211,127 @@ class Graphs:
     @contextmanager
     def replay_probe(self):
         """Observe actual replays only during a fenced verification wave."""
+        from .bindings import Slots
         self.replays.clear()
+        self.program_replays = Counter()
+        inventory = getattr(self, "inventory", None)
+        expected = inventory.entries() if inventory else None
+        generation = self.rebuilds
+
+        # A successful run_fullgraph() can hide a fallback or a stale result.
+        # Verify the terminal program the manager actually called in that dispatch.
+        slots = Slots()
+        programs = set()
+        terminal = self.program_replays
+
+        def recorded(original, key):
+            def replay(*args, **kwargs):
+                result = original(*args, **kwargs)
+                terminal[key] += 1
+                return result
+            return replay
+
+        if inventory:
+            for role, manager in inventory.owners.items():
+                for desc, program in getattr(manager, "graphs", {}).items():
+                    if not hasattr(desc, "num_tokens"):
+                        continue
+                    key = inventory.key(role, "full", desc)
+                    if not callable(getattr(program, "replay", None)) or id(program) in programs:
+                        raise ValueError("unobservable or shared graph program")
+                    programs.add(id(program))
+                    slots.add(program, "replay", recorded(program.replay, key))
 
         def probe(original, label, kind):
             def observe(entry, *args, **kwargs):
+                full = kind == "full" and inventory is not None
+                before = terminal.copy() if full else None
                 result = original(entry, *args, **kwargs)
-                self.replays[label(entry)] += 1
+                # Never raise a local observer error in a distributed forward.
+                try:
+                    key = label(entry)
+                    if (self.rebuilds != generation or expected is not None
+                            and inventory.entries().get(key) != expected.get(key)
+                            or full and terminal - before != {key: 1}):
+                        key = "unexpected"
+                except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                    key = "unexpected"
+                self.replays[key] += 1
                 return result
             return observe
 
-        with self._observe(False, probe):
-            yield
+        try:
+            slots.write(True)
+            with self._observe(False, probe):
+                yield
+        finally:
+            slots.write(False)
+            if not slots.owned():
+                raise RuntimeError("could not restore a graph program entry")
+            if any(self.replays[key] != count for key, count in terminal.items()):
+                self.replays["unexpected"] += 1
+
+    @contextmanager
+    def route_probe(self):
+        """Optional root-entry witness alongside replay_probe, scoped to this window."""
+        import sys
+        model = getattr(self.runner, "model", None)
+        install = getattr(model, "register_forward_pre_hook", None)
+        hooks = getattr(model, "_forward_pre_hooks", None)
+        route = dict(root_observable=False, eager=0, unknown=0, fallback=0, other=0)
+        if not callable(install) or hooks is None:
+            yield route
+            return
+        dispatch = []
+        context = getattr(sys.modules.get("vllm.forward_context"), "get_forward_context", None)
+
+        def wrap(original, label, kind):
+            def in_dispatch(entry, *args, **kwargs):
+                dispatch.append(kind)
+                try:
+                    return original(entry, *args, **kwargs)
+                finally:
+                    dispatch.pop()
+            return in_dispatch
+
+        def entered(module, args):
+            # Forward context is thread-local. Do not retain its tensor-bearing fields.
+            try:
+                mode = getattr(context(), "cudagraph_runtime_mode", None) if context else None
+                name = getattr(mode, "name", mode)
+                if module is not model:
+                    route["unknown"] += 1
+                elif (type(name) is str and name == "NONE") or (name is None and not self.plan):
+                    route["eager"] += 1
+                    # An ordinary eager prefill is not evidence of fallback.
+                    if dispatch and dispatch[-1] == "full":
+                        route["fallback"] += 1
+                elif type(name) is str and name in ("FULL", "PIECEWISE"):
+                    route["other"] += 1
+                else:
+                    route["unknown"] += 1
+            except Exception:
+                # A rank-local sampling failure must not abort a collective forward.
+                route["unknown"] += 1
+
+        handle = install(entered)
+        try:
+            route["root_observable"] = True
+            with self._observe(False, wrap):
+                yield route
+        finally:
+            if hooks.get(handle.id) is not entered or hooks is not model._forward_pre_hooks:
+                raise RuntimeError("route observer ownership changed")
+            handle.remove()
+            if handle.id in hooks:
+                raise RuntimeError("route observer was not removed")
 
     def recording_labels(self, candidate):
         owners = getattr(candidate, "capture_owners", ())
         if not owners:
             return self.labels
-        if owners != self.inventory.capture_owners(m.target.owner for m in candidate.capture_members):
+        if owners != self.inventory.capture_owners(m.target.owner for m in candidate.capture_members
+                                                    if m.target is not None):
             raise RuntimeError("graph receiver ownership changed")
         return {k for k, row in self.inventory.descriptors.items() if row["owner"] in owners}
 
@@ -210,8 +340,9 @@ class Graphs:
         return {m.site: roles[id(m.target.owner)] for m in members if id(m.target.owner) in roles}
 
     @contextmanager
-    def recordings(self, candidate):
+    def recordings(self, candidate, *, light=False):
         """Record per-descriptor on-stream calls. Never credit eager warmups."""
+        self.members = {}
         if candidate is None:
             self._driver_target = getattr(self, "_driver_baseline", None)
             try:
@@ -274,6 +405,7 @@ class Graphs:
         with observe_paths(joint, getattr(self, "inventory", None), required or self.labels,
                            members, candidate) as trace, \
                 self._observe(True, probe, pending_plan=planning):
+            self._light_retire = light
             self._driver_target = candidate if planning else None
             try:
                 if planning and trace:
@@ -285,6 +417,7 @@ class Graphs:
                 if planning and trace:
                     trace.labels = self.inventory.labels.keys()
             finally:
+                self._light_retire = False
                 self._driver_target = None
         if planning:
             # The new plan can contain descriptors unknown when the hooks
@@ -336,6 +469,7 @@ class Graphs:
                 if missed and not per_member:
                     raise ValueError(f"missing recording evidence: shape={size}, "
                                      f"missed={len(missed)}, first={missed[0]}")
+                self.members[size] = {m.site: n for m, n in zip(members, deltas)}
                 matrix[size] = deltas
             counts[size] = sum(deltas)
         if (required is not None or per_member) and seen != self.labels:
@@ -518,6 +652,7 @@ class Graphs:
             torch.npu.synchronize()
             self.fence()
             self.replays.clear()
+            self.program_replays.clear()
             sleeper = AclGraphSleepWakeupManager(r.vllm_config, lambda: r)
             # V2 sleep() calls reset_graph() plus release_graphs() on the
             # target and each draft field, including aliases. We already
@@ -551,11 +686,9 @@ class Graphs:
                 for name, value in (("hidden_states", None), ("intermediate_tensors", None), ("aux_hidden_states", [])):
                     if hasattr(m, name):
                         setattr(m, name, value)
-            if any(ref() is not None for ref in self._retiring.values()):
-                gc.collect()
-            for (key, _), ref in self._retiring.items():
-                if ref() is not None:
-                    raise RuntimeError(f"retired {key[1]} graph still referenced by {key[0]} or an alias")
+            compact = (self._light_retire and len(managers) == 1 and not any(self.inventory.wrappers.values())
+                       and len(old) == len(self.plan) and (self.rebuilds + 1) % 32 != 0)
+            self.retirement = _retire_graphs(tuple(self._retiring.values()), compact=compact)
             self.destroyed += sum(key[1] == "full" for key, _ in self._retiring)
             self._retiring.clear()
             renew()
@@ -564,9 +697,12 @@ class Graphs:
                 raise RuntimeError("candidate graph pool is not isolated")
             torch.npu.synchronize()
             self.fence()
+            from contextlib import nullcontext
+            from .lifecycle import observe
             with self._capture_attempt() as tables:
                 try:
-                    capture()
+                    with (nullcontext() if getattr(self, "_atomic_rebuild", False) else observe(self.worker, "capture_model")):
+                        capture()
                 finally:
                     if switch_pieces and self.inventory.pieces:
                         from .piecewise import refresh

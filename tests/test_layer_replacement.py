@@ -28,6 +28,9 @@ class Recording:
     def __init__(self, result):
         self.result = result
 
+    def replay(self):
+        return self.result
+
 
 def operators(prefix, count):
     return "".join(f"@triton.jit\ndef {prefix}_kernel_{i}(x):\n    x[0] += {60 // count}\n\n"
@@ -64,7 +67,14 @@ class LayerReplacement(unittest.TestCase):
         # per-device cache even when every Python launcher is unchanged.
         runtime = sys.modules["triton.runtime.jit"] = ModuleType("triton.runtime.jit")
         runtime.JITFunction = fixture.Kernel
-        app.install(*initial)
+        from vllm_ascend_hotreload.live.lifecycle import observe
+        participant = NS(rank=0)
+        with observe(participant, "worker_constructor"):
+            participant.rank = 0
+        with observe(participant, "init_device"):
+            participant.device = sys.modules["torch"].npu
+        with observe(participant, "load_model"):
+            app.install(*initial)
         for module in (app.module, sys.modules.get(PROVIDER)):
             if module is not None:
                 for obj in vars(module).values():
@@ -94,15 +104,19 @@ class LayerReplacement(unittest.TestCase):
 
         ctx.enter_context(patch.object(fixture.Kernel, "run", launch))
         sizes = (1, 4) if capture else ()
+        with observe(participant, "capture_model"):
+            graphs = {Batch(n): Recording(app.alias([0] * n)) for n in sizes}
         self.manager = manager = NS(
-            graphs={Batch(n): Recording(app.alias([0] * n)) for n in sizes},
+            graphs=graphs,
             _graphs_captured=bool(sizes), needs_capture=lambda: bool(sizes),
             _capture_stream=lambda desc: None, _warmup_for_capture=lambda forward: forward(),
         )
-        manager.run_fullgraph = lambda desc: manager.graphs[desc].result
+        manager.run_fullgraph = lambda desc: manager.graphs[desc].replay()
         runner = NS(model=app.layer, get_model=lambda: app.layer, rank=0,
                     vllm_config=NS(compilation_config=NS(mode=NS(value=0))), cudagraph_manager=manager)
-        p = self.participant = worker.Participant(NS(rank=0, model_runner=runner))
+        with observe(participant, "initialize_from_config"):
+            participant.model_runner = runner
+        p = self.participant = worker.Participant(participant)
         p.graphs.prepare_recapture = p.graphs.validate_hooks
 
         def record(desc):

@@ -46,7 +46,8 @@ def claim(root):
 
 async def serve(name, native, workspace=None, enable_reconfigure=False, *, policy="strict", queue_capacity=256, queue_timeout=90,
                 pd_peer=None, limits_profile=None, limits_pins=(), limits_ref=None, boot_worktree=None,
-                restart_profile=None, restart_ref=None, auto_workspace=False, native_dir=None, native_builder=None):
+                restart_profile=None, restart_ref=None, auto_workspace=False, native_dir=None, native_builder=None,
+                checkpoint_id=None, checkpoint_store=None):
     if not 0 <= queue_capacity <= 65536 or not 1 <= queue_timeout <= 3600:
         raise ValueError("queue capacity must be 0–65536 and timeout must be 1–3600 seconds")
     root = directory(name, create=True)
@@ -56,6 +57,16 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, polic
         if len(os.fsencode(session / "api-2147483647.sock")) >= 108:
             raise ValueError("use a shorter ASCEND_HOTRELOAD_HOME or deployment name")
         cmd, env = invocation(native, session, os.environ)
+        from ..atomic import startup
+        env.pop(startup.BOOT, None)
+        if checkpoint_store is not None:
+            if not Path(checkpoint_store).is_absolute():
+                raise ValueError("--store requires an absolute private directory")
+            os.environ[startup.ENV] = env[startup.ENV] = str(checkpoint_store)
+        if checkpoint_id is not None:
+            if boot_worktree or restart_ref or pd_peer or native_dir:
+                raise ValueError("checkpoint startup requires an independent managed instance")
+            workspace = await asyncio.to_thread(startup.prepare, session, env, workspace, native, checkpoint_id)
         if native_dir is not None and not (auto_workspace or workspace or boot_worktree):
             raise ValueError("--native-dir requires a private development workspace")
         if native_builder is not None and (not native_dir or not auto_workspace or boot_worktree):
@@ -79,6 +90,10 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, polic
         if workspace:
             from .source import Workspace
             source = Workspace(workspace, session, env)
+            from time import time_ns
+            source.startup_ns = time_ns()
+            if checkpoint_id:
+                source.checkpoint_root = session / "cold"
             if native_dir is not None:
                 source.enroll_native(native_dir)
             if native_builder is not None:
@@ -96,6 +111,7 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, polic
                 raise ValueError("the P/D peer must be another deployment")
             env[PEER_ENV] = pd_peer
         control = Controller(session, source, pd_peer=pd_peer, restart=restart, policy=policy)
+        control.startup_recipe = startup.recipe(native)
         admin = nullcontext()
         if enable_reconfigure:
             from .admin import listener

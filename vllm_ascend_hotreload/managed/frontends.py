@@ -30,6 +30,10 @@ class ApiMember:
         self.lock = asyncio.Lock()
         self.active = None
         self.publications = []
+        from ..live.definition_history import configured
+        self.history_policy = configured()
+        self.previous_definition = None
+        self.rollback_consumed = False
         self.tx = None
         self.phase = "ready"
         self._cache = {}
@@ -40,11 +44,24 @@ class ApiMember:
     def record(self):
         return self.publications[-1] if self.publications else None
 
+    @property
+    def rollback_target(self):
+        return self.record["request_id"] if self.record and not self.rollback_consumed else None
+
     def _record_decision(self, request_id):
+        from ..live.definition_history import whole
+        single = self.history_policy == "single"
         if self.undo:
             self.publications.pop()
+            if single and self.previous_definition is not None:
+                self.publications.append(self.previous_definition)
+                self.previous_definition = None
         else:
+            if single and whole(self.spec):
+                self.previous_definition = self.record
+                self.publications.clear()
             self.publications.append({"spec": self.spec, "request_id": request_id})
+        self.rollback_consumed = single and self.undo
         self.epoch += 1
 
     def _check_extension(self):
@@ -56,10 +73,19 @@ class ApiMember:
         # Only the elected ingress owns the live engine coordinator. Every
         # ingress stores the ordered published specs and compares them at discovery.
         held = [{"spec": spec, "request_id": rid} for rid, spec in self.peer.control.history]
-        _check(held == self.publications, "leader does not own the published engine history")
+        from ..live.definition_history import target
+        _check(held == self.publications and self.history_policy == self.peer.control.history_policy
+               and target(self.peer.control) == self.rollback_target, "leader does not own the published engine history")
 
     def snapshot(self):
         from .progress import snapshot as progress_snapshot
+        from ..live.definition_history import whole
+        extra = dict(history_policy=self.history_policy)
+        if self.history_policy == "single":
+            extra["rollback_depth"] = int(bool(self.rollback_target))
+            if self.record and whole(self.record["spec"]):
+                extra["active_definition"] = self.record["request_id"]
+                extra["active_lineage"] = [x["spec"]["variant"] for x in (self.previous_definition, self.record) if x]
         return {
             "operation": progress_snapshot(getattr(self.peer, "control", None)),
             "code": "API_ONLY" if self.tx is None else "BUSY", "instance": self.instance,
@@ -67,7 +93,7 @@ class ApiMember:
             "admission": self.gate.snapshot(),
             "engine_adapter": self.peer is not None,
             "publications": list(self.publications),
-            "rollback_target": self.record["request_id"] if self.record else None,
+            "rollback_target": self.rollback_target, **extra,
         }
 
     def _plan(self, spec):
@@ -96,6 +122,14 @@ class ApiMember:
                            "missing P/D verification lease")
                     return await self.peer.step(body["request"])
                 if action == "engine_write" and self.peer:
+                    if body["operation"] == "engine_finalize":
+                        rid = body["request"]["request_id"]
+                        _check(self.tx == body["tx"] and self.phase == "committed" and not self.gate.open
+                               and not self.undo and self.rollback_target == rid, "missing frontend commit")
+                        result = await self.peer.finalize(rid)
+                        if result["code"] == "COMMITTED":
+                            self._check_leader()
+                        return result
                     if body["operation"] == "restart-reference":
                         _check(self.tx == body["tx"] and self.phase == "fenced" and not self.gate.open
                                and not self.record and not self.epoch, "cold reference requires a fresh fenced group")
@@ -208,7 +242,7 @@ class ApiMember:
                 self.spec = b["spec"]
                 _check(engine_group.supported(self.spec), "unsupported or incomplete group change")
                 if self.undo:
-                    _check(self.record == {"spec": self.spec, "request_id": b["target"]},
+                    _check(self.rollback_target and self.record == {"spec": self.spec, "request_id": b["target"]},
                            "different group rollback target")
                 else:
                     self._check_extension()
@@ -218,7 +252,8 @@ class ApiMember:
                 if not b["trial"]:
                     self._record_decision(b["request_id"])
                 self.phase = "restored" if b["trial"] else "committed"
-                result["epoch"] = self.epoch
+                result.update(epoch=self.epoch, instance=self.instance, tx=tx,
+                              request_id=b["request_id"], phase=self.phase)
             elif step == "prepare":
                 _check(self.phase == "fenced", "not fenced")
                 self.undo = b["undo"]
@@ -293,6 +328,10 @@ class FrontendGroup:
         ids = [s["instance"] for _, s in members]
         _check(len(set(ids)) == len(ids), "duplicate frontend identity")
         self.state = {k: first[k] for k in shared}
+        for key in ("history_policy", "rollback_depth", "active_definition", "active_lineage"):
+            _check(all(s.get(key) == first.get(key) for _, s in members), "frontend ownership mismatch")
+            if key in first:
+                self.state[key] = first[key]
         for key in ("startup_limits", "startup_settings"):
             _check(all(s.get(key, {}) == first.get(key, {}) for _, s in members), "frontend settings mismatch")
             self.state[key] = first.get(key, {})

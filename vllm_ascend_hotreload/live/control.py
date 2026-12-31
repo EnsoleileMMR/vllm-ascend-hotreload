@@ -24,6 +24,16 @@ class Controller:
         self.tp = client.vllm_config.parallel_config.tensor_parallel_size
         self.lock = asyncio.Lock()
         self.history = []
+        from .definition_history import configured
+        self.history_policy = configured() if self.managed else "multi"
+        self.snapshot_parent = self.committed_tx = None
+        self.rollback_consumed = False
+        self.pending_publication = None
+        self.light_points = {}
+        if self.managed and self.history_policy == "single" and group is None:
+            from ..verifier.archive import Registry
+            self.light_archive = Registry()
+        self.full_points = {}
         self.host = None
         self.schedule_generation = 0
         self.schedule_binding = None
@@ -33,7 +43,8 @@ class Controller:
         self.limit_store = approval_store() if self.managed else None
         self.audit = os.getenv("RSI_LIVE_AUDIT_WEIGHTS") == "1"
         self.journal = Journal(os.getenv("RSI_LIVE_JOURNAL_DIR"), self.instance)
-        self.receipts = OrderedDict()
+        from ..managed.receipts import ReplyWindow
+        self.receipts = ReplyWindow() if self.history_policy == "single" else OrderedDict()
         self.quarantined = None
         self.testing = os.getenv("RSI_LIVE_TESTING") == "1"
 

@@ -111,6 +111,7 @@ hr serve --policy agent  -- vllm serve MODEL
 | 跑通一次优化 | [四个核心操作](#四个核心操作) → [先跑通一轮](#先跑通一轮) → [判断试验结果](#agent-如何判断试验结果) |
 | 确认改动能否热加载 | [能力总览](#能力总览) · [L0 Python](#l0-python) · [L1 Triton](#l1-triton) · [L2 ACLGraph](#l2-aclgraph) · [L3 Ascend C](#l3-ascend-c) |
 | 参与开发 | [设计理念](#设计理念) → [架构演进](#架构演进) → [当前在建能力](#当前在建能力) → [共建指南](#共建指南) |
+| 验证或回退 | [Verifier 使用与故障处理](docs/VERIFIER.zh-CN.md) · [A5 验收配置](benchmarks/acceptance/a5.json) |
 | 核对证据 | [联合实测](#联合实测) · [代码入口](#代码入口) · [本地复核](#本地复核) |
 | 一次替换整层算子 | [从 60 个算子融合到 5 个](docs/LAYER-REPLACEMENT.zh-CN.md) · [设备程序与资源预算](docs/DEVICE-PROGRAMS.zh-CN.md) · [图恢复和实测边界](docs/RUNTIME-RELOAD.zh-CN.md) |
 
@@ -126,7 +127,7 @@ hr serve --policy agent  -- vllm serve MODEL
 |---|---|
 | 1. 质疑需求 | 先确定要验证的假设。融合后能否省掉一次中间张量写回，且保持输出一致？ |
 | 2. 删除冗余 | 从流程中去掉手选 Rank、手填更新层级、逐模型登记相同调用链等重复工作 |
-| 3. 简化架构 | Diff 冻结完整修改，Resolver 找出受影响的对象，Executor 负责切换和恢复 |
+| 3. 简化架构 | Diff 冻结完整修改，Resolver 找出受影响的对象，Executor 负责切换和恢复，Verifier 判断执行证据与输出是否满足要求 |
 | 4. 快速迭代 | 先用一个真实负载跑通融合与回滚，再用拆分、跨文件和图内场景检验复用范围 |
 | 5. 自动化 | 将稳定的步骤转成回归测试，从历史 PR、失败回执和 Agent 实验中选择下一个缺口 |
 
@@ -141,11 +142,11 @@ hr serve --policy agent  -- vllm serve MODEL
 | 命令 | 目的 | 执行后的版本 |
 |---|---|---|
 | `hr serve -- vllm serve ...` | 保留原生参数，启动托管服务 | 启动版本 |
-| `hr try` | 试跑修改、核对精度、按配置评测性能，再恢复 | 成功时回到试跑前版本 |
+| `hr try` | 试跑修改、验证命中与输出，再自动恢复。默认不做性能采样 | 成功时回到试跑前版本 |
 | `hr reload` | 验证并发布当前修改，或用 `--trial ID` 保留已验证候选 | 成功时运行新版 |
 | `hr rollback` | 撤销一次运行时发布，保留磁盘源码 | 成功时回到上一版 |
 
-只想查看计划时使用 `hr reload --dry-run`。完整原则见[产品设计与验收指标](docs/PRINCIPLES.zh-CN.md)。
+查看计划用 `hr reload --dry-run`。检查当前版本用 `hr verify --target dev`，会短暂暂停接单。只查结果用 `hr verify --target dev --last`，不中断推理。`--full` 可以展开证据，详见[主动验证](docs/VERIFIER.zh-CN.md#检查当前内存版本)。完整原则见[产品设计与验收指标](docs/PRINCIPLES.zh-CN.md)。
 
 ## 架构演进
 
@@ -211,7 +212,7 @@ hr reload --target dev --dry-run
 hr try --target dev --request-id exp-01
 ```
 
-`--dry-run` 只生成计划，可以跳过。看到 `TRIAL_RESTORED` 表示试验通过验证并已恢复。查看 `coverage`、`canary_match` 和 `performance.verdict`，再决定是否保留。只验证功能可用 `--benchmark 0`。
+`--dry-run` 只生成计划，可以跳过。`TRIAL_RESTORED` 表示试跑通过且已恢复。关注 `verification`、`coverage` 和 `canary_match`。默认 LIGHT 使用短样本，严格比较生成 Token。只有显式评测才会返回 `performance.verdict`。`hr try --full` 输出完整回执，验证等级由服务端配置。
 
 ```bash
 # 决定保留这次通过验证的修改时执行
@@ -225,7 +226,7 @@ hr rollback --target dev
 
 ### Agent 如何判断试验结果
 
-默认返回单行 JSON。下面节选自一次双卡惩罚采样器试验。两个 Worker 都执行了候选代码，精度对照通过，服务已恢复。性能证据不足，不能据此宣布提速。
+默认返回单行 JSON。下面节选自一次启用性能测量的双卡惩罚采样器试验。两个 Worker 都执行了候选代码，精度对照通过，服务已恢复。性能证据不足，不能据此宣布提速。
 
 ```json
 {
@@ -294,7 +295,7 @@ hr rollback --target dev
 | 字典、列表、元组保存的引用 | 🟢 支持 | 重绑可达的容器值，必要时替换父对象中的元组 |
 | 闭包、默认参数、`partial` 引用 | 🟢 支持 | 重绑可发现的闭包单元、默认参数和偏函数参数 |
 | Scheduler 与 Worker 联合修改 | 🟢 支持 | 同一轮更新可独立确认归属的调度器与 Worker 入口 |
-| 连续多轮不同源码修改 | 🟡 有条件 | 兼容前一版本的连续修改和逐层回滚 |
+| 连续多轮不同源码修改 | 🟡 有条件 | 兼容前一版本的连续修改，默认可退回直接父版 |
 | 修改构造函数并迁移已有实例 | 🔴 不支持 | 已有实例不会自动重跑 `__init__`，新增字段或缓存需要单独迁移 |
 | 任意复杂类结构重建 | 🔴 不支持 | 继承关系或对象布局改变时，无法在线重建全部存量实例 |
 
@@ -325,11 +326,11 @@ API Server    输出处理 process_outputs → 返回结果
 | 模型前向或独立 CustomOp | 实际调度实现、注册签名、编译内联、设备图 | 注册边界保持兼容时检查是否联动 L2。已内联的普通函数需要解决编译产物失效，否则阻止发布 |
 | 跨进程逻辑 | 每个 EngineCore、相关 Worker、DP 副本和 API 入口 | 核对修改集、暂停范围和验证范围。检查各角色命中与恢复结果。[单 API 适配器](vllm_ascend_hotreload/live/host.py)目前只覆盖四个输入输出处理入口 |
 
-**如何判断路径**　[调用链分析](vllm_ascend_hotreload/live/reachability.py)结合源码、已加载的类、继承关系和对象字段，从初始化、`forward`、`capture_model`、`execute_model`、`sample_tokens` 等入口追踪依赖。同一函数可能同时被图内外调用。仅凭方法名或文件路径无法确认真实命中。
+**如何判断路径**　[调用链分析](vllm_ascend_hotreload/live/reachability.py)结合源码、已加载的类、继承关系和对象字段，从初始化、`forward`、`capture_model`、`execute_model`、`sample_tokens` 等入口追踪依赖。同一函数可能同时被图内外调用。仅凭方法名或文件路径无法确认真实命中。托管 Worker 还会核对[初始化和捕图期间的实际调用](docs/RESTART_EQUIVALENCE.zh-CN.md#worker-初始化和捕图依据)。若旧结果可能已被对象或设备图使用，仅替换后续调用的 Python 函数可能不够。
 
 **整层修改**　[联合规划](vllm_ascend_hotreload/managed/changes.py)按可恢复的执行路径组织修改。多个文件中的调用、导入、辅助函数、算子和相关图可一次切换，融合和拆分都无需逐个配对。自动解析允许一个签名包内出现上百项变更。[跨文件 60→5 及反向拆分](docs/LAYER-REPLACEMENT.zh-CN.md)已通过 CPU 仿真。
 
-**当前限制**　自动定义更新支持 1～128 个实际接收位置，路径合计不超过 8 KiB，签名 Python 包上限 256 KiB。连续更新最多保留 16 层，后续版本须覆盖前一版目标并保持绑定兼容，必要时先回滚。若在 `__init__` 中新增缓存，已有实例不会自动获得该缓存，单独切换 `execute_model` 可能无法安全执行。
+**当前限制**　自动定义更新支持 1～128 个实际接收位置，路径合计不超过 8 KiB，签名 Python 包上限 256 KiB。默认只保留直接父版，显式设置 `ASCEND_HOTRELOAD_HISTORY=multi` 才启用最多 16 层的历史，后续版本须覆盖前一版目标并保持绑定兼容，必要时先回滚。若在 `__init__` 中新增缓存，已有实例不会自动获得该缓存，单独切换 `execute_model` 可能无法安全执行。
 
 **验收示例**　修改 Scheduler 和 Worker 时，分别检查目标 EngineCore 和 Worker 的命中情况。用切换前已经创建的实例或回调执行同一输入，确认试跑时命中新代码、撤销后恢复旧行为。若函数写入持久字段，还需单独核对字段值。恢复函数引用不会自动撤销已发生的写入。
 

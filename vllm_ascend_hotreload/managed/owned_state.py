@@ -139,13 +139,50 @@ def _scratch_write(node, fields):
             and isinstance(node.targets[0], ast.Subscript) and _base(node.targets[0]) in fields)
 
 
+def scratch_aliases(fn, fields):
+    # A local slice can be mutated only when a single direct assignment
+    # dominates the call in the same block. Reassignment, other origins,
+    # aliased parameters and indirect writes retain the persistent veto.
+    aliases = {}
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        name = node.targets[0]
+        if (not isinstance(name, ast.Name) or not isinstance(node.value, ast.Subscript)
+                or _base(node.value) not in fields):
+            continue
+        if sum(isinstance(t, ast.Name) and t.id == name.id and not isinstance(t.ctx, ast.Load)
+               for t in ast.walk(fn)) != 1:
+            continue
+        for parent in ast.walk(fn):
+            block = getattr(parent, "body", None)
+            if not isinstance(block, list) or node not in block:
+                continue
+            for stmt in block[block.index(node)+1:]:
+                call = stmt.value if isinstance(stmt, ast.Expr) else None
+                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name) and call.func.value.id == name.id
+                        and call.func.attr in {"copy_", "zero_", "fill_", "add_", "mul_"}
+                        and not call.keywords):
+                    aliases[call] = ("alias", tuple(sorted(("self", ast.dump(node)))), ast.dump(call))
+    return aliases
+
+
 def writes(fn, fields):
     """Preserve the ordinary persistent-state check for every non-scratch write."""
     writes = _state_writes(fn)
     if not fields or not writes:
         return writes
     allowed = {ast.dump(n) for n in ast.walk(fn) if _scratch_write(n, fields)}
-    return [w for w in writes if w not in allowed]
+    # The alias guard also records copy_(self.other_scratch) as a
+    # potential write to its first argument. Both operands must be private.
+    copies = {ast.dump(n) for n in ast.walk(fn) if isinstance(n, ast.Call)
+              and isinstance(n.func, ast.Attribute) and n.func.attr == "copy_"
+              and len(n.args) == 1 and not n.keywords and _base(n.args[0]) in fields
+              and _base(n.func.value) in fields}
+    aliases = set(scratch_aliases(fn, fields).values())
+    return [w for w in writes if w not in allowed and w not in aliases and not (
+        isinstance(w, tuple) and w[:2] == ("alias", ("self",)) and w[2] in copies)]
 
 
 def _overwritten(fn, field):

@@ -50,12 +50,61 @@ def _foreign_dependency(processes, role, *, model_helper=None):
     return False
 
 
-async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None, grouped=False):
+def _removed_capture_dependency(process, operation):
+    """A withdrawn auxiliary module binding can only travel with an L2 owner.
+
+    This never makes the helper an independent target. The joint linker
+    must also prove the complete dependency closure and removal of aliases.
+    """
+    event = process.get("observed_lifecycle") or {}
+    issues = [item.get("reason") for item in process.get("diagnostics", ())]
+    return (operation == "delete" and process.get("role") == "worker" and process.get("pid")
+            and process.get("graphs") and not process.get("compiled")
+            and not process.get("receivers") and not process.get("references")
+            and not event.get("startup") and event.get("capture")
+            and sorted(issues) == ["CAPTURE_DEPENDENCY", "NO_LIVE_RECEIVER"])
+
+
+class Delivery:
+    """One controller-owned, single-use signed transfer for an automatic edit.
+
+    Reload by plan/trial must freeze and resolve again. Undo uses the already
+    installed immutable programs. External, shared or pre-existing grants and
+    revocation records never enter this scope.
+    """
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.path = None
+
+    def created(self, path, raw):
+        if (self.path is not None or path.parent != self.workspace.store or path.suffix != ".grant"):
+            raise ValueError("unexpected local transfer")
+        self.path, self.stat, self.raw = path, path.lstat(), raw
+
+    def close(self):
+        if self.path is None:
+            return
+        from ..live import approved
+        import os
+        path = self.path
+        if (approved._private(self.workspace.store) != path.parent or
+                not os.path.samestat(path.lstat(), self.stat) or
+                approved._read(path, len(self.raw), secret=True) != self.raw or
+                not os.path.samestat(path.lstat(), self.stat)):
+            raise ValueError("changed local transfer")
+        path.unlink()
+        self.path = self.raw = None
+
+
+async def resolve(workspace, msg, revision, lookup, *, approval=None, current=None, frozen=None, grouped=False, delivery=None,
+                  reconcile=False):
     from ..live.family import definition_site, receiver_budget
     if workspace is None:
         raise Rejected("WORKSPACE_NOT_ENROLLED", "start the service with --workspace DIR")
     automatic = bool(msg.get("auto_resolve"))
     snapshot = frozen or await asyncio.to_thread(freeze, workspace, msg["worktree"], complete=automatic)
+    logical, restore, symbols = snapshot, frozenset(), frozenset()
     parents = {}
     if current:
         # The imported bytecode is now deliberately different from Git HEAD.
@@ -74,6 +123,9 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                 and previous.get("validation") == "unchanged_baseline"):
             raise error
         parents = {(m["path"], m["qualname"]): m for m in previous["definitions"]}
+        if reconcile:
+            from ..atomic.reconcile import union
+            snapshot, restore, symbols = await asyncio.to_thread(union, workspace, logical, previous)
     # Keep the user's exact snapshot identity for retry, stale workspace
     # and rollback. Only the linker sees the recipe's frozen callers,
     # unchanged dependencies and generated private receipts.
@@ -89,7 +141,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         from .changes import resolve_group, withdrawn_additions
         if not snapshot.files:
             raise error
-        edits, bundle = await resolve_group(linked, workspace, lookup)
+        edits, bundle = await resolve_group(linked, workspace, lookup, restore=symbols)
         # A trial after a publication compares clipped tiles with the serving
         # limit, which can differ from the original checkout.
         limits = {v["symbol"]: v["after"] for v in previous["changes"] if v["kind"] == "constant"}
@@ -119,7 +171,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
             raise error
     else:
         try:
-            edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval)
+            edits = await asyncio.to_thread(analyze, snapshot, allow_triton=automatic and not approval, restore=restore)
         except NeedsRebuild as exc:
             fatal = {"INITIALIZER_DEPENDENCY", "PERSISTENT_WRITE", "REQUIRES_RESTART", "BUILD_REQUIRED"}
             if not any(row.role == "extension" for row in linked.files):
@@ -137,7 +189,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                     or any(item["code"] in fatal and not candidate(item) for item in exc.report["blockers"])):
                 raise
             from .changes import resolve_group
-            edits, bundle = await resolve_group(linked, workspace, lookup)
+            edits, bundle = await resolve_group(linked, workspace, lookup, restore=symbols)
             writers = {(item["path"], item["symbol"]) for item in exc.report["blockers"]
                        if item["code"] == "PERSISTENT_WRITE"}
             if writers:
@@ -149,12 +201,12 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         raise error
     if not edits:
         return {"code": "NOOP", "revision": revision, "snapshot": snapshot.id}
-    if msg.get("joint") and bundle is None:
+    if (msg.get("joint") or (msg.get("atomic") and len(edits) == 1 and edits[0][0].kind == "triton")) and bundle is None:
         # Explicitly take the complete linker route before issuing a narrow
         # grant. Keep constructor, persistent-state and receiver checks above.
         from .changes import resolve_group
-        edits, bundle = await resolve_group(linked, workspace, lookup)
-    elif len(edits) == 1 and edits[0][0].kind == "triton":
+        edits, bundle = await resolve_group(linked, workspace, lookup, restore=symbols)
+    elif not msg.get("atomic") and len(edits) == 1 and edits[0][0].kind == "triton":
         from .source_plan import bind_edits
         result = await bind_edits(workspace, {}, [edits[0][0]], 0, lookup, whole_triton=True)
         if result is not None and result["code"] != "NO_LIVE_TARGET":
@@ -165,6 +217,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         from .changes import resolve_group
         edits, bundle = await resolve_group(linked, workspace, lookup)
     blocked, methods, members, targets, bindings = [], [], [], set(), []
+    capture_dependencies = set()
     if bundle:
         # A large closure can contain many private launchers and imports.
         # Reject oversized batches before issuing per-definition lookups,
@@ -214,8 +267,12 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                         blocked.append({"path": group["path"], "symbol": key, "code": "METHOD_OWNER_UNVERIFIED"})
                     method.update(identity=identity, receivers=sorted(row.get("matches", [])),
                                   guards=[p["guard"] for p in checked if p.get("guard")])
+                linked = {p["pid"] for p in row.get("processes", ())
+                          if _removed_capture_dependency(p, item["operation"])}
+                capture_dependencies.update(linked)
                 if row.get("code") != "OK" or any(
-                        p.get("incomplete") or p["role"] != "worker" and
+                        p.get("incomplete") and not _removed_capture_dependency(p, item["operation"])
+                        or p["role"] != "worker" and
                         (p["receivers"] or p["references"] or p.get("operator_user")
                          or p.get("module_function") and not _local_worker(p, row["processes"]))
                         or item["operation"] == "delete" and p["references"]
@@ -330,6 +387,14 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         bindings.append((identity, paths, guards))
         members.append({**edit.summary(), "role": role, "matched_sites": len(paths), "receivers": list(paths),
                         "dependencies": file["dependencies"], "processes": processes})
+    if capture_dependencies:
+        # Do not let an off-stream capture dependency authorize L0, even if
+        # another process has a matching model receiver.
+        owners = {p["pid"] for m in members if m["role"] == "worker" for p in m["processes"]
+                  if p["role"] == "worker" and p.get("graphs") and p.get("graph_sensitive")
+                  and p.get("guard") and not p.get("compiled") and not p.get("incomplete")}
+        if not capture_dependencies <= owners:
+            raise NeedsRebuild(snapshot, [{"code": "CAPTURE_DEPENDENCY"}])
     if blocked:
         # A plain definition can be a helper without an independent receiver.
         # Retry once from the same frozen bytes, before any publication.
@@ -340,7 +405,7 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
                 and not any(p.get("operator_user") for b in blocked for p in b["processes"])):
             try:
                 return await resolve(workspace, {**msg, "joint": True}, revision, lookup,
-                                     frozen=snapshot, grouped=grouped)
+                                     frozen=snapshot, grouped=grouped, delivery=delivery, reconcile=reconcile)
             except NeedsRebuild as exc:
                 for item in blocked:
                     item["attempt"] = "direct"
@@ -395,13 +460,16 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         from .restart_reference import authorized
         pin = await asyncio.to_thread(authorized, approval, snapshot.id, paths)
     try:
-        site = definition_site(paths, snapshot.id, pin)
+        site = definition_site(paths, logical.id, pin)
     except ValueError as exc:
         raise NeedsRebuild(snapshot, [{"code": "INVALID_SCOPE", "reason": str(exc)}]) from exc
+    from .trial_effects import trial_effects
+    effects = await asyncio.to_thread(trial_effects, snapshot, members, (bundle or {}).get("owned_state"))
     payload = "\n".join([
         "from vllm_ascend_hotreload.managed.source import method_factory",
-        f"__rsi_snapshot__ = {snapshot.id!r}",
+        f"__rsi_snapshot__ = {logical.id!r}",
         f"__rsi_bindings__ = {tuple(bindings)!r}",
+        *([f"__rsi_trial_state__ = {effects!r}"] if effects else []),
         *([f"__rsi_bundle__ = {bundle!r}"] if bundle else []),
         "__rsi_methods__ = (", *methods, ")",
         "def replace(original, *args, **kwargs):",
@@ -412,11 +480,19 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
     if bundle and bundle.get("artifacts"):
         from .extensions import publish
         await asyncio.to_thread(publish, workspace, bundle["artifacts"], build_root=build_root)
-    spec = {"kind": "python", "site": site, "variant": workspace.publish(_ForwardGroup(payload), site),
+    opts = {"on_create": delivery.created} if delivery is not None and automatic and not approval else {}
+    spec = {"kind": "python", "site": site, "variant": workspace.publish(_ForwardGroup(payload), site, **opts),
             "targets": paths}
-    source = {**snapshot.report(), "base_commit": workspace.base, "scope": "complete_worktree",
+    source = {**logical.report(), "base_commit": workspace.base, "scope": "complete_worktree",
               "strategy": "swap_definition", "definitions": members, "excluded_files": 0,
               "validation": "unchanged_baseline"}
+    if capture_dependencies:
+        source["requires_recapture"] = True
+    if reconcile:
+        source["reconciled"] = True
+        source["reconciled_files"] = [f.path for f in snapshot.files if f.role == "python"]
+    if effects:
+        source["trial_state"] = [dict(receiver=r, kind=k, field=p) for r, k, p in effects]
     if automatic:
         source["auto_resolve"] = True
     if msg.get("joint"):
@@ -470,6 +546,8 @@ async def resolve(workspace, msg, revision, lookup, *, approval=None, current=No
         source.update(parent_lineage=[*previous.get("parent_lineage", []), current["spec"]["variant"]],
                       parent_site=current["spec"]["site"], parent_targets=len(current["spec"]["targets"]),
                       parent_definitions=len(parents), parent_strategy=previous["strategy"])
+        if "_live_lineage" in current:
+            source.update(parent_lineage=current["_live_lineage"], history_policy="single")
         captured = set(current["runtime"].get("capture_targets", ()))
         if current["runtime"].get("recapture"):
             if not captured:

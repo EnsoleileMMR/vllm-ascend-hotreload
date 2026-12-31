@@ -101,7 +101,12 @@ def summarize(outputs, spec):
 
 
 class Probe:
-    def __init__(self, spec, expected, out):
+    def __init__(self, spec, expected, out, *, coverage=None):
+        self.coverage = coverage
+        if coverage:
+            out["phase_coverage"] = {"status": "NOT_RUN"}
+            if coverage == "diff":
+                out["diff_coverage"] = {"status": "NOT_RUN"}
         self.spec = spec
         self.expected = expected
         self.checks = out["workload"] = {"id": digest(spec)}

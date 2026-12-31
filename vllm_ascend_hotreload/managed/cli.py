@@ -45,6 +45,8 @@ def serve_arguments(parser, *, quick=False):
     parser.add_argument("--workspace", help="isolated Git checkout (created if missing)" if quick else
                         "trust code edits from this separate local Git checkout")
     parser.add_argument("--boot-worktree", help="cold boot a private snapshot of this trusted checkout")
+    parser.add_argument("--store", help="private absolute path to the stable checkpoint library")
+    parser.add_argument("--from-checkpoint", help="start an isolated service from this stable checkpoint ID")
     parser.add_argument("--restart-profile", help="same release ID for fresh target and hot deployment")
     parser.add_argument("--restart-ref", type=Path, metavar="FILE_OR_DIR",
                         help="trusted receipt or private directory containing <snapshot>.json cold references")
@@ -69,7 +71,10 @@ def launch(args, *, quick=False):
                  limits_ref=args.limits_ref,
                  boot_worktree=args.boot_worktree, restart_profile=args.restart_profile,
                  restart_ref=args.restart_ref, auto_workspace=quick and not args.boot_worktree,
-                 native_dir=getattr(args, "native_dir", None), native_builder=getattr(args, "native_builder", None))
+                 native_builder=getattr(args, "native_builder", None),
+                 native_dir=getattr(args, "native_dir", None),
+                 **({"checkpoint_store": args.store} if getattr(args, "store", None) else {}),
+                 **({"checkpoint_id": args.from_checkpoint} if getattr(args, "from_checkpoint", None) else {}))
 
 
 def parse(argv):

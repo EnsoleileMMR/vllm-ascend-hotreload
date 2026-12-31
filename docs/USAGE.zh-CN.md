@@ -36,14 +36,14 @@ hr try --target dev --request-id exp-01
 
 | 目标 | 命令 | 结果 |
 |---|---|---|
-| 只验证功能 | `hr try --target dev --benchmark 0 --request-id exp-02` | 执行验证和恢复，跳过性能测量 |
+| 同时测量性能 | `hr try --target dev --benchmark 3 --request-id exp-02` | 每个阶段加测 3 次。默认 0 次，只执行验证和恢复 |
 | 限制更新成本 | `hr reload --target dev --dry-run --max-level L1` | 预演时拒绝超出允许层级的计划。真正执行时也要传入该选项 |
 | 仅保留已验证版本 | `hr reload --target dev --trial exp-01` | 核对原会话、版本和候选快照，通过后返回 `COMMITTED` |
 | 只接受有性能收益的试验 | `hr reload --target dev --trial exp-01 --require-gain` | 仅当试验结论为 `IMPROVEMENT` 时允许发布 |
 | 直接验证并保留当前修改 | `hr reload --target dev` | 无需先跑性能试验 |
 | 撤销上一次正式发布 | `hr rollback --target dev` | 成功返回 `ROLLED_BACK`，保留磁盘上的修改 |
 
-上表的三种发布方式按目标选一种。回滚面向已保留的运行时版本。连续保留多个版本时按逆序撤销，适用条件见[连续调优](JOINT.zh-CN.md#在已保留的版本上继续调优)。
+上表的三种发布方式按目标选一种。回滚面向已保留的运行时版本。默认只允许回退到直接父版。试跑和失败更新不会消耗这次机会。显式选择多级模式后可按逆序撤销，适用条件见[连续调优](JOINT.zh-CN.md#在已保留的版本上继续调优)。
 
 ## 3. Agent 如何判断下一步
 
@@ -63,7 +63,7 @@ hr try --target dev --request-id exp-01
 }
 ```
 
-这里两个 Worker 均命中，校验通过并恢复。性能数据不足以证明改善。更新本身用了约 0.24 秒，暂停接单约 8.86 秒，命令总计约 9.50 秒。三者独立计时，不能相加。普通试验默认每阶段采样 3 次，可选 3 到 15 次。配对验证或使用已批准冷启动参考的场景默认只验证。
+这里两个 Worker 均命中，校验通过并恢复。性能数据不足以证明改善。更新本身用了约 0.24 秒，暂停接单约 8.86 秒，命令总计约 9.50 秒。三者独立计时，不能相加。这个示例启用了性能测量。普通试验默认关闭测量，显式 `--benchmark` 可选 3 到 15 次。`--full` 用于输出完整回执。验证等级、严格 Token 判定、独立精度与性能验收见 [Verifier](VERIFIER.zh-CN.md)。
 
 | 回执信号 | Agent 的下一步 |
 |---|---|

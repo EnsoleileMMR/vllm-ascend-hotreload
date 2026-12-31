@@ -305,6 +305,7 @@ class RevisionResources(unittest.TestCase):
             transaction._check_execution(initial, initial, [observed], plan, False, False)
             with patch.dict(candidate._private_binaries, clear=True), self.assertRaises(transaction.Refused):
                 transaction._check_execution(initial, initial, [participant.status()], plan, False, False)
+            participant.transition("seal", {"tx": "workspace"})
             participant.transition("commit", {"tx": "workspace"})
         self.assertNotIn("_record", vars(candidate))
         candidate.restore()

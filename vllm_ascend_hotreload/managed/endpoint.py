@@ -34,9 +34,13 @@ class ManagedEndpoint:
         try:
             gate = Gate(capacity=int(os.getenv("ASCEND_HOTRELOAD_QUEUE_CAPACITY", "256")),
                         timeout=int(os.getenv("ASCEND_HOTRELOAD_QUEUE_TIMEOUT", "90")))
+            if os.getenv("ASCEND_HOTRELOAD_CHECKPOINT_BOOT"):
+                gate.open = False
             app.add_middleware(Admission, gate=gate, exempt_management=False)
             self.gate = gate
         except Exception as exc:
+            if os.getenv("ASCEND_HOTRELOAD_CHECKPOINT_BOOT"):
+                raise
             self.info = {"restrictions": ["admission_install_failed"], "error": type(exc).__name__}
             LOG.exception("Admission unavailable, leaving native serving enabled")
 
@@ -70,6 +74,11 @@ class ManagedEndpoint:
         except Exception as exc:
             self.info = {"restrictions": ["adapter_initialization_failed"], "error": type(exc).__name__}
             LOG.exception("Hot reload unavailable, leaving native serving enabled")
+        if os.getenv("ASCEND_HOTRELOAD_CHECKPOINT_BOOT"):
+            # An explicitly selected cold restore must never fall back to serving
+            # with an unconfirmed source tree or with no admission controller.
+            from ..atomic.startup import confirm
+            await confirm(self.control)
         try:
             from vllm.plugins.endpoint_plugins.interface import start_endpoint_plugins  # noqa: F401
         except ImportError:
@@ -125,24 +134,62 @@ class ManagedEndpoint:
             return await self.api_member.handle(action, msg["body"])
         c = self.control
         if action == "snapshot":
+            from ..live.definition_history import snapshot
             return {**self.info, "instance": self.instance, "pid": os.getpid(),
                     "operation": progress_snapshot(c),
                     "code": ("READ_ONLY" if not c else "RECOVERY_REQUIRED" if c.quarantined
-                             else "BUSY" if c.lock.locked() else "READY"),
+                             else "BUSY" if c.lock.locked() or getattr(c, "_waiting_release", None)
+                             or getattr(getattr(c, "_atomic", None), "slot", None) else "READY"),
                     "revision": c.epoch if c else None,
                     "requests": c.gate.requests if c else None,
                     "admission": c.gate.snapshot() if c else None,
                     "publications": [{"request_id": rid, "spec": spec} for rid, spec in c.history] if c else [],
-                    "rollback_target": c.history[-1][0] if c and c.history else None}
+                    **snapshot(c)}
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
+        if isinstance(action, str) and action.startswith("v3."):
+            from ..atomic.service import handle
+            if msg.get("instance") != self.instance or type(msg.get("body")) is not dict:
+                return {"code": "STALE_INSTANCE"}
+            return await handle(c, action[3:], msg["body"])
+        if getattr(c, "_atomic_mode", False) and action not in (
+                "plan", "sites", "source_targets", "receipt", "verification-weights", "verification-state",
+                "boot-check", "kv", "v2.status", "v2.isolate"):
+            return {"code": "INCOMPATIBLE_HISTORY", "reason": "this session uses protocol 3 for writes"}
+        if isinstance(action, str) and action.startswith("v2."):
+            from ..live.tool_service import handle
+            if msg.get("instance") != self.instance or type(msg.get("body")) is not dict:
+                return {"code": "STALE_INSTANCE"}
+            return await handle(c, action[3:], msg["body"])
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
-                          "limits-reference", "restart-reference", "boot-check"):
+                          "limits-reference", "restart-reference", "boot-check", "verification-state", "verification-explore",
+                          "verification-weights", "verify-last", "verify-active"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}
         if type(msg.get("body")) is not dict:
             return {"code": "INVALID_REQUEST"}
+        if action in ("verify-active", "verify-last"):
+            from ..verifier.active import verify, last
+            body = msg["body"]
+            if set(body) - {"detail"} or type(body.get("detail", False)) is not bool:
+                return {"code": "INVALID_FIELDS"}
+            if action == "verify-last":
+                if hasattr(c, "_tool_evidence"):
+                    from ..verifier.tools import last
+                return last(c, detail=body.get("detail", False))
+            return await verify(c, detail=body.get("detail", False))
+        if action == "verification-weights":
+            if not c.audit or msg["body"]:
+                return {"code": "UNSUPPORTED", "reason": "full byte audit disabled or invalid request"}
+            _, result = await c.handle("audit", {})
+            return result
+        if action == "verification-explore":
+            from ..verifier.full.explore import run
+            return await run(c, msg["body"])
+        if action == "verification-state":
+            from ..verifier.full.idle import snapshot
+            return await snapshot(c)
         if action == "boot-check":
             from .boot import check
             return await check(c)

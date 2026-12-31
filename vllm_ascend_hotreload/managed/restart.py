@@ -274,6 +274,102 @@ def call_paths(edges, roots):
     return paths
 
 
+def _alias_bindings(dest, expr, origin, bindings, root):
+    if isinstance(dest, ast.Name):
+        bindings.append((dest.id, root(expr)[0], origin))
+    elif isinstance(dest, (ast.Tuple, ast.List)):
+        values = (expr.elts if isinstance(expr, (ast.Tuple, ast.List)) and len(expr.elts) == len(dest.elts)
+                  else [expr] * len(dest.elts))
+        for item, value in zip(dest.elts, values):
+            _alias_bindings(item, value, origin, bindings, root)
+
+
+def _borrowed_writes(node):
+    """Conservative check for newly introduced writes through local storage aliases.
+
+    This is an admission rule for trusted edits, not a proof of Python purity.
+    CPU mirror adapters retain their own specialized numpy ownership checks.
+    """
+    views = {"detach", "view", "view_as", "as_strided", "narrow", "select", "expand",
+             "transpose", "reshape", "reshape_as", "permute", "unflatten", "flatten",
+             "squeeze", "unsqueeze", "contiguous", "to", "float", "half", "bfloat16",
+             "parameters", "named_parameters", "buffers", "named_buffers", "get_parameter", "get_buffer",
+             "get_submodule", "named_modules", "modules", "storage", "untyped_storage", "state_dict",
+             "numpy", "view_as_real", "swapaxes", "unbind", "split", "chunk", "values", "items"}
+    changes = {"append", "extend", "insert", "clear", "discard", "remove", "pop", "add",
+               "setdefault", "update", "__setitem__", "__setattr__", "__delattr__"}
+    state_changes = {"load_state_dict", "register_parameter", "register_buffer", "reset_parameters", "train",
+                     "eval", "zero_grad", "add_module", "set_submodule"}
+    aliases = {"self": {"self"}, "cls": {"cls"}}
+
+    def root(expr):
+        view = False
+        while True:
+            if isinstance(expr, (ast.Attribute, ast.Subscript)):
+                expr = expr.value
+            elif (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                  and expr.func.attr in views):
+                expr, view = expr.func.value, True
+            elif (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.args
+                  and expr.func.id in ("getattr", "next", "iter", "enumerate", "list", "tuple", "vars")):
+                expr, view = expr.args[0], True
+            else:
+                return (expr.id if isinstance(expr, ast.Name) else None), view
+
+    bindings, writes = [], []
+
+    for part in ast.walk(node):
+        if isinstance(part, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = part.targets if isinstance(part, ast.Assign) else (part.target,)
+            for dest in targets:
+                _alias_bindings(dest, part.value, ast.dump(part), bindings, root)
+        if isinstance(part, (ast.For, ast.comprehension)):
+            _alias_bindings(part.target, part.iter, ast.dump(part.iter), bindings, root)
+        if isinstance(part, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            for target in ast.walk(part):
+                if isinstance(target, ast.Subscript) and isinstance(target.ctx, (ast.Store, ast.Del)):
+                    writes.append((part, target, False))
+                if isinstance(part, ast.AugAssign) and target is part.target and isinstance(target, ast.Name):
+                    writes.append((part, target, True))
+        if isinstance(part, ast.Call):
+            f = part.func
+            if isinstance(f, ast.Attribute) and (f.attr.endswith("_") or f.attr in changes):
+                writes.append((part, f.value, False))
+            if isinstance(f, ast.Attribute) and f.attr in state_changes:
+                writes.append((part, f.value, True))
+            # torch.nn.init.zeros_(self.weight), unbound Tensor.copy_ and
+            # imported functional variants all mutate their first argument.
+            name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+            if name.endswith("_") and part.args:
+                writes.append((part, part.args[0], True))
+            for kw in part.keywords:
+                if kw.arg == "out":
+                    writes.append((part, kw.value, True))
+    if not writes:
+        return []
+    # Record alias origin as well as the mutation. Changing only the source
+    # of a retained alias must invalidate the old proof. Bound the analysis.
+    for _ in range(32):
+        changed = False
+        for name, source, statement in bindings:
+            if source in aliases:
+                paths = aliases.setdefault(name, set())
+                old = len(paths)
+                paths.update(aliases[source])
+                paths.add(statement)
+                changed |= len(paths) != old
+        if not changed:
+            break
+    else:
+        raise Rejected("PERSISTENT_WRITE", "alias chain exceeds safety budget")
+    out = []
+    for statement, expr, always in writes:
+        name, view = root(expr)
+        if name in aliases and (always or view or name not in ("self", "cls")):
+            out.append(("alias", tuple(sorted(aliases[name])), ast.dump(statement)))
+    return out
+
+
 def _state_writes(node):
     """Reject changed direct mutations of persistent fields, even in a runtime method."""
     def rooted(expr):
@@ -288,6 +384,7 @@ def _state_writes(node):
     outputs.difference_update(n.id for n in ast.walk(node) if isinstance(n, ast.Name)
                               and isinstance(n.ctx, (ast.Store, ast.Del)))
     result = []
+    result.extend(_borrowed_writes(node))
     # ast.walk is breadth first. Wrapping an unchanged write in an if block
     # must not reorder it relative to the next write in the source.
     for part in sorted(ast.walk(node), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0))):
@@ -373,7 +470,7 @@ def _probe_thresholds(module, old, new):
     return sorted(replaced | added)
 
 
-def analyze(snapshot, *, allow_triton=False):
+def analyze(snapshot, *, allow_triton=False, restore=frozenset()):
     edits, blockers = [], []
     for f in snapshot.files:
         if f.role == "support":
@@ -389,7 +486,7 @@ def analyze(snapshot, *, allow_triton=False):
             blockers.append({"path": f.path, "code": "MODULE_" + f.operation.upper()})
             continue
         try:
-            changes = analyze_all(f.path, f.before, f.after, complete=True)
+            changes = analyze_all(f.path, f.before, f.after, complete=True, restore=restore)
         except Rejected as exc:
             blockers.append(_blocker(f, exc))
             continue
