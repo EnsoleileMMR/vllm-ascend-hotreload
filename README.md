@@ -601,6 +601,7 @@ python -m tools.triton_coverage /path/to/vllm_ascend --check-plans > coverage.cs
 
 | 我要做什么 | 从哪里开始 |
 |---|---|
+| 按需取证、单级回退与稳定检查点 | [V3 接口](docs/agent-tools-v3.zh-CN.md) · [八类取证](docs/verifier-selectors-v3.zh-CN.md) · [源码边界](docs/V3-BOUNDARIES.zh-CN.md) |
 | 让 Agent 自动试验、按结果保留或撤销 | [使用指南](docs/USAGE.zh-CN.md) · [自定义输入与精度参考](docs/WORKLOAD.zh-CN.md) |
 | 同时改 Python、Triton、Ascend C | [联合修改实例](docs/JOINT.zh-CN.md) · [构建和加载原生算子](docs/USAGE.zh-CN.md#在开发服务运行时编译并试用-ascend-c) |
 | 了解多进程事务、调度器和回滚 | [中文架构](docs/ARCHITECTURE.zh-CN.md) · [托管控制器](docs/MANAGED.md) |

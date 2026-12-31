@@ -7,14 +7,14 @@ from ..managed.planner import Rejected, digest
 from ..managed.tools import _freeze
 from . import planning, sources, control
 from .protocol import Invalid, require
-from .store import Store
+from ..rollback.store import Store
 
 
 def library(ctl):
     if not hasattr(ctl.atomic, "library"):
         from pathlib import Path
         import os
-        from .store import ENV
+        from ..rollback.store import ENV
         destination = Path(os.environ.get(ENV, ctl.folder.parent / "checkpoints"))
         require(not ctl.workspace or not destination.resolve().is_relative_to(ctl.workspace.root),
                 "store must be outside the workspace", "UNTRUSTED_SOURCE")

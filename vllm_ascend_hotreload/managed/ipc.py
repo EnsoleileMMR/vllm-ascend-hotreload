@@ -9,6 +9,7 @@ import socket
 import stat
 import struct
 
+from ..contracts.directory import private as private
 from ..contracts.wire import MAX_IN as MAX_IN, MAX_OUT as MAX_OUT, decode as decode, encode as encode
 
 MANAGED = "ASCEND_HOTRELOAD_SESSION"
@@ -16,17 +17,6 @@ CONTROL = "control.sock"
 # Only a complete, digest-bound definition inventory may use this headroom
 # between the local controller and its frontends. CLI inputs stay at MAX_IN.
 _MAX_SCOPED_IN = 128 * 1024
-
-
-def private(path: Path, *, create=False) -> Path:
-    if not path.is_absolute():
-        raise ValueError("management path must be absolute")
-    if create:
-        path.mkdir(mode=0o700, exist_ok=True)
-    st = path.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
-        raise ValueError("private per-user management directory required")
-    return path
 
 
 def home(*, create=False) -> Path:

@@ -5,7 +5,7 @@ import sys
 
 from . import sources
 from .protocol import require, Invalid
-from .store import Store, ENV, checksum
+from ..rollback.store import Store, ENV, checksum
 from ..managed.checkout import _git
 from ..managed.ipc import MANAGED, encode, decode
 from ..managed.restart import materialize

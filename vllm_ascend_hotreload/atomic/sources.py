@@ -7,7 +7,7 @@ import stat
 import sys
 
 from .protocol import require
-from .store import checksum, LIMIT
+from ..rollback.store import checksum, LIMIT
 from ..managed.checkout import PACKAGES, _locate
 from ..managed.planner import digest
 from ..managed.restart import File, Snapshot, _baseline

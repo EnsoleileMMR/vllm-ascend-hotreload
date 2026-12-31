@@ -7,7 +7,7 @@ import subprocess
 import sys
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from vllm_ascend_hotreload.contracts import identity, wire
 from vllm_ascend_hotreload.contracts.messages import Invalid
@@ -45,9 +45,10 @@ class Boundaries(unittest.TestCase):
 
     def test_imports_without_service_or_accelerator(self):
         for names, excluded in [
-                ("verifier.v3.window verifier.v3.recorded verifier.v3.reports",
+                ("verifier.client verifier.v3.window verifier.v3.recorded verifier.v3.reports",
                  "live managed atomic rollback tools verifier.light verifier.full"),
-                ("rollback.checks rollback.history rollback.receipts", "live managed atomic verifier tools"),
+                ("rollback.client rollback.checks rollback.history rollback.receipts rollback.store",
+                 "live managed atomic verifier tools"),
                 ("atomic.observe atomic.service", "verifier.tools verifier.light verifier.active live.candidate")]:
             code = """
 import importlib, sys
@@ -106,6 +107,29 @@ for name in [pkg + s for s in sys.argv[3].split()] + ['vllm', 'torch', 'torch_np
         self.assertEqual(book.reports["one"].read()["facts"][0]["rank"], 0)
         book.save_report(None, {"evidence_id": "two"})
         self.assertEqual(book.retention("one")["evicted_by"], "REPORT_LIMIT")
+
+
+class Clients(unittest.IsolatedAsyncioTestCase):
+    async def test_one_command_per_operation(self):
+        from vllm_ascend_hotreload.tools import Verifier, Rollback
+        from vllm_ascend_hotreload.atomic import checkpoint_client, store
+        from vllm_ascend_hotreload.rollback import client, store as checkpoints
+        self.assertIs(checkpoint_client.Checkpoints, client.Checkpoints)
+        self.assertIs(store.Store, checkpoints.Store)
+        verifier, rollback = Verifier("dev", protocol=3), Rollback("dev", protocol=3)
+        verifier.call = AsyncMock(return_value={"code": "NOT_HIT"})
+        rollback.call = AsyncMock(return_value={"code": "RECOVERY_BLOCKED"})
+        answer = await verifier.collect(binding=True, objects=["x"])
+        self.assertEqual(answer["code"], "NOT_HIT")
+        verifier.call.assert_awaited_once_with("collect", objects=["x"], selection={"binding": True},
+                                              view_version=1)
+        rollback.call.assert_not_awaited()
+        await rollback.checkpoints.preflight("stable")
+        rollback.call.assert_awaited_once_with("checkpoint.restore", checkpoint_id="stable", dry_run=True)
+        rollback.call.reset_mock()
+        await rollback.preflight(point_id="parent")
+        rollback.call.assert_awaited_once_with("rollback.preflight", point_id="parent")
+        verifier.call.assert_awaited_once()
 
 
 class RecoveryPoint(unittest.TestCase):
