@@ -137,7 +137,7 @@ class ManagedEndpoint:
         if not c:
             return {"code": "UNSUPPORTED", **self.info}
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
-                          "limits-reference", "restart-reference", "boot-check"):
+                          "limits-reference", "restart-reference", "boot-check", "agent_worker"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}

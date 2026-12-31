@@ -96,6 +96,7 @@ hr serve --policy agent  -- vllm serve MODEL
 | 选择多个文件的全部匹配模型入口 | `hr try --file a.py --file b.py --all-matches` |
 | 跳过源码推断，直接提交运行时变更 | `hr reload --runtime-spec change.json` |
 | 自行决定更新方法和范围 | `hr reload --agent-action update -- python my_update.py` |
+| 在已运行的 Worker 内自行操作任意对象，无需指定入口 | `hr reload --worker-action action.py` |
 | 自行决定重启哪些组件 | `hr reload --agent-action restart -- python my_restart.py` |
 
 文件名、入口及脚本均为示例。`--file` 复用已有的定向更新能力，支持 1～8 个已跟踪 Python 文件。`--all-matches` 用于模型 forward。`--runtime-spec` 接收执行器原生 JSON（例如已有站点的 kind、site、variant）。这些路线仍由运行时核验并执行。多服务时用 `--target NAME` 指定目标，可用 `--session ID --expected-revision N` 核对当前版本。
@@ -113,6 +114,65 @@ hr serve --policy agent  -- vllm serve MODEL
 | 参与开发 | [设计理念](#设计理念) → [架构演进](#架构演进) → [当前在建能力](#当前在建能力) → [共建指南](#共建指南) |
 | 核对证据 | [联合实测](#联合实测) · [代码入口](#代码入口) · [本地复核](#本地复核) |
 | 一次替换整层算子 | [从 60 个算子融合到 5 个](docs/LAYER-REPLACEMENT.zh-CN.md) · [设备程序与资源预算](docs/DEVICE-PROGRAMS.zh-CN.md) · [图恢复和实测边界](docs/RUNTIME-RELOAD.zh-CN.md) |
+
+### Agent 自主控制 Worker（本地试用）
+
+启动时仍然二选一。Strict 默认不接受脚本。用 `hr serve --policy agent -- vllm serve MODEL` 启动可信实验环境后，可自行选择以下工具。
+
+| 目标 | 命令 | 恢复责任 |
+| --- | --- | --- |
+| 自动规划、更新、验证 | `hr try` | HR |
+| 替换一个已知入口 | `hr try --worker-hook candidate.py --site model.forward` | HR 恢复绑定和图 |
+| 直接操作 Worker，自行决定范围和重捕策略 | `hr reload --worker-action action.py` | Agent 编写恢复脚本 |
+| 在 CLI 所在机器执行部署命令或重启 | `hr reload --agent-action restart -- python restart.py` | Agent |
+
+**权限与范围**　仅对可信脚本使用自主模式。脚本以 Worker 权限运行，无沙箱。所有 Worker 需要共享当前私有会话目录。只冻结指定脚本，外部导入和工作区其他文件不随脚本更新。自主操作适用于能统一排空请求的独立服务，尚不协调 P/D 对端。跨服务操作由 Agent 用外部部署工具协调。
+
+`--worker-action` 不经过 Diff、Resolver、受管入口匹配、数值校验或自动回滚。HR 排空请求、同步设备，向每个 Worker 分发同一脚本的指纹，收齐回执后恢复接收请求。每个进程调用一次 `run(worker, tools)`。先用下面的 `action.py` 观察环境。
+
+```python
+def run(worker, tools):
+    model = tools.runner.get_model()
+    return {"rank": worker.rank, "model_type": type(model).__name__,
+            "known_sites": len(tools.sites), "state_keys": list(tools.state)}
+```
+
+```bash
+hr reload --worker-action action.py --request-id inspect-001
+```
+
+脚本可从 `worker` 或 `tools.runner` 自行定位对象，不要求对象存在于 `tools.sites`。用 `tools.snapshot()` 查看当前状态，`tools.programs` 访问受管程序登记表。用每个 Worker 私有的 `tools.state` 保存原引用，后续脚本可读取、恢复并清理它们。该字典随进程退出丢失。影响图内执行时由脚本决定是否调用 `tools.graphs.recapture()`。涉及集合通信或重捕时，所有参与 Rank 必须保持操作顺序一致。
+
+- 返回每个 Rank 的 JSON 结果，单份最多 16 KiB。查看 `evidence.ranks`，包括可能的 `result_error`。`WORKER_ACTION_RETURNED` 只表示调用已返回，`verified=false`。自行验证执行命中、数值和性能。
+- 每次新操作使用新请求 ID。同 ID 重试可返回历史回执，`replayed=true` 不代表重新执行。操作完成后 `agent_generation` 递增，已缓存的计划和此前的试验发布凭证失效。受管发布版本号不变。`hr rollback` 不会撤销自主操作。恢复受管工作前先由脚本还原自定义状态。
+- 脚本抛异常或部分 Rank 状态不明时，可能隔离服务并返回 `RECOVERY_REQUIRED`。先核对回执和服务状态，再通过外部操作恢复或重启。HR 不会自行重启。
+
+### Agent 自选 Worker 入口（本地试用）
+
+启动策略仍然只有 Strict 和 Agent。先执行 `hr inspect --prefix model. --resources` 查询实际可用的入口及各 Worker 的图、内存和受管程序快照。用 `--after` 传入上一页的 `next_after`。这一步不会运行候选代码。自动规划遇到阻塞时，Agent 可以直接为一个已发现的入口编写候选实现，无需修改 HR 或提供完整的上游依赖链。
+
+以单独的 `candidate.py` 为例，下面的透传函数用于检查调用链。
+
+```python
+def build(worker, owner, original):
+    # original 已绑定到原实例，调用时无需重复传 self。
+    def forward(*args, **kwargs):
+        return original(*args, **kwargs)
+    return forward
+```
+
+```bash
+hr inspect --prefix model.forward --resources
+hr reload --worker-hook candidate.py --site model.forward --dry-run
+hr try --worker-hook candidate.py --site model.forward --benchmark 0 --full
+# 如需保留，另行发布。完成后可用 hr rollback 撤销最近一次发布。
+hr reload --worker-hook candidate.py --site model.forward
+hr rollback
+```
+
+- 仅在可信的本地隔离环境使用 `hr serve --policy agent`。脚本以 Worker 权限运行，没有沙箱。所有 Worker 需要能读取同一私有会话目录。只冻结指定脚本与入口，脚本导入的其他文件、工作树里的改动不会自动打包或热更新。
+- `--dry-run` 检查入口和脚本指纹，不调用 `build`。执行时各 Worker 在准备阶段调用工厂。返回值必须是匹配原调用协议的可调用对象。HR 沿用入口绑定、图重捕、命中校验和事务恢复。回放某个入口只证明该入口被调用，具体内核仍需另行验证。
+- 只创建候选私有状态。HR 恢复所选方法绑定和对应图，无法撤销脚本任意写入的权重、缓存、全局状态或外部副作用。需要自行控制整个更新过程时使用 `--agent-action`，这是独立的本地进程，恢复由脚本负责。
 
 ## 设计理念
 
