@@ -141,6 +141,7 @@ class ManagedEndpoint:
                              else "BUSY" if c.lock.locked() or getattr(c, "_waiting_release", None)
                              or getattr(getattr(c, "_atomic", None), "slot", None) else "READY"),
                     "revision": c.epoch if c else None,
+                    "atomic_mode": bool(getattr(c, "_atomic_mode", False)),
                     "requests": c.gate.requests if c else None,
                     "admission": c.gate.snapshot() if c else None,
                     "publications": [{"request_id": rid, "spec": spec} for rid, spec in c.history] if c else [],
@@ -163,7 +164,7 @@ class ManagedEndpoint:
             return await handle(c, action[3:], msg["body"])
         if action not in ("sites", "plan", "trial", "apply", "rollback", "receipt", "kv", "source_targets",
                           "limits-reference", "restart-reference", "boot-check", "verification-state", "verification-explore",
-                          "verification-weights", "verify-last", "verify-active"):
+                          "verification-weights", "verify-last", "verify-active", "agent_worker"):
             return {"code": "INVALID_ACTION"}
         if msg.get("instance") != self.instance:
             return {"code": "STALE_INSTANCE"}

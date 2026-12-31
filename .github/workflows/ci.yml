@@ -25,6 +25,7 @@ jobs:
           ascend-hotreload --help
           hr --help
           hr try --help
+          hr inspect --help
           hr verify --help
           hr verify --config "$GITHUB_WORKSPACE/benchmarks/acceptance/a5.json" --check
       - name: Check launch scripts
@@ -34,3 +35,10 @@ jobs:
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
         run: python -B -m unittest discover -v
+      - name: Agent policy, Worker actions and feedback
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          python -B -m pytest -q tests/test_agent_policy.py tests/test_agent_worker.py
+          tests/test_comparison_policy.py tests/test_coverage_feedback.py
+          tests/test_cross_stack.py tests/test_graph_feedback.py

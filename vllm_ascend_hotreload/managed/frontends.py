@@ -130,6 +130,17 @@ class ApiMember:
                         if result["code"] == "COMMITTED":
                             self._check_leader()
                         return result
+                    if body["operation"] == "agent_worker":
+                        _check(self.tx == body["tx"] and self.phase == "fenced" and not self.gate.open,
+                               "missing Agent action fence")
+                        self._check_leader()
+                        c = self.peer.control
+                        self.phase = "engine_running"
+                        _, result = await c.handle("agent_worker", {
+                            **body["request"], "instance": c.instance, "expected_epoch": c.epoch})
+                        if result["code"] in ("WORKER_ACTION_RETURNED", "REJECTED", "BUSY") and c.gate.open:
+                            self.phase = "fenced"
+                        return result
                     if body["operation"] == "restart-reference":
                         _check(self.tx == body["tx"] and self.phase == "fenced" and not self.gate.open
                                and not self.record and not self.epoch, "cold reference requires a fresh fenced group")

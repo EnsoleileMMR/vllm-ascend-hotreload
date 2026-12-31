@@ -36,6 +36,12 @@ def parse(argv):
     start = subs.add_parser("serve", allow_abbrev=False, help="start native vLLM with an edit workspace",
                             usage="hr serve [--name NAME] [--workspace DIR] [options] -- vllm serve MODEL ...")
     serve_arguments(start, quick=True)
+    inspect = subs.add_parser("inspect", allow_abbrev=False, help="query live sites without planning an update")
+    inspect.add_argument("--target")
+    inspect.add_argument("--session")
+    inspect.add_argument("--prefix", default="")
+    inspect.add_argument("--after", default="")
+    inspect.add_argument("--resources", action="store_true", help="include Worker memory, programs and graphs")
     for name, help_text in (("try", "validate edits and restore the baseline, with optional timing"),
                             ("reload", "keep edits or apply a verified trial"),
                             ("rollback", "undo the last runtime update, leaving source files intact")):
@@ -52,6 +58,7 @@ def parse(argv):
             inputs = sub.add_mutually_exclusive_group()
             inputs.add_argument("--spec", type=Path, help="desired settings, code or kernels as JSON (file or -)")
             inputs.add_argument("--runtime-spec", type=Path, help="agent: direct runtime change JSON, skip diff inference")
+            inputs.add_argument("--worker-hook", type=Path, help="agent: trusted local build(worker, owner, original) for --site")
             inputs.add_argument("--file", action="append", help="agent: select tracked Python files (repeatable)")
             inputs.add_argument("--joint", action="store_true", help="agent: link the complete change and live callers")
             scope = sub.add_mutually_exclusive_group()
@@ -72,6 +79,8 @@ def parse(argv):
             sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
                              default=0, help="optional benchmark samples per phase (default 0)")
         if name == "reload":
+            inputs.add_argument("--worker-action", type=Path,
+                                help="agent: run trusted run(worker, tools) on drained Workers, without automatic undo")
             inputs.add_argument("--agent-action", choices=("update", "restart"),
                                 help="agent: run a deployment command locally after --, outside HR transactions")
             inputs.add_argument("--trial", help="apply a verified trial if its inputs still match")
@@ -79,6 +88,10 @@ def parse(argv):
             sub.add_argument("--require-gain", action="store_true", help="require a measured improvement")
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
+    if args.action == "inspect":
+        if split != len(argv):
+            parser.error("inspect does not accept a command")
+        return args
     if args.action == "serve":
         args.native = argv[split + 1:]
         if not args.native or any(v == "" for v in (args.workspace, args.native_dir, args.name)):
@@ -108,6 +121,11 @@ def parse(argv):
     if args.action == "try" and args.coverage and not args.workload:
         parser.error("--coverage requires --workload")
     if args.action in ("try", "reload"):
+        if getattr(args, "worker_action", None) and (
+                args.dry_run or args.workload or args.logprob_ref or args.site or args.all_matches or args.max_level):
+            parser.error("--worker-action runs an independent script without managed planning options")
+        if args.worker_hook and (not args.site or not args.site.startswith(("runner.", "model."))):
+            parser.error("--worker-hook requires a Worker --site from hr inspect")
         if (args.site is not None or args.all_matches) and (
                 args.spec or args.runtime_spec or args.joint or getattr(args, "trial", None)
                 or args.site == "" or (args.site and len(args.file or []) > 1)):
@@ -703,6 +721,12 @@ async def execute(args):
     session = args.session or status["session"]
     if session != status["session"]:
         return {"code": "STALE_SESSION", "target": target, "session": status["session"], "next_action": ["hr"]}
+    if args.action == "inspect":
+        selector = {"prefix": args.prefix, "after": args.after}
+        if args.resources:
+            selector["resources"] = True
+        reply = await request(target, "sites", session=session, selector=selector)
+        return {"target": target, "session": session, **reply}
     meta = {"target": target, "session": session, "request_id": args.request_id}
     agent = status.get("policy") == "agent"
     directed = any(getattr(args, key, None) for key in ("file", "site", "all_matches", "runtime_spec", "agent_action", "joint"))
@@ -710,6 +734,21 @@ async def execute(args):
         return {**meta, "code": "AGENT_POLICY_REQUIRED", "hint": "start hr serve --policy agent"}
     if getattr(args, "agent_action", None):
         return await _external(args, status, target)
+    if getattr(args, "worker_action", None):
+        if not agent:
+            return {**meta, "code": "AGENT_POLICY_REQUIRED"}
+        if type(status.get("revision")) is not int or type(status.get("agent_generation")) is not int:
+            return {**meta, "code": "UNAVAILABLE", "status": status.get("code")}
+        from ..live.agent_hook import ACTION, stage
+        spec = stage(target, session, ACTION, args.worker_action)
+        revision = args.expected_revision if args.expected_revision is not None else status["revision"]
+        try:
+            reply = await request(target, ACTION, session=session, request_id=args.request_id,
+                                  variant=spec["variant"], expected_revision=revision,
+                                  agent_generation=status["agent_generation"])
+        except _TRANSPORT:
+            reply = {"code": "UNAVAILABLE", "reason": "check the receipt before any retry"}
+        return {**meta, "policy": "agent", **reply, "verified": False, "managed_transaction": False}
     if agent:
         meta["policy"] = "agent"
     fields = {"session": session, "request_id": args.request_id, "on_busy": "refuse"}
@@ -732,7 +771,12 @@ async def execute(args):
         fields["max_level"] = args.max_level
     if directed:
         fields["agent_directed"] = True
-    if getattr(args, "runtime_spec", None):
+    if getattr(args, "worker_hook", None):
+        from ..live.agent_hook import stage
+        fields["spec"] = stage(target, session, args.site, args.worker_hook)
+        if type(status.get("revision")) is int:
+            fields.setdefault("expected_revision", status["revision"])
+    elif getattr(args, "runtime_spec", None):
         fields["spec"] = read_spec(args.runtime_spec)
     elif args.action == "reload" and args.trial:
         fields["trial_id"] = args.trial
@@ -865,7 +909,9 @@ async def execute(args):
                                      "--expected-revision", str(status["revision"]), "--file", args.file[0],
                                      "--all-matches"]
         if reply["code"] == "AGENT_DECISION_REQUIRED":
-            result["agent_options"] = ["--file/--site/--all-matches", "--joint", "--runtime-spec"]
+            result["agent_options"] = ["--file/--site/--all-matches", "--joint", "--runtime-spec",
+                                       "hr inspect --resources", "--worker-hook FILE --site SITE",
+                                       "hr reload --worker-action FILE", "hr reload --agent-action update|restart -- CMD"]
     if not args.full:
         _actions(result, status)
     return result
@@ -889,18 +935,20 @@ def main(argv=None):
         elif args.action == "serve":
             return asyncio.run(launch(args, quick=True))
         else:
-            if args.action != "verify":
+            if args.action not in ("verify", "inspect"):
                 args.request_id = args.request_id or uuid.uuid4().hex
             result = asyncio.run(execute(args))
     except (OSError, ValueError, Rejected, asyncio.TimeoutError, asyncio.IncompleteReadError,
             asyncio.LimitOverrunError) as exc:
         code = "INVALID_INPUT" if isinstance(exc, ValueError) else "UNAVAILABLE"
         result = {"code": getattr(exc, "code", code), "reason": str(exc) or type(exc).__name__}
-        if args is not None and args.action not in ("serve", "verify") and not getattr(args, "dry_run", False):
+        if args is not None and args.action not in ("serve", "verify", "inspect") and not getattr(args, "dry_run", False):
             result["request_id"] = args.request_id
     result["seconds"] = round(time.monotonic() - start, 3)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    return 0 if result["code"] in _SUCCESS or result["code"] == "EXTERNAL_EXITED" else 1
+    inspected = args is not None and args.action == "inspect" and result["code"] == "OK"
+    returned = result["code"] in ("EXTERNAL_EXITED", "WORKER_ACTION_RETURNED")
+    return 0 if inspected or result["code"] in _SUCCESS or returned else 1
 
 
 if __name__ == "__main__":

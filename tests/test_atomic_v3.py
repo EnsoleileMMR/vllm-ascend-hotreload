@@ -80,6 +80,39 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
                                     side_effect=AssertionError("unexpected call " + hook)))
         self.enterContext(patch.object(self.client, "generate", side_effect=AssertionError("unexpected inference")))
 
+    async def test_v3_history_rejects_worker_writes_before_dispatch(self):
+        self.serve()
+        self.svc.policy = "agent"
+        self.svc.agent_generation = 0
+        await self.publish()
+        before = await self.call("rollback.info", "RECOVERY_INFO")
+        starts = self.svc.transactions_started
+        for action in ("agent_worker", "trial"):
+            msg = dict(action=action, request_id="mixed-" + action, session=self.svc.folder.name,
+                       expected_revision=1)
+            if action == "agent_worker":
+                msg.update(variant="worker_hook_" + "a" * 64, agent_generation=0)
+            else:
+                msg.update(spec=dict(kind="python", site="model.forward", variant="worker_hook_" + "a" * 64))
+            self.assertEqual((await self.svc.handle(msg))["code"], "INCOMPATIBLE_HISTORY")
+            self.assertIsNone(self.svc.records.get(msg["request_id"]))
+        self.assertEqual(self.svc.transactions_started, starts)
+        self.assertIsNone(self.svc.uncertain)
+        self.assertTrue(self.gate.open)
+        inventory = await self.svc.handle(dict(action="sites", selector={"prefix": "model."}))
+        self.assertEqual(len(inventory["ranks"]), 2)
+        await self.call("rollback.execute", "ROLLED_BACK", point_id=before["point_id"])
+
+    async def test_worker_generation_invalidates_v3_plan_even_at_revision_zero(self):
+        self.serve()
+        await self.plan(1)
+        self.svc.agent_generation = 1
+        await self.call("apply", "INCOMPATIBLE_HISTORY", plan_id=self.plan_id)
+        await self.call("status", "STATUS")
+        self.assertTrue(self.gate.open)
+        self.assertIsNone(self.svc.uncertain)
+        self.assertEqual(self.control.epoch, 0)
+
     async def test_pure_transaction_and_single_rollback(self):
         self.serve()
         self.no_verifier()

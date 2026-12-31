@@ -12,7 +12,7 @@ from . import tx_metrics
 from .graph import Graphs
 from .family import FamilyBinding, validate_family
 from .definitions import Definitions
-from . import hc_native, packages
+from . import agent_hook, hc_native, packages
 from .sites import Binding, discover, python_binding
 from .native import catalog, native_binding
 from .plan import classify
@@ -279,7 +279,10 @@ class Participant:
             if kind == "native" and not signed and variant not in catalog():
                 raise ValueError("native package not pinned")
             if kind == "python" and not signed:
-                python_binding(self.sites[site], site, variant, testing=self.testing)
+                if variant.startswith(agent_hook.PREFIX) and self.managed:
+                    agent_hook.load(site, variant)
+                else:
+                    python_binding(self.sites[site], site, variant, testing=self.testing)
         if signed and not site.startswith("definitions."):
             grant = packages.approved.resolve(kind, site, variant)
             if kind == "native" and (grant.abi in ("extension-v1", "program-v1", "pybind11-v1") or
@@ -367,6 +370,8 @@ class Participant:
         target = self.sites[plan.site]
         if plan.kind == "native":
             return native_binding(target, plan.site, plan.variant)
+        if plan.variant.startswith(agent_hook.PREFIX) and self.managed:
+            return agent_hook.binding(self.worker, target, plan.site, plan.variant)
         return python_binding(target, plan.site, plan.variant, testing=self.testing)
 
     def _start_probe(self, options=None):
@@ -538,6 +543,13 @@ class Participant:
 
     @tx_metrics.compilation
     def run(self, action, data):
+        if action == agent_hook.ACTION and self.managed:
+            import torch
+            torch.npu.synchronize()
+            try:
+                return agent_hook.run_action(self, data["variant"])
+            finally:
+                torch.npu.synchronize()
         if action in ("rebuild", "abort", "exercise"):
             return self._run(action, data)
         from ..live_scheduler import _inspection
@@ -582,7 +594,11 @@ class Participant:
                 return read(identity)
             return lookup_targets(self.sites, identity, data["checkout"])
         if action == "sites":
-            return self.describe(data["prefix"], data.get("after", ""))
+            result = self.describe(data["prefix"], data.get("after", ""))
+            if data.get("resources") is True and self.managed:
+                state = self.status()
+                result["runtime"] = {k: state[k] for k in ("memory", "graph", "programs", "epoch", "stage")}
+            return result
         if action == "plan":
             return self._classify(data).to_dict()
         if action == "verification-state" and self.managed:

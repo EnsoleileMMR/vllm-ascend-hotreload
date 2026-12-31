@@ -169,6 +169,12 @@ async def dispatch(ctl, path, state, op, data):
     book = ctl.atomic
     if op in ("status", "last", "recorded", "rollback.status", "rollback.info"):
         return await ctl.request(path, state, "v3." + op, data)
+    # An arbitrary Worker script can change live objects without advancing
+    # the managed revision. Never reuse V3 plans, references or recovery
+    # state across that boundary. Historical reads and disk release are safe.
+    if op not in READ and op != "checkpoint.release":
+        require(not getattr(ctl, "agent_generation", 0),
+                "unmanaged Worker action ran; use a fresh V3 session", "INCOMPATIBLE_HISTORY")
     require(state["code"] != "RECOVERY_REQUIRED", "isolated service", "QUARANTINED")
     require(state["history_policy"] == "single" and not ctl.companion and not ctl.fixtures_only
             and not state["features"].get("kv_transfer") and state["topology"].get("dp", 1) == 1

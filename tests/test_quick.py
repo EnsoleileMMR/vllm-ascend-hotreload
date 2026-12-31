@@ -19,6 +19,16 @@ class Quick(unittest.TestCase):
         self.assertIn("seconds", result)
         return result
 
+    def test_inspect_main_is_read_only_even_on_transport_failure(self):
+        for reply, expected in (({"code": "OK"}, 0), (OSError("offline"), 1)):
+            request = AsyncMock(side_effect=[{"session": "s"}, reply])
+            result = self.run_cli("inspect --target dev --prefix model. --resources", request, expected)
+            self.assertEqual(result["code"], "OK" if not expected else "UNAVAILABLE")
+            self.assertNotIn("request_id", result)
+            self.assertEqual(request.await_count, 2)
+            request.assert_awaited_with("dev", "sites", session="s",
+                                        selector={"prefix": "model.", "after": "", "resources": True})
+
     def test_distinguishes_score_drift_from_changed_tokens_or_logits(self):
         sample = {"tokens": "t", "sample_scores": "s", "logits": ["a", "b"]}
         out = quick.compact({"code": "REJECTED", "evidence": {

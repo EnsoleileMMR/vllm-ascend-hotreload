@@ -12,12 +12,13 @@ from .desired import SettingsBlocked, diff, native_manifest, view
 from .planner import Plan, Rejected, digest, level
 from .receipts import Records, valid_id
 
-WRITES = ("trial", "apply", "rollback", "limits-reference", "restart-reference", "evaluate")
+WRITES = ("trial", "apply", "rollback", "limits-reference", "restart-reference", "evaluate", "agent_worker")
 _VERSION = {"max_level", "expected_revision"}
 _PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref", "joint",
                     "restart_equivalent", "auto_resolve", "workload"}
 _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
+    "agent_worker": {"variant", "request_id", "expected_revision", "agent_generation"},
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
     "plan": _PLAN,
     "trial": _PLAN | _WRITE | {"plan_id", "benchmark", "coverage", "graph_scope", "compare_only"},
@@ -63,6 +64,8 @@ def _validate(msg):
         return "INVALID_FIELDS"
     if "selector" in msg:
         sel = msg["selector"]
+        if type(sel) is dict and "resources" in sel and action == "sites" and sel["resources"] is True:
+            sel = {k: v for k, v in sel.items() if k != "resources"}
         if (type(sel) is not dict or sel.keys() - {"after", "prefix"}
                 or any(not isinstance(x, str) or len(x) > 512 or not re.fullmatch(r"[\w.]*", x)
                        for x in sel.values())):
@@ -85,6 +88,7 @@ class Controller:
         self.folder = private(folder)
         self.records = Records(folder)
         self.plans = OrderedDict()
+        self.agent_generation = 0
         self.lock = asyncio.Lock()
         self.uncertain = None
         self.workspace = workspace
@@ -111,6 +115,13 @@ class Controller:
 
     @tx_metrics.controller
     async def handle(self, msg, *, decision=None):
+        if msg.get("action") == "agent_worker":
+            if getattr(self, "policy", "strict") != "agent":
+                return {"code": "AGENT_POLICY_REQUIRED"}
+            if ("session" not in msg or type(msg.get("expected_revision")) is not int
+                    or type(msg.get("agent_generation")) is not int
+                    or not re.fullmatch("worker_hook_[a-f0-9]{64}", str(msg.get("variant")))):
+                return {"code": "INVALID_FIELDS"}
         if msg.get("action") == "evaluate" and (
                 decision is None or "session" not in msg or type(msg.get("expected_revision")) is not int
                 or type(msg.get("keep_on_success")) is not bool
@@ -153,6 +164,10 @@ class Controller:
                     receipt = {**receipt, "code": "RECOVERY_REQUIRED", "last_confirmed": "IN_PROGRESS"}
                 if action == "receipt":
                     return receipt
+                # The CLI refreshes the generation before each call. A retry
+                # of the exact same script must return its old receipt.
+                if action == "agent_worker" and "base_generation" in receipt:
+                    msg = {**msg, "agent_generation": receipt["base_generation"]}
                 if entry["fingerprint"] != digest(msg):
                     return {"code": "REQUEST_CONFLICT", "request_id": rid}
                 return {**receipt, "replayed": True}
@@ -187,8 +202,9 @@ class Controller:
                     "runtime": report(self, members, code, revision),
                     **({"evaluation": self.evaluating} if getattr(self, "evaluating", None) else {}),
                     "policy": getattr(self, "policy", "strict"),
-                    **({"native_pid": self.native_pid} if getattr(self, "policy", "strict") == "agent" else {}),
                     "fixtures_only": self.fixtures_only,
+                    **({"native_pid": self.native_pid, "agent_generation": getattr(self, "agent_generation", 0)}
+                       if getattr(self, "policy", "strict") == "agent" else {}),
                     **({"workspace": str(self.workspace.root), "auto_resolve": True}
                        if getattr(self, "workspace", None) else {}),
                     **({"restart": {k: v for k, v in self.restart.items() if not k.startswith("_")}}
@@ -282,9 +298,13 @@ class Controller:
             path, state = members[0]
         if state["code"] != "READY":
             return state
+        # Match the endpoint fence before creating a write intent. A refused
+        # legacy hook/action must not strand a healthy V3 session in recovery.
+        if state.get("atomic_mode") and action in WRITES:
+            raise Rejected("INCOMPATIBLE_HISTORY", "this session uses protocol 3 for writes")
         if state.get("history_policy") != "single":
             transfer = None
-        if self.fixtures_only and action == "apply":
+        if self.fixtures_only and action in ("apply", "agent_worker"):
             raise Rejected("FIXTURE_ONLY", "this deployment only accepts reversible trials")
         if action == "verification-explore" and not self.fixtures_only:
             raise Rejected("FIXTURE_ONLY", "discovery requires a dedicated FULL service")
@@ -308,6 +328,12 @@ class Controller:
         expected = msg.get("expected_revision", state["revision"])
         if type(expected) is not int or expected != state["revision"]:
             raise Rejected("STALE_REVISION", "compare against status and re-plan")
+        if action == "agent_worker":
+            if msg["agent_generation"] != self.agent_generation:
+                raise Rejected("STALE_REVISION", "another Worker action ran")
+            if paired or (isinstance(path, FrontendGroup) and not path.engines):
+                raise Rejected("UNSUPPORTED", "no independent all-Worker drain for this topology")
+            return await self._agent_action(path, state, msg)
         cap = msg.get("max_level", "L4")
         level(cap)
         on_busy = msg.get("on_busy", "refuse")
@@ -437,6 +463,8 @@ class Controller:
                     diagnostics["native_build_stats"] = proposal["native_build_stats"]
             elif "trial_id" in msg:
                 record = self.records.get(msg["trial_id"])
+                if record and record["result"].get("agent_generation", 0) != getattr(self, "agent_generation", 0):
+                    raise Rejected("STALE_PLAN", "a Worker action ran after the trial")
                 if (action != "apply" or not record or record["result"]["code"] != "TRIAL_RESTORED"
                         or record["result"].get("compare_only")):
                     raise Rejected("UNVERIFIED_TRIAL", "need a successfully restored trial")
@@ -504,6 +532,14 @@ class Controller:
                     pin = await asyncio.to_thread(authorized, policy, source["snapshot"], spec["targets"])
                     if pin != source.get("approved_pin") or not spec["site"].endswith("." + pin):
                         raise Rejected("STALE_PLAN", "cold approval changed after planning")
+            if getattr(self, "policy", "strict") != "agent":
+                from ..live.agent_hook import PREFIX
+                entries = spec.get("changes", []) if spec.get("kind") == "batch" else [spec]
+                if isinstance(entries, list) and any(
+                    isinstance(item, dict) and str(item.get("variant", "")).startswith(PREFIX)
+                    for item in entries
+                ):
+                    raise Rejected("AGENT_POLICY_REQUIRED", "Worker hooks require --policy agent")
             if not request_fits(spec, len(encode(spec)) + 1024):
                 raise Rejected("REQUEST_TOO_LARGE", "reduce the number or size of selected edits")
             runtime = await self.request(path, state, "plan", spec)
@@ -690,6 +726,8 @@ class Controller:
             result["plan"] = plan.as_dict()
         if code == "TRIAL_RESTORED":
             result["baseline_restored"] = True
+            if getattr(self, "agent_generation", 0):
+                result["agent_generation"] = self.agent_generation
             if msg.get("compare_only"):
                 result["compare_only"] = True
             else:
@@ -710,4 +748,41 @@ class Controller:
             self.uncertain = None
         from .capabilities import record
         record(self, [s for _, s in members], result)
+        return result
+
+    async def _agent_action(self, path, state, msg):
+        """Fence all ranks, but don't claim a publication or automatic undo."""
+        from .engine_group import lead
+
+        rid = msg["request_id"]
+        fingerprint = digest(msg)
+        body = {"variant": msg["variant"], "request_id": rid, "instance": state["instance"],
+                "expected_epoch": state["revision"]}
+        base = {"request_id": rid, "base_generation": self.agent_generation}
+        self.records.save(rid, fingerprint, {"code": "IN_PROGRESS", **base})
+        self.uncertain = rid
+        self.transactions_started += 1
+        grouped = isinstance(path, FrontendGroup)
+        if grouped:
+            try:
+                await path.phase("fence", epoch=state["revision"], policy="drain")
+            except Rejected as exc:
+                reply = {"code": "BUSY", "reason": str(exc)}
+            else:
+                reply = await lead(path, "agent_worker", body, write=True)
+        else:
+            reply = await self.request(path, state, "agent_worker", body)
+        code = reply.get("code")
+        if code == "WORKER_ACTION_RETURNED" and reply.get("request_id") == rid:
+            self.agent_generation += 1
+            self.plans.clear()
+        elif code not in ("BUSY", "REJECTED", "STALE_INSTANCE"):
+            code = "RECOVERY_REQUIRED"
+        if grouped and code != "RECOVERY_REQUIRED":
+            await path.phase("cancel")
+        result = {"code": code, **base, "agent_generation": self.agent_generation,
+                  "verified": False, "managed_transaction": False, "evidence": reply}
+        self.records.save(rid, fingerprint, result)
+        if code != "RECOVERY_REQUIRED":
+            self.uncertain = None
         return result
