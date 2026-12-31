@@ -45,7 +45,8 @@ def _read_functions(text):
                 walk(node.body, owner + node.name + ".")
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 key = owner + node.name
-                functions[key] = None if key in functions else copy.deepcopy(node)
+                # Only rebind body below. No descendants of this node are mutated.
+                functions[key] = None if key in functions else copy.copy(node)
                 # Preserve the entire signature, decorators, annotations, imports,
                 # class members and module-level code in the structural check.
                 if functions[key] is not None:
@@ -151,7 +152,10 @@ def _local_callbacks(node):
     return local
 
 
-def _validate_method(node, module, qualname):
+_LOCAL_IMPORT_ROOTS = {"vllm", "vllm_ascend", "torch", "triton"}
+
+
+def _validate_method(node, module, qualname, *, runtime_entry=False):
     if not isinstance(node, ast.FunctionDef):
         raise Rejected("UNSUPPORTED_METHOD", "expected a synchronous method")
     decorators = [ast.unparse(d) for d in node.decorator_list]
@@ -167,7 +171,11 @@ def _validate_method(node, module, qualname):
         raise Rejected("UNSUPPORTED_METHOD", "unsupported synchronous method decorator")
     positional = node.args.posonlyargs + node.args.args
     receiver = "cls" if class_bound else "self"
-    if (not (static or standalone) and (not positional or positional[0].arg != receiver)) or node.name.startswith("__"):
+    # Python looks up obj(...) on the type. The complete revision path swaps
+    # the existing function's code, leaving the class slot and aliases intact.
+    call = node.name == "__call__" and not standalone and not decorators
+    if ((not (static or standalone) and (not positional or positional[0].arg != receiver))
+            or node.name.startswith("__") and not call):
         raise Rejected("REQUIRES_RESTART", "initialization, special methods and non-instance targets need an adapter")
     forbidden = (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.FunctionDef,
                  ast.Yield, ast.YieldFrom, ast.Lambda, ast.Await, ast.Import, ast.ImportFrom)
@@ -181,11 +189,12 @@ def _validate_method(node, module, qualname):
             if part in callbacks:
                 continue
         if isinstance(part, ast.ImportFrom) and not part.level and part.module and (
-                part.module.split(".")[0] in {"vllm", "vllm_ascend", "torch", "triton"}
+                part.module.split(".")[0] in _LOCAL_IMPORT_ROOTS
                 and all(alias.name != "*" for alias in part.names)):
             continue
         if isinstance(part, ast.Import) and all(
-                alias.name.split(".")[0] in {"vllm", "vllm_ascend", "torch", "triton"} for alias in part.names):
+                alias.name.split(".")[0] in _LOCAL_IMPORT_ROOTS
+                or (runtime_entry and alias.name == "torch_npu") for alias in part.names):
             continue
         if isinstance(part, forbidden):
             raise Rejected("UNSUPPORTED_METHOD", "nested code, imports, generators or static class access need review")
@@ -258,7 +267,9 @@ def analyze_all(path, before, after, *, complete=False):
             raise Rejected("AMBIGUOUS_SOURCE", "multiple definitions of the same symbol")
         return []
     changed = [k for k in old if _tree_hash(old[k]) != _tree_hash(new[k])]
-    if len(changed) > 8:
+    # Only the selected-site batch has an eight-entry wire format.
+    # A complete revision signs its entire receiver set in one package.
+    if not complete and len(changed) > 8:
         raise Rejected("MULTIPLE_EDITS", "select at most eight changed definitions per revision")
     module = path[:-3].replace("/", ".").removeprefix("src.").removesuffix(".__init__")
     edits = [_definition_edit(path, module, old, new, key, complete=complete) for key in changed]
@@ -278,9 +289,11 @@ def _definition_edit(path, module, old, new, key, *, complete=False):
             raise Rejected("TRITON_RECIPE_REQUIRED", "autotuned or nested kernels require a separate adapter")
         kind = "triton"
     else:
+        if not complete and node.name == "__call__":
+            raise Rejected("REQUIRES_RESTART", "callable instances need a complete receiver inventory")
         if "." not in key and not complete:
             raise Rejected("UNMAPPED_SOURCE", "use --restart-equivalent to discover module functions")
-        _validate_method(node, module, key)
+        _validate_method(node, module, key, runtime_entry=True)
         if _uses_class(node) != _uses_class(old[key]):
             raise Rejected("UNSUPPORTED_METHOD", "cannot add or remove the class closure of a live method")
     source = ast.unparse(node)
@@ -417,7 +430,7 @@ def _installed_node(func):
     return node
 
 
-def matches(original, identity, checkout=None):
+def matches(original, identity, checkout=None, *, file_hashes=None, compiled_files=None):
     if (getattr(original, "__module__", None) != identity["module"]
             or getattr(original, "__qualname__", None) != identity["qualname"]):
         return False
@@ -431,13 +444,38 @@ def matches(original, identity, checkout=None):
             # its code is retained. The participant checks ownership as well.
             if not filename.startswith("<ascend-hr-"):
                 return False
-        elif "file_hash" in identity and _hash(Path(filename).read_bytes()) != identity["file_hash"]:
-            return False
+        elif "file_hash" in identity:
+            # A single discovery or prepare pass can inspect many definitions
+            # from one installed file. Never retain this memo between passes.
+            actual = file_hashes.get(filename) if file_hashes is not None else None
+            if actual is None:
+                data = Path(filename).read_bytes()
+                actual = _hash(data)
+                if actual == identity["file_hash"] and compiled_files is not None and identity.get("jit_slots"):
+                    # Attest each loaded launcher against the very bytes we
+                    # hashed once, even in a multi-entry inventory response.
+                    compiled_files[filename] = compile(data, filename, "exec", dont_inherit=True)
+                if file_hashes is not None:
+                    file_hashes[filename] = actual
+            if actual != identity["file_hash"]:
+                return False
         node = _installed_node(func)
-        static, guarded = _validate_method(node, identity["module"], identity["qualname"])
+        static, guarded = _validate_method(node, identity["module"], identity["qualname"], runtime_entry=True)
         wrapped = func is not getattr(original, "__func__", original)
         class_bound = any(isinstance(d, ast.Name) and d.id == "classmethod" for d in node.decorator_list)
-        if (static != inspect.isfunction(original) or guarded != wrapped or
+        # A startup patch can put an ordinary module function in the
+        # live forward descriptor. Preserve the module's lexical scope
+        # while requiring the exact binding and original receiver.
+        provider = (static and "." not in identity["qualname"] and inspect.ismethod(original)
+                    and not wrapped and func.__globals__.get(identity["qualname"]) is func
+                    and inspect.getattr_static(type(original.__self__), "forward", None) is func)
+        # An ordinary descriptor can be checked without manufacturing an instance.
+        cls_name, _, name = identity["qualname"].partition(".")
+        cls = func.__globals__.get(cls_name)
+        descriptor = (identity.get("class_body") is True and not static and not class_bound
+                      and not wrapped and inspect.isfunction(original) and issubclass(type(cls), type)
+                      and vars(cls).get(name) is func)
+        if (static != ((inspect.isfunction(original) and not descriptor) or provider) or guarded != wrapped or
                 class_bound != isinstance(getattr(original, "__self__", None), type)):
             return False
         return _tree_hash(node) == identity["before"]
@@ -468,19 +506,26 @@ def method_factory(identity, source):
     if len(tree.body) != 1:
         raise ValueError("expected exactly one method")
     node = tree.body[0]
-    _, guarded = _validate_method(node, identity["module"], identity["qualname"])
+    _, guarded = _validate_method(node, identity["module"], identity["qualname"], runtime_entry=True)
+    # A local torch_npu import in an existing launch method must not
+    # initialize a new backend as a side effect of the first canary.
+    needs_backend = any(isinstance(part, ast.Import) and any(a.name == "torch_npu" for a in part.names)
+                        for part in ast.walk(node))
     code = _compile_body(node, identity, "<ascend-hr-" + _hash(source.encode()) + ">")
+    signature = copy.copy(node)
+    signature.body = [ast.Pass()]
+    signature_hash = _tree_hash(signature)
 
-    def prepare(original):
-        if not matches(original, identity):
+    def prepare(original, *, file_hashes=None):
+        if needs_backend and not isinstance(sys.modules.get("torch_npu"), types.ModuleType):
+            raise ValueError("torch_npu is not loaded on this receiver")
+        if not matches(original, identity, file_hashes=file_hashes):
             raise ValueError("method owner or starting code changed")
         outer = getattr(original, "__func__", original)
         f = _definition(original)
         old = _installed_node(f)
         old.body = [ast.Pass()]
-        candidate = copy.deepcopy(node)
-        candidate.body = [ast.Pass()]
-        if _tree_hash(old) != _tree_hash(candidate) or code.co_freevars != f.__code__.co_freevars:
+        if _tree_hash(old) != signature_hash or code.co_freevars != f.__code__.co_freevars:
             raise ValueError("method signature changed")
         updated = types.FunctionType(code, f.__globals__, f.__name__, f.__defaults__, f.__closure__)
         updated.__kwdefaults__ = f.__kwdefaults__
@@ -503,7 +548,7 @@ def method_factory(identity, source):
     return prepare
 
 
-def find_targets(sites, identity, checkout):
+def find_targets(sites, identity, checkout, *, file_hashes=None):
     """Only registered, non-shared runtime sites participate. Do not import missing code."""
     if identity.get("kind", "python") != "python":
         return []
@@ -514,10 +559,10 @@ def find_targets(sites, identity, checkout):
         method = target.method
         if "file_hash" in identity and inspect.ismethod(method) and inspect.isfunction(method.__func__):
             if method.__func__ not in checked:
-                checked[method.__func__] = matches(method, identity, checkout)
+                checked[method.__func__] = matches(method, identity, checkout, file_hashes=file_hashes)
             matched = checked[method.__func__]
         else:
-            matched = matches(method, identity, checkout)
+            matched = matches(method, identity, checkout, file_hashes=file_hashes)
         if matched:
             result.append(key)
     return sorted(result)
@@ -559,11 +604,12 @@ def worker_targets(rows):
     if not rows or any(row["matches"] != rows[0]["matches"] for row in rows):
         return {"code": "OWNER_MISMATCH", **inventory}
     result = {"code": "OK", "matches": rows[0]["matches"], **inventory}
-    if any("jit_aliases" in row for row in rows):
-        aliases = rows[0].get("jit_aliases")
-        if not isinstance(aliases, dict) or any(row.get("jit_aliases") != aliases for row in rows):
-            return {"code": "OWNER_MISMATCH", **inventory}
-        result["jit_aliases"] = aliases
+    for field, expected in (("jit_aliases", dict), ("jit_tables", list)):
+        if any(field in row for row in rows):
+            value = rows[0].get(field)
+            if type(value) is not expected or any(row.get(field) != value for row in rows):
+                return {"code": "OWNER_MISMATCH", **inventory}
+            result[field] = value
     hints = rows[0].get("diagnostics")
     if hints and all(row.get("diagnostics") == hints for row in rows):
         result["diagnostics"] = hints
@@ -578,8 +624,9 @@ def joined_targets(api, workers):
     if workers["code"] != "OK":
         return {**workers, **({"processes": processes} if processes else {})}
     result = {"code": "OK", "matches": api["matches"] + workers["matches"]}
-    if "jit_aliases" in workers:
-        result["jit_aliases"] = workers["jit_aliases"]
+    for field in ("jit_aliases", "jit_tables"):
+        if field in workers:
+            result[field] = workers[field]
     if processes:
         result["processes"] = processes
     hints = api.get("diagnostics", []) + workers.get("diagnostics", [])

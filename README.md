@@ -1,10 +1,95 @@
 # vLLM-Ascend Hot Reload
 
+## 最高原则 · 更新与验证分开判定
+
+**热加载成功的判定依据，是运行时执行环境是否已按照新源码正确更新。测试负载是否覆盖修改路径，应当作为独立的执行验证结果。**
+
+目标是与同一份源码冷启动后的执行语义一致。冷启动可以延迟导入、按需编译和按输入选择分支。热加载也应允许这些状态，前提是未来首次触发时会解析到新版，旧绑定、旧执行对象和旧图不能绕过切换。未调用的分支保持未验证，不能用另一个分支的命中替它背书。
+
+| 回执 | 含义 |
+|---|---|
+| `experiment.runtime_update` | `ACCEPTED` 表示事务曾接受该代次，`UNCONFIRMED` 表示缺少接受证据。另看 `restored` 和最终状态判断当前运行版本 |
+| `experiment.execution`、`unexercised` | 区分部分覆盖、未命中和观察范围。托管试验或发布只说明观察阶段 |
+| `experiment.output_check` | 与基线或指定冷启动参考的样本比较。完整冷启动等价性仍需独立证明 |
+| `experiment.performance` | 由测评方判断负载代表性和性能收益。外部命令正常退出不会自动证明提速 |
+| `graph_replay.candidate`、`graph_replay.restored` | 内置校验期间各 Worker 的图重放次数，按捕图档位列出。缺少记录时省略。图重放不能证明指定算子命中，也不代表外部测评的流量 |
+
+HR 负责版本切换、旧路径失效、必要的安全检查、恢复和运行证据。测评工具负责选择负载、补足覆盖、精度与性能判定。Strict 目前仍有部分路径依赖运行命中才能证明旧实现已失效，这些限制需要继续消除。
+
+### 算子更新和图恢复如何选择
+
+默认使用 `hr try`。Strict 在联合更新中检查同一已注册入口直接发射的同模块 Triton 核。旧入口已经持有的同组核可随修改一起重建，以便对照不同分支。多处修改保留各自的显式操作。该策略不清空全局编译缓存，也不保证能重建任意模块或原生执行器。
+
+在 Eager 下，未改动的 Python 入口若有可核对的 JIT 绑定和唯一直接调用位置，HR 可以在分支未被选中时接受更新。所有 Worker 必须对未选中路径达成一致。已选中却未发射、旧绑定仍在执行、捕图代次错误仍会阻止更新。查看 `experiment.execution` 和 `unexercised` 判断是否需要更换测试输入。设备边界对照不计为图内命中。
+
+以 `hr serve --policy agent -- vllm serve ...` 启动后，可以为单次内部试验独立选择以下选项。
+
+| 操作 | 效果 |
+|---|---|
+| `hr try --joint` | 直接走联合解析，覆盖本次改动和可确认的实时调用方 |
+| `hr try --graph-scope rebuild` | 计划需要重捕时放弃保留基线图，恢复时再次捕图。Eager 不因此开启图模式 |
+| `hr try --joint --graph-scope rebuild --benchmark 0` | 两项组合，只验证切换与恢复，跳过性能测量 |
+
+默认 `--graph-scope auto` 会在所有 Worker 都满足条件时保留基线图。简版回执的 `update_scope` 展示计划采用的算子策略及图路线，最终是否成功仍以事务状态为准。图恢复选项仅供内部 `hr try` 使用，不能与外部测评命令组合。
+
 **改完源码，用一次 `hr try` 检查新版有没有执行、结果是否正确、性能是否改善，以及服务能否恢复。**
 
 这是面向 Agent 和推理优化开发者的 vLLM / vLLM-Ascend 热加载工具。它把同一次优化涉及的 Python 调用方、Triton 内核、Ascend C 扩展和 ACLGraph 放进同一个更新计划，尽量复用已加载的模型和设备资源。
 
 > 当前面向隔离的 Linux 研发服务。候选代码在推理进程内执行，只使用可信源码和制品。更新期间会暂停接单。需要先用 `hr serve` 启动服务。
+
+## 最短路径
+
+在依赖已齐的 Linux 推理环境、仓库根目录执行。将 `MODEL ...` 换成原来的模型及启动参数。
+
+```bash
+python -m pip install -e . --no-deps --no-build-isolation
+hr serve -- vllm serve MODEL ...
+# 在相同环境的另一终端执行 hr，修改返回的 workspace 中的源码
+hr
+hr try
+```
+
+`hr try` 默认试跑后恢复。先看 `code`、`baseline_restored` 和 `experiment.execution`。若为 `partial`，先补覆盖再判断整体收益。决定保留当前编辑时用 `hr reload`，仅保留已验证的那一版可执行回执中的 `apply` 数组。用 `hr rollback` 撤销发布，编辑区不变。
+
+已有独立测评工具时，`hr try -- python evaluate.py` 在候选生效后测评，随后恢复。`hr try --keep-on-success -- python evaluate.py` 仅在脚本退出码为 0 时保留。非零退出或超时会尝试恢复。脚本自行判断精度与收益，确认状态看 `evaluation.phase` 和 `code`。遇到 `RECOVERY_REQUIRED` 应停止试跑，先执行 `hr` 和回执中的 `receipt` 查询恢复状态。
+
+## FULL_DECODE_ONLY 试用
+
+保留原有启动参数和捕图档位。例如，已使用 V2 的单卡实验服务可以在原命令后加上 `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'`。已有编译配置时合并字段，避免重复传参。服务的最大并发数应覆盖测试档位。
+
+1. 修改工作区后执行 `hr try --benchmark 0 --full`。查看 `graph_replay` 下每个 Worker 的档位。对照 `evidence` 内的 `workers[].graph`、`recordings` 和 `active.stats.joint` 核对捕获代次和实际发射。Prefill 需另查图外执行证据。
+2. 检查 `baseline_restored`。内部试验若保留基线图，候选阶段的 `retained_baseline` 应与恢复阶段的 `restored_baseline` 一致。Agent 可用 `hr try --joint --graph-scope rebuild --benchmark 0` 对照整组重捕。单独执行 `hr rollback` 时检查 `ROLLED_BACK` 及恢复档位。
+3. 外部测评用 `hr try --full -- python evaluate.py`。这条路线先临时发布再回滚，测评方单独记录自身请求和输出。核对 `evaluation.exit_code`、`evaluation.phase` 与恢复证据。测评进程退出非零仍可能已成功恢复。禁止把测评失败直接计入热加载失败。
+
+## 严格模式与自主模式
+
+同一个安装包，启动时二选一。省略开关默认使用 `strict`。执行 `hr` 查看每个服务的 `policy` 和 `session`。客户端不能通过本次请求把严格服务切成自主模式。
+
+```bash
+hr serve --policy strict -- vllm serve MODEL
+hr serve --policy agent  -- vllm serve MODEL
+```
+
+两种模式共享同一套安装、捕图、校验和恢复机制。Strict 在直接查找没有定位完整入口时，可使用同一份冻结源码尝试联合解析。若仍无可验证的方案，返回 `PLAN_UNRESOLVED`。Agent 模式下此时返回 `AGENT_DECISION_REQUIRED`，保留原始规划结果。用 `--full` 检查实际发现的进程、绑定、原始错误和回执。查找没有结果不能证明框架不支持更新。HR 不自动重启。
+
+| Agent 的选择 | 示例 |
+|---|---|
+| 只查看自动计划 | `hr reload --dry-run --full` |
+| 对照补充分支的数值差异，结束后必须恢复 | `hr try --compare-only --full` |
+| 指定单个已匹配入口 | `hr try --file vllm_ascend/model.py --site SITE` |
+| 选择多个文件的全部匹配模型入口 | `hr try --file a.py --file b.py --all-matches` |
+| 跳过源码推断，直接提交运行时变更 | `hr reload --runtime-spec change.json` |
+| 自行决定更新方法和范围 | `hr reload --agent-action update -- python my_update.py` |
+| 自行决定重启哪些组件 | `hr reload --agent-action restart -- python my_restart.py` |
+
+文件名、入口及脚本均为示例。`--file` 复用已有的定向更新能力，支持 1～8 个已跟踪 Python 文件。`--all-matches` 用于模型 forward。`--runtime-spec` 接收执行器原生 JSON（例如已有站点的 kind、site、variant）。这些路线仍由运行时核验并执行。多服务时用 `--target NAME` 指定目标，可用 `--session ID --expected-revision N` 核对当前版本。
+
+**仅比较的试验**适用于单个本地引擎组、完整工作树、以运行基线作参照的 Worker 定义更新。它允许补充分支的 A 与 B 输出不同，仍要求主校验通过，安装探针和拆除探针后的 B 一致，恢复后的 A 与原始 A 一致。试验期间保持请求隔离。可与 `--joint` 和 `--graph-scope rebuild` 组合，不接受性能测量、外部测评命令或自定义负载，不产生可发布的 trial_id。如果没有补充分支，仍只做普通主校验和恢复。
+
+例如回执中 `runtime_update=ACCEPTED`、`output_check=MISMATCH`、`restoration=CONFIRMED` 可以同时成立。它们分别表示候选已通过安装和执行环境检查、样本输出存在差异、基线已恢复。差异是否可接受由测评方判定。若最外层状态为 `RECOVERY_REQUIRED`，请以该状态为准，不要将内层进程曾经返回的成功当作恢复证明。
+
+**外部操作由 Agent 自己负责。** `--agent-action` 在 CLI 本机以调用者权限执行 `--` 后的命令。Agent 提供自己的部署脚本，通过 `json.loads(os.environ["HR_CONTEXT"])` 读取 target、session、revision、workspace、native_pid、action。脚本自行安排排空请求、应用工作区源码、重启、验证和恢复。HR 只在启动脚本前检查目标，不持有事务锁，不自动重试或回滚。命令输出转到 stderr，stdout 的 JSON 返回退出状态。`EXTERNAL_EXITED` 仅说明命令退出码为 0，`verified=false`。应另行确认服务就绪和新实现命中，独立统计外部更新与重启耗时。
 
 | 我想做什么 | 从这里开始 |
 |---|---|
@@ -12,6 +97,7 @@
 | 确认改动能否热加载 | [能力总览](#能力总览) · [L0 Python](#l0-python) · [L1 Triton](#l1-triton) · [L2 ACLGraph](#l2-aclgraph) · [L3 Ascend C](#l3-ascend-c) |
 | 参与开发 | [设计理念](#设计理念) → [架构演进](#架构演进) → [当前在建能力](#当前在建能力) → [共建指南](#共建指南) |
 | 核对证据 | [联合实测](#联合实测) · [代码入口](#代码入口) · [本地复核](#本地复核) |
+| 一次替换整层算子 | [从 60 个算子融合到 5 个](docs/LAYER-REPLACEMENT.zh-CN.md) · [设备程序与资源预算](docs/DEVICE-PROGRAMS.zh-CN.md) · [图恢复和实测边界](docs/RUNTIME-RELOAD.zh-CN.md) |
 
 ## 设计理念
 
@@ -31,7 +117,7 @@
 
 ### 使用效率 · 让引擎承担复杂性
 
-**Agent First、极简接口、自动决策。** Agent 提供完整修改、可命中的负载和必要的精度参考。引擎负责查找依赖、选择路线、执行更新并返回结构化证据。热加载可以独立调用，自动实验复用同一套更新机制。
+**Agent First、极简接口、自动决策。** Agent 提供完整修改，按测评需要补充负载和精度参考。引擎负责查找依赖、选择路线、执行更新并返回结构化证据。热加载可以独立调用，自动实验复用同一套更新机制。
 
 我们分别测量更新耗时、暂停接单时间、整轮实验耗时和资源增长。无改动时避免逐 token 扫描和常驻验证探针。原生启动与启用插件后的性能一致性是验收目标，需要在相同部署和负载下实测。
 
@@ -86,10 +172,10 @@ flowchart TB
 
 | 优先解决的问题 | 已有基础 | 还缺哪一步 | 验收用例 |
 |---|---|---|---|
-| 多图依赖 | 能区分多个图管理器和执行描述符 | 建立函数、算子到具体图的关联 | 主模型独占函数无需 Draft 命中，共享函数遗漏任一侧必须被发现 |
+| 多图依赖 | 分辨管理器、编译分段和实际回放，核对已知算子的捕图路径 | 扩大独立图所有者的实机覆盖 | 主模型独占函数无需 Draft 命中，共享函数遗漏任一侧必须被发现 |
 | Triton 最后几类阻塞 | 共享辅助函数可联动重建 | 追踪平台覆盖表、启动期赋值和缓存执行器 | 更改已注册内核后，新入口实际执行，旧入口退出，撤销后恢复 |
-| 连续优化的资源管理 | 有版本、重捕和制品驻留预算 | 定位连续重捕时主机内存增长的来源 | 分开测量重复试用同一候选和连续引入新候选 |
-| 初始化状态与原生构建 | 可恢复特定 CPU 缓冲区，可加载可信扩展 | 为可重建状态补齐迁移路径，缩短源码到可信制品的流程 | 验证新旧状态一致，构建或切换失败时旧版仍可用 |
+| 连续优化的资源管理 | [设备程序与图生命周期](docs/DEVICE-PROGRAMS.zh-CN.md)已接入试用、发布和撤销 | 定位连续重捕时主机与设备内存变化的来源 | 分开测量更换设备程序和只重捕图的开销 |
+| 初始化状态与原生构建 | 可恢复特定 CPU 缓冲区，按启动时登记的配方构建原生扩展 | 补充真实算子包和状态迁移用例 | 验证新旧状态一致，构建或切换失败时旧版仍可用 |
 
 这些是共建目标。当前可用范围见[逐项状态](#能力总览)，设计取舍及历史提交见[架构演进记录](docs/EVOLUTION.zh-CN.md)，任务验收见[研发计划](docs/ROADMAP.zh-CN.md)。
 
@@ -141,27 +227,33 @@ hr rollback --target dev
 |---|---|
 | `PLANNED` | 核对变化、参与者和重捕要求。此时尚未执行候选 |
 | `TRIAL_RESTORED` | 先核对各进程命中、精度依据和恢复状态，再看性能。没有基准数据、`INCONCLUSIVE` 或 `REGRESSION` 都不能作为提速证据 |
-| `REJECTED` + `NOT_HIT` | 确认已恢复，换用[能命中目标分支的负载](docs/WORKLOAD.zh-CN.md)，用新请求 ID 试跑 |
+| `workload_coverage=PARTIAL` 且有 `unexercised` | 新版调用方已执行，列出的新增 Triton 调用点在验证期间没有被选中。可以确认本次切换和已执行路径，无法据此判断这些分支的正确性或性能 |
+| `operator_only` | 列出的入口只在 Worker 直接调用中验证，无法据此认定服务请求命中了这些入口 |
+| `attempts`、`retries` | 检查前次是否完整恢复，以及下一次覆盖了哪些新输入。成功的试验主动恢复不计入失败 |
+| `NATIVE_BUILD_FAILED` | 核对启动时登记的构建脚本、源文件和编译日志，旧实现仍在服务 |
+| `REJECTED` + `NOT_HIT` | 先核对恢复状态、旧路径调用和程序身份。若只是覆盖不足，再换用[针对性负载](docs/WORKLOAD.zh-CN.md)和新请求 ID |
+| `REJECTED` + `DISPATCH_MISMATCH` | 调用点选择与设备发射矛盾，或各 Worker 的未选分支不同。检查逐卡的绑定和分发逻辑 |
 | `REJECTED` + `ACCURACY_FAILED` | 检查 token、分数和 logits 差异。预期数值发生变化时，准备[独立启动新版的对照](docs/RESTART_EQUIVALENCE.zh-CN.md) |
-| `COLD_START_REQUIRED` | 读取 `blockers`，保留整份修改。工具不会擅自重启，也不会只应用部分文件 |
+| `PLAN_UNRESOLVED` / `AGENT_DECISION_REQUIRED` | 读取 `blockers` 和原始诊断，保留整份修改。自动解析尚未建立可执行方案 |
+| `COLD_START_REQUIRED` | 检查具体配置或冷启动参考的前置条件，工具不会擅自重启 |
 | `BUSY`、`IN_PROGRESS` 或应答丢失 | 先查原请求回执。重试同一写操作时保留会话、请求 ID 和原参数 |
 | `STALE_SESSION` 或 `STALE_REVISION` | 重新运行 `hr`，基于当前服务版本重新规划 |
 | `RECOVERY_REQUIRED` | 停止写入，保留现场并核对各进程状态，不能假定已恢复 |
 
-程序接入时优先使用回执中的 `apply`、`undo`、`receipt` 参数数组。使用 `--full` 查看分进程证据，完整回执的字段层次与简洁 JSON 不同。把负载和回执保存在编辑区之外。[命令与重试说明](docs/USAGE.zh-CN.md)
+程序接入时优先使用回执中的 `apply`、`undo`、`receipt` 参数数组。使用 `--full` 查看分进程证据，完整回执的字段层次与简洁 JSON 不同。Agent 失败时的 `runtime_context` 来自操作前，完整环境信息见 `--full`。试验正常恢复且无预算告警时，简洁输出的 `resource_delta` 省略零值，描述激活阶段的增量，候选程序退役请看 `device_programs.retired`。把负载和回执保存在编辑区之外。[命令与重试说明](docs/USAGE.zh-CN.md)
 
 ## 能力总览
 
 **🟢 支持** 表示已实现所列场景。**🟡 有条件** 表示需满足特定条件、属于实验路径或尚缺实机验证。**🔴 不支持** 表示当前没有通用在线更新路径。颜色按功能逐项标注，具体部署以 `hr reload --dry-run` 和实际验证结果为准。
 
-下表统计 L0–L3 的 **70 个功能项**。数字表示条目数，不能用于推算某个模型的更新成功率。点击层级可查看每项限制、调用链和验收方法。
+下表统计 L0–L3 的 **72 个功能项**。数字表示条目数，不能用于推算某个模型的更新成功率。点击层级可查看每项限制、调用链和验收方法。
 
 | 层级 | 🟢 支持 | 🟡 有条件或实验性 | 🔴 不支持 |
 |---|---|---|---|
 | [L0 Python](#l0-python) | **11** 函数体更新、已知引用重绑 | **6** 签名联动、状态恢复 | **2** 通用实例迁移 |
 | [L1 Triton](#l1-triton) | **9** 增删、融合、拆分、联动重建 | **9** 注册表、预热缓存、调优 | **0** |
-| [L2 ACLGraph](#l2-aclgraph) | **5** Eager、特定完整解码图重捕 | **8** 分段图、多图、MTP | **3** 任意局部重捕、旧图快速切换 |
-| [L3 Ascend C](#l3-ascend-c) | **6** 可信扩展加载、ABI 校验 | **7** 跨实现替换、Tiling 变更 | **4** 通用自动编译、强制卸载 |
+| [L2 ACLGraph](#l2-aclgraph) | **5** Eager、特定完整解码图重捕 | **12** 分段图、旧图保留、AOT 重编译等 | **1** 任意局部重捕 |
+| [L3 Ascend C](#l3-ascend-c) | **6** 可信扩展加载、ABI 校验 | **8** 源码构建、跨实现替换等 | **3** 动态卸载、全局注册重建等 |
 
 一次修改可以跨层。例如把 Python 调用的 Triton 算子替换为 Ascend C，需要同时检查 L0 的调用方、L1 的旧内核引用和 L3 的新制品。若旧实现已录进设备图，还要联动 L2。
 
@@ -220,11 +312,15 @@ API Server    输出处理 process_outputs → 返回结果
 
 **如何判断路径**　[调用链分析](vllm_ascend_hotreload/live/reachability.py)结合源码、已加载的类、继承关系和对象字段，从初始化、`forward`、`capture_model`、`execute_model`、`sample_tokens` 等入口追踪依赖。同一函数可能同时被图内外调用。仅凭方法名或文件路径无法确认真实命中。
 
-**当前限制**　[联合规划](vllm_ascend_hotreload/managed/changes.py)最多接受 8 个 Python 入口和 128 个变更绑定。连续更新最多保留 16 层，后续版本须覆盖前一版目标并保持绑定兼容，必要时先回滚。若在 `__init__` 中新增缓存，已有实例不会自动获得该缓存，单独切换 `execute_model` 可能无法安全执行。
+**整层修改**　[联合规划](vllm_ascend_hotreload/managed/changes.py)按可恢复的执行路径组织修改。多个文件中的调用、导入、辅助函数、算子和相关图可一次切换，融合和拆分都无需逐个配对。自动解析允许一个签名包内出现上百项变更。[跨文件 60→5 及反向拆分](docs/LAYER-REPLACEMENT.zh-CN.md)已通过 CPU 仿真。
+
+**当前限制**　自动定义更新支持 1～128 个实际接收位置，路径合计不超过 8 KiB，签名 Python 包上限 256 KiB。连续更新最多保留 16 层，后续版本须覆盖前一版目标并保持绑定兼容，必要时先回滚。若在 `__init__` 中新增缓存，已有实例不会自动获得该缓存，单独切换 `execute_model` 可能无法安全执行。
 
 **验收示例**　修改 Scheduler 和 Worker 时，分别检查目标 EngineCore 和 Worker 的命中情况。用切换前已经创建的实例或回调执行同一输入，确认试跑时命中新代码、撤销后恢复旧行为。若函数写入持久字段，还需单独核对字段值。恢复函数引用不会自动撤销已发生的写入。
 
 ### L1 Triton
+
+**设备程序回收**　在已核验的 Triton-Ascend 后端上，跟踪新建私有 JIT 的首次加载和延迟特化。分别登记批量内核的两个执行变体，核对真实分发和图内命中。退役时只清理版本私有的特化缓存，等图、编译对象和回滚依赖全部解除后再通过 CANN 卸载。其他后端继续由框架管理，见[回收条件与回执](docs/DEVICE-PROGRAMS.zh-CN.md)。
 
 共享 JIT 辅助函数改变后，引用它的多个内核可能都需要重建。即使调用方文件没有变化，规划器也会尝试将其纳入本轮验证。
 
@@ -250,6 +346,12 @@ API Server    输出处理 process_outputs → 返回结果
 | 图内 Triton 更新 | 🟡 有条件 | 可验证的完整解码图中重建内核并联动 L2 |
 
 #### Triton 的调用链与影响范围
+
+对同时走 PyTorch Dispatcher 和 Python 直接导入的算子，沿用 `hr try` 即可。未开启编译内联时，引擎在更新前检查同名导入是否仍指向同一个函数对象。遇到导入时就执行的调用、额外别名、模块重新赋值或无法读取的导入来源，该路径会拒绝更新。对没有 Dispatcher 注册的 JIT 入口，还要求变更依赖能够连到本次待验证的 Kernel，且宿主进程没有发现实际使用者或设备张量。
+
+在完整解码图中，GDN 投影准备和 Down SiLU Inject 已验证实际发射、逐图录制、回放和恢复。执行器沿用原有绑定替换和缓存恢复机制。普通推理无需常驻文件监听或额外分析进程。
+
+**如何看回执**　联合更新的 `coverage.launches` 按 Rank 报告发射次数，`coverage.recorded_programs` 按图内符号汇总已录制的目标图实例数（`hit`）与预期数（`expected`）。同一图中执行多次只算一次。图回放另看 `coverage.replayed_programs`。未提供逐符号证据时不显示该字段。用 `hr try --full` 查看各 Worker 原始记录。
 
 ```text
 Python 启动函数 → 选择实现、准备张量、计算 grid
@@ -296,7 +398,7 @@ flowchart TB
 
 #### 覆盖数据与剩余缺口
 
-**离线规划覆盖率为 97.83%（316/323）。** 在 vLLM-Ascend 快照 `757d219` 的 145 个文件中，逐个模拟修改 Triton 函数体时，能生成联合计划的定义从 313 个增加到 316 个。剩余 7 个在本仓内缺少发射入口，涉及 Mamba、Thinking Budget 和 DFlash。真实 NPU 热加载还需验证新内核发射、旧路径退出、精度和恢复。
+**本轮离线规划覆盖 435/445 个定义。** 对实验镜像安装的 vLLM-Ascend 源码扫描了 182 个文件。剩余 7 个缺少完整入口，2 个缺少可观测的发射路径，1 个涉及尚未适配的装饰器。历史快照 `757d219` 的统计为 316/323，两轮分母不同。真实 NPU 热加载还需验证新内核发射、旧路径退出、精度和恢复。
 
 新增的缓存执行器、多图归属和跨版本切换路径已覆盖 CPU 测试。参见[跨层更新时检查什么](docs/JOINT.zh-CN.md#跨层更新时检查什么)和[离线覆盖范围](docs/EVOLUTION.zh-CN.md#如何衡量进展)。
 
@@ -308,9 +410,9 @@ python -m tools.triton_coverage /path/to/vllm_ascend --check-plans > coverage.cs
 
 ### L2 ACLGraph
 
-[图清单](vllm_ascend_hotreload/live/graph_runtime.py)可发现主模型、MTP、Draft 和 Encoder 等管理器，并区分相同 token 数的不同图。当前重捕要求 `TASK_QUEUE_ENABLE=0`。分段图和混合图的图内重捕还需显式启用 `RSI_LIVE_EXPERIMENTAL_SEGMENTS=1`，历史试验曾出现恢复后精度漂移。
+[图清单](vllm_ascend_hotreload/live/graph_runtime.py)可发现主模型、MTP、Draft 和 Encoder 等管理器，并区分相同 token 数的不同图。重捕时读取实际设备队列，仅在排空后的窗口内切换同步模式，结束后复核原模式。分段图和混合图重捕需要 `RSI_LIVE_EXPERIMENTAL_SEGMENTS=1`。请先阅读[运行条件与回退边界](docs/RUNTIME-RELOAD.zh-CN.md)。
 
-| 功能（16 项） | 状态 | 适用范围与限制 |
+| 功能（18 项） | 状态 | 适用范围与限制 |
 |---|---|---|
 | Eager 模式 | 🟢 支持 | 图外路径直接更新，无需设备图重捕 |
 | `FULL_DECODE_ONLY` | 🟢 支持 | 按原解码图计划重捕，历史 TP2 已验证 1、2、4、8 桶 |
@@ -324,10 +426,18 @@ python -m tools.triton_coverage /path/to/vllm_ascend --check-plans > coverage.cs
 | 相同 Token 数的不同图描述符 | 🟢 支持 | 按所有者、类型和描述符字段区分同 token 数的图 |
 | 自动判断是否需要重捕 | 🟡 有条件 | 结合调用路径、实际对象和活动图判断是否联动 L2 |
 | 完整图重新捕获 | 🟢 支持 | 在受支持路径按原计划释放、重捕、逐图回放并复验 |
-| 旧图独立保留与快速切换 | 🔴 不支持 | 当前回滚需要重新捕获旧实现，不能瞬时切回一套驻留旧图 |
-| `TASK_QUEUE_ENABLE=1` 下重捕 | 🔴 不支持 | 当前重捕要求启动时设置 `TASK_QUEUE_ENABLE=0` |
+| 试验时保留原图 | 🟡 实验性 | 单一 V2 完整图管理器，所有 Worker 满足显存余量及所有权检查。成功后恢复原句柄并逐图验证 |
+| `TASK_QUEUE_ENABLE=1` 下重捕 | 🟡 有条件 | 后端须提供读写队列模式的接口。四卡已测 1 → 0 → 1，不能推及所有后端 |
+| 编译分段的逐图回放 | 🟡 实验性 | 从 ACLGraphWrapper 注册表读取真实分段和描述符，逐个统计设备图调用 |
+| `torch.compile` 已内联的模型方法 | 🟡 实验性 | 需显式开启 AOT 路径。单编译根、受支持的图计划，按实例核对编译追踪和新产物录制 |
 | Static Kernel、SuperKernel 联动 | 🟡 有条件 | 完整重捕能否带动后端更新仍待验证，尚无独立重建适配 |
 | 任意子图局部重捕 | 🔴 不支持 | 无法只重录任意指定的子图并原样复用其余部分 |
+
+#### 联合更新的验证边界
+
+- Triton 融合或拆分可在同一事务内调整共享分块常量。替换组需使用同一分块参数名，旧核完整退出，新核逐个验证实际发射及参数。仍在使用的入口不能借此改名换参。
+- 对完整图，若各管理器提供 `release_graphs`，而 Runner 仅能通过旧版 `_recapture_model` 重捕，则一起释放目标模型与草稿模型的图，再更新图池并重捕。要求原有图描述符、图池共享关系和回放验证均通过。分段图仍要求 `capture_model`。
+- 上述两条新增组合路径已纳入 CPU 回归。真实 NPU 上的组合场景仍待验证，完整服务重启不计作热加载成功。
 
 #### ACLGraph 的调用链与影响范围
 
@@ -355,7 +465,9 @@ python -m tools.triton_coverage /path/to/vllm_ascend --check-plans > coverage.cs
 
 ### L3 Ascend C
 
-修改原生源码后，先通过[外部构建流程](docs/USAGE.zh-CN.md#在开发服务运行时编译并试用-ascend-c)生成可信的 `.so` 和制品清单。Worker 校验制品摘要和 ABI，再切换兼容入口。
+**连续改算子**　优先使用 [Host 与设备程序分离的构建配方](docs/DEVICE-PROGRAMS.zh-CN.md)。可同时修改算子与 Python 调用，也可在启动时登记调用补丁和固定构建输入，后续只改 `.asc` 或头文件，运行 `hr try`。历史 Qwen4 TP4 实测连续试用 16 个不同设备程序，每个 Worker 始终只映射一个 HC Host 扩展。新增的启动补丁路径目前仅做了 CPU 仿真。
+
+修改原生源码后，可使用[外部构建流程](docs/USAGE.zh-CN.md#在开发服务运行时编译并试用-ascend-c)，或在启动时[登记可信构建脚本](docs/RUNTIME-RELOAD.zh-CN.md#ascend-c-源码构建)。Worker 校验制品摘要和 ABI，再切换兼容入口。
 
 | 功能（17 项） | 状态 | 适用范围与限制 |
 |---|---|---|
@@ -372,7 +484,7 @@ python -m tools.triton_coverage /path/to/vllm_ascend --check-plans > coverage.cs
 | 修改 Tiling 参数 | 🟡 有条件 | 通过新制品携带并核验约定的 `tile` 字段 |
 | 原生算子与 Python 联合修改 | 🟢 支持 | 同一事务切换兼容制品、导入和调用方 |
 | 原生算子与图重捕联动 | 🟢 支持 | 支持的完整图路径可联动 L2，已有 TP2 案例 |
-| 自动编译 Ascend C 源码 | 🔴 不支持 | 需通过外部构建流程准备制品和清单 |
+| 自动编译 Ascend C 源码 | 🟡 有条件 | 使用 `--native-dir` 和 `--native-builder`，将原生源码与 Python 调用方放入同一份修改。当前提供 HC 示例 |
 | 动态库安全卸载 | 🔴 不支持 | 切回旧入口后，已加载的库仍可能驻留到进程退出 |
 | 任意 CANN 算子包替换 | 🔴 不支持 | 整包安装、注册及全局状态恢复超出当前扩展路径 |
 | 任意 `torch.ops` 注册重建 | 🔴 不支持 | 无法通用地重建全局注册及所有已编译调用点 |
@@ -398,7 +510,7 @@ python -m tools.triton_coverage /path/to/vllm_ascend --check-plans > coverage.cs
 
 主机入口计数能证明调用到达原生绑定。判断设备执行正确性还要核对输出、输入是否被意外修改、内存边界和必要的设备侧证据。全局注册表或整套 CANN 算子包变化超出当前通用扩展路径。
 
-**驻留预算**　回滚会恢复旧入口，已加载的动态库可能继续驻留。每个 Worker 的 [HC 与联合扩展](vllm_ascend_hotreload/live/extensions.py)共用 8 个映像额度，另一类 [Tensor 原生制品](vllm_ascend_hotreload/live/native.py)上限为 16 个。持续引入新制品可能耗尽额度，需要重建 Worker。
+**驻留预算**　每个 Worker 的 [HC 与联合扩展](vllm_ascend_hotreload/live/extensions.py)共用 8 个 Host 映像额度，另一类 [Tensor 原生制品](vllm_ascend_hotreload/live/native.py)上限为 16 个。`program-v1` 按 Host 摘要复用槽位，独立设备程序可在安全点卸载。旧式扩展或 Host 自身有修改时仍可能用尽额度。回滚不会强制卸载 Python 动态库。
 
 **验收示例**　把 Triton 实现换成 Ascend C 时，逐 Worker 核对新制品摘要与原生调用记录。用对齐尺寸和包含尾块的尺寸各跑一次，对照数值、形状和输入内容。撤销后再确认原 Triton 路径发射、候选入口退出。图内场景还需分别验证两次录制和回放。
 

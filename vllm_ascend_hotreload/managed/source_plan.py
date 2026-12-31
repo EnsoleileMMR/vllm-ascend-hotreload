@@ -71,7 +71,7 @@ async def resolve(workspace, msg, revision, lookup):
     return await bind_edits(workspace, msg, edits, excluded, lookup)
 
 
-async def bind_edits(workspace, msg, edits, excluded, lookup):
+async def bind_edits(workspace, msg, edits, excluded, lookup, *, whole_triton=False):
     """Bind exactly the bytes already checked by the caller, without rescanning the checkout."""
     selected, seen, owners = [], set(), []
     model_scope = False
@@ -80,6 +80,14 @@ async def bind_edits(workspace, msg, edits, excluded, lookup):
         if result["code"] != "OK":
             return {**result, "source": edit.summary()}
         matches = result["matches"]
+        if whole_triton:
+            # A catalog entry is a shortcut only when it uniquely represents
+            # the complete change. Choose the joint linker *before* granting
+            # a direct replacement for a multi-branch launcher.
+            from ..triton_variants import catalog
+            family = catalog().get(matches[0]) if len(matches) == 1 else None
+            if len(matches) != 1 or (family and family.module == edit.module and len(family.kernels) > 1):
+                return None
         if not matches:
             failure = {"code": "NO_LIVE_TARGET", "source": edit.summary(),
                        "reason": "no eligible live method matched the baseline in a separate installation"}

@@ -165,7 +165,7 @@ def _registry_key(key):
         and all(type(k) in (str, int, bool, type(None)) for k in key))
 
 
-def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
+def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False, check_owner=None):
     """Resolve old -> new by identity, without invoking properties or walking the Python heap.
 
     Roots are the loaded framework namespaces and live receivers. Mutable containers
@@ -186,7 +186,7 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
                 caches[id(source)] = source, target, key
     for _ in range(2):
         known = len(caches)
-        plan = _walk({**replacements, **caches}, roots, skip, excluded, rollback, caches)
+        plan = _walk({**replacements, **caches}, roots, skip, excluded, rollback, caches, check_owner)
         if len(caches) == known:
             return plan
     raise ValueError("compiled cache owners changed during discovery")
@@ -195,10 +195,11 @@ def references(replacements, roots=(), *, skip=(), excluded=(), rollback=False):
 class _Substitution:
     """One bounded walk. Avoid recursive closures retaining whole revisions until GC."""
 
-    def __init__(self, replacements, enqueue, rollback):
+    def __init__(self, replacements, enqueue, rollback, check_owner):
         self.replacements = replacements
         self.enqueue = enqueue
         self.rollback = rollback
+        self.check_owner = check_owner
         self.rebuilt = {}
         self.size = 0
 
@@ -243,6 +244,8 @@ class _Substitution:
             return value
         if type(value) is MethodType:
             fn, receiver = value.__func__, value.__self__
+            if self.check_owner:
+                self.check_owner(receiver)
             updated = self.replace(fn, depth)
             if id(receiver) in self.replacements:
                 target = self.replace(receiver, depth)
@@ -262,15 +265,23 @@ class _Substitution:
                 return fresh
         return value
 
-def _walk(replacements, roots, skip, excluded, rollback, caches):
+def _walk(replacements, roots, skip, excluded, rollback, caches, check_owner):
     result = Slots()
     queue, seen = deque(), set()
+    # A dispatch closure can retain its module's globals. Attribute and
+    # dictionary writes then address exactly the same storage. All module
+    # roots are known before draining the queue, including explicit roots.
+    namespaces = set()
     dispatcher = sys.modules.get("vllm.triton_utils.dispatcher")
     override = vars(dispatcher).get("KernelOverride") if type(dispatcher) is ModuleType else None
 
     def enqueue(value, depth, *, root=False):
+        if root and type(value) is ModuleType:
+            namespaces.add(id(vars(value)))
         if id(value) in seen or id(value) in excluded:
             return
+        if check_owner:
+            check_owner(value)
         kind = type(value)
         if kind is tuple or kind in _LEAVES:
             return
@@ -292,7 +303,7 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
         seen.add(id(value))
         queue.append((value, depth))
 
-    walk = _Substitution(replacements, enqueue, rollback)
+    walk = _Substitution(replacements, enqueue, rollback, check_owner)
     replace = walk.replace
 
     for name, module in tuple(sys.modules.items()):
@@ -303,6 +314,8 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
 
     while queue:
         obj, depth = queue.popleft()
+        if type(obj) is dict and id(obj) in namespaces:
+            continue
         if type(obj) is FunctionType:
             # Defaults and captured cells may hold the old implementation even
             # when no global LOAD_GLOBAL remains in the caller's bytecode.
@@ -343,6 +356,7 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
                     updated = replace(original, depth + 1)
                     _warmup(result, obj, owner, updated, skip, caches)
         owner_id = id(owner)
+        backing = id(vars(owner)) if type(owner) is ModuleType else None
         for key, value in fields:
             if type(key) is str and (key.startswith("__") or key in _SKIP):
                 continue
@@ -353,7 +367,8 @@ def _walk(replacements, roots, skip, excluded, rollback, caches):
                 if walk.size > _MAX_ENTRIES:
                     raise ValueError("binding discovery entry budget exceeded")
                 continue
-            if skip and _registry_key(key) and (owner_id, key) in skip:
+            if skip and _registry_key(key) and (
+                    (owner_id, key) in skip or backing is not None and (backing, key) in skip):
                 continue
             if type(key) is str and key == "_compiled_cache" and (owner_id, key) in result.entries:
                 continue

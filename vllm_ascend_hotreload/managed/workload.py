@@ -173,7 +173,9 @@ def confirmed(spec, engine, action, dp, expected=None, repeats=0):
         if repeats:
             from .evaluator import confirmed_group
             report = engine["benchmark"]
-            return (action == "trial" and confirmed_group(report, repeats, dp, spec)
+            return (action == "trial" and confirmed_group(report, repeats, dp, spec,
+                                                          operator_only=engine.get("operator_only"),
+                                                          unexercised=engine.get("unexercised"))
                     and report["before"]["output_digest"] == expected)
         return "benchmark" not in engine
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):

@@ -1,0 +1,24 @@
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/hc.py b/vllm_ascend/ops/triton/qwen4_exp/hc.py
+index ec1be30..078bb3b 100644
+--- a/vllm_ascend/ops/triton/qwen4_exp/hc.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/hc.py
+@@ -14,4 +14,5 @@ from functools import lru_cache
+ import torch
++from rsi_hc import apply_into as hc_native_into
+ import torch.nn.functional as F
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
+@@ -673,6 +674,13 @@ def _hc_combine_final(
+         and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
+     ):
+         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
++    if rows and (rows <= 2) and group_dim % 8 == 0 and block_rows == rows:
++        x = residual.view(rows,hc_count,group_dim).float().contiguous()
++        block = block_output.float().contiguous()
++        scales = injection.float().contiguous() if injection is not None else x.new_ones((rows,hc_count))
++        result = torch.empty_like(x)
++        hc_native_into(x,block,scales,result)
++        return result.view_as(residual).to(residual.dtype)
+     output = residual.new_empty(residual.shape)
+     if rows:
+         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](

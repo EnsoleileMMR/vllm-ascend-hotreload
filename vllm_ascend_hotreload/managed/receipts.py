@@ -65,7 +65,8 @@ def archived(target, session, rid):
         raise ValueError("invalid request ID")
     try:
         folder = private(directory(target) / session)
-        entry = Records(folder, create=False).get(rid)
+        records = Records(folder, create=False)
+        entry = records.get(rid)
     except FileNotFoundError:
         entry = None
     result = {"archived": True, "session": session, "request_id": rid}
@@ -73,5 +74,18 @@ def archived(target, session, rid):
         return {**result, "code": "UNKNOWN_REQUEST"}
     receipt = entry["result"]
     if receipt["code"] in ("IN_PROGRESS", "RECOVERY_REQUIRED"):
+        # The outer evaluator can die after either inner write was durably
+        # confirmed. Report those facts, never infer a live version or replay.
+        info = receipt.get("evaluation")
+        if type(info) is dict:
+            related = {}
+            for name, key in (("publication", info.get("publication")),
+                              ("rollback", info.get("planned_rollback") or info.get("rollback"))):
+                if valid_id(key):
+                    row = records.get(key)
+                    data = row["result"] if row else {"code": "UNKNOWN_REQUEST", "request_id": key}
+                    related[name] = {k: data[k] for k in ("request_id", "code", "base_revision",
+                                                          "revision", "restored_revision") if k in data}
+            result.update(related_receipts=related, live_revision_verified=False)
         return {**result, "code": "RECOVERY_REQUIRED", "last_confirmed": receipt["code"], "receipt": receipt}
     return {**result, "code": "ARCHIVED_RECEIPT", "receipt": receipt}

@@ -1,11 +1,12 @@
 """Relate live Python call sites to lifecycle boundaries across class/module files."""
 import ast
+import dis
 import sys
 import types
 
 from ..managed.restart import _GRAPH, _STARTUP, _STEP, call_paths
 from ..managed.source import _installed_node
-from .discovery import _descriptor, _function, _mapping
+from .discovery import ClassBody, _descriptor, _function, _mapping
 
 
 def _methods(cls):
@@ -83,7 +84,7 @@ def _calls(fn, possible, *, direct, capture_runner=None):
             # This exception depends on mutable runner state, never cache it.
             names = _call_names(fn, direct, capture_runner)
         else:
-            names = index.names(fn.__code__, "direct" if direct else "calls",
+            names = index.names(fn.__code__, "direct_calls" if direct else "calls",
                                 lambda _: _call_names(fn, direct, None))
     except (OSError, TypeError, SyntaxError, IndexError, ValueError):
         # Source unavailable: retain the conservative bytecode edges.
@@ -123,9 +124,8 @@ def _implementation(value):
     return _function(value)
 
 
-def _module_callers(symbol):
-    """Follow live from-imports backwards, parsing only potential callers."""
-    module, name = symbol
+def _live_imports(module):
+    """Build the reverse live import index once per local module inventory."""
     imports = {}
     dispatcher = sys.modules.get("vllm.triton_utils.dispatcher")
     wrapper = vars(dispatcher).get("KernelOverride") if type(dispatcher) is types.ModuleType else None
@@ -138,6 +138,15 @@ def _module_callers(symbol):
             fn = _implementation(value) if type(value) is wrapper else value
             if type(fn) is types.FunctionType and type(attr) is str:
                 imports.setdefault(fn, []).append((namespace, attr))
+    return imports
+
+
+def _module_callers(symbol, index):
+    """Follow live from-imports backwards, parsing only potential callers."""
+    module, name = symbol
+    if index.call_imports is None:
+        index.call_imports = _live_imports(module)
+    imports = index.call_imports
     found = {_function(vars(sys.modules[module])[name]): name}
     edges = {name: set()}
     pending = list(found)
@@ -254,7 +263,77 @@ def _pipeline(index, cls, edges):
     return parents
 
 
-def dependencies(index, identity, sites, references):
+def _local_launch(fn, module, name, *, grid=False):
+    """Prove a function-local from-import from the installed method, without importing anything."""
+    code = fn.__code__
+    if module not in code.co_names or name not in code.co_names:
+        return
+    instructions = tuple(dis.get_instructions(code))
+    aliases = []
+    for i, op in enumerate(instructions):
+        if op.opname != "IMPORT_NAME" or op.argval != module or i < 2:
+            continue
+        level, names = instructions[i - 2:i]
+        if level.opname != "LOAD_CONST" or level.argval != 0 or names.opname != "LOAD_CONST":
+            continue
+        for j in range(i + 1, len(instructions) - 1, 2):
+            field, store = instructions[j:j + 2]
+            if field.opname != "IMPORT_FROM" or store.opname != "STORE_FAST":
+                break
+            if field.argval == name:
+                aliases.append(store.argval)
+    if len(aliases) != 1:
+        return
+    alias, = aliases
+    if (alias in code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+            or sum(op.argval == alias and op.opname in ("STORE_FAST", "DELETE_FAST") for op in instructions) != 1):
+        return
+    try:
+        node = _installed_node(fn)
+    except (IndexError, OSError, SyntaxError, TypeError, ValueError):
+        return
+    body = [part for stmt in node.body for part in ast.walk(stmt)]
+    calls = set()
+    for n in body:
+        if not isinstance(n, ast.Call):
+            continue
+        if grid and not isinstance(n.func, ast.Subscript):
+            continue
+        entry = n.func.value if grid else n.func
+        if isinstance(entry, ast.Name) and entry.id == alias:
+            calls.add(entry)
+    if (calls and not any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+                          for n in body)
+            and all(n in calls for n in body if isinstance(n, ast.Name) and n.id == alias)):
+        return alias
+
+
+def _local_callers(index, symbol, cls, impact, guards):
+    """Anchor a lazy launcher at concrete model owners and their current method chain."""
+    module, name = symbol
+    for method, fn in _methods(cls):
+        alias = _local_launch(fn, module, name)
+        if not alias:
+            continue
+        entry = cls.__qualname__ + "." + method
+        edges = _live_edges(cls, ("", entry), (), True)
+        startup = call_paths(edges, _STARTUP).get(entry)
+        if startup:
+            impact["startup"] = [*startup, name]
+            continue
+        chain = call_paths(edges, _GRAPH).get(entry)
+        if not chain or _function(_descriptor(cls, method)) is not fn:
+            continue
+        methods = {key.rpartition(".")[2]: _function(_descriptor(cls, key.rpartition(".")[2])) for key in chain}
+        owners = [(path, id(obj)) for path, obj in index.owners.items() if type(obj) is cls
+                  and (path == "model" or path.startswith("model.")) and not methods.keys() & _mapping(obj).keys()]
+        if not owners or None in methods.values():
+            continue
+        guards.append((alias, owners, [(k, id(f), id(f.__code__)) for k, f in methods.items()]))
+        impact.setdefault("graph", [*chain, name])
+
+
+def dependencies(index, identity, sites, references, *, local_imports=None):
     """Merge controller evidence for old/new code with live MRO, helper and import edges."""
     impact = dict(identity.get("dependencies", {}))
     symbol = identity["module"], identity["qualname"]
@@ -262,7 +341,7 @@ def dependencies(index, identity, sites, references):
     classes = {}
     for key, target in sites.items():
         if not standalone:
-            classes.setdefault(type(target.owner), (set(), True))
+            classes.setdefault(target.owner if isinstance(target, ClassBody) else type(target.owner), (set(), True))
     # Check owning classes and parents of nested helpers and stored callbacks.
     for path in list(sites) + list(references):
         prefix, _, alias = path.rpartition(".")
@@ -292,12 +371,26 @@ def dependencies(index, identity, sites, references):
             # optional edge; all other runtime paths are still merged below.
             if not _calls(capture, {"profile_adaptive_verification"}, direct=True, capture_runner=runner):
                 impact.pop("graph", None)
-    functions, helpers = _module_callers(symbol) if standalone else (None, {})
+    functions, helpers = _module_callers(symbol, index) if standalone else (None, {})
+    callers = set(identity.get("model_callers", ())) if standalone else set()
+    models = ({type(obj) for path, obj in index.owners.items() if path == "model" or path.startswith("model.")}
+              if callers else set())
     for cls, (aliases, direct) in classes.items():
+        if standalone and local_imports is not None:
+            _local_callers(index, symbol, cls, impact, local_imports)
         edges = _live_edges(cls, symbol, aliases, direct, functions=functions,
                             runner=runner if cls is type(runner) else None)
         for caller, callees in helpers.items():
             edges[caller] = sorted(callees)
+        if cls in models:
+            # A model need not name every execution method "forward". Only
+            # extend a joint edit via a matching live method and call chain.
+            for method, fn in _methods(cls):
+                root = f"{fn.__module__}.{fn.__qualname__}"
+                if root in callers:
+                    path = call_paths(edges, {method}).get(symbol[1])
+                    if path and path[0] == cls.__qualname__ + "." + method:
+                        impact["model_helper"] = [root, *path[1:]]
         # A sampler, for example, can be invoked via runner.sampler(...).
         # __call__ alone is not evidence of step execution.
         stages = _pipeline(index, cls, edges) if runner is not None else set()

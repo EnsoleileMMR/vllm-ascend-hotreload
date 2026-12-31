@@ -12,11 +12,11 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_live_transaction as fixture
+from tests.cpu_deployment import deployment as cpu_deployment
 from tests.test_restart_equivalence import git, NAME, PATH
 from tests.test_restart_reference import NATIVE, PROFILE
 from vllm_ascend_hotreload.live import sites
 from vllm_ascend_hotreload.managed import restart_reference as ref
-from vllm_ascend_hotreload.managed.controller import Controller
 from vllm_ascend_hotreload.managed.endpoint import ManagedEndpoint
 from vllm_ascend_hotreload.managed.source import Workspace
 
@@ -87,7 +87,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
         endpoint.control = self.control
         endpoint.info = {"topology": {"tp": 2}, "features": {}, "restrictions": []}
         endpoint.instance = self.control.instance
-        deployment = Controller(session, source, restart=policy)
+        deployment = cpu_deployment(session, source, restart=policy)
 
         async def discover():
             return [(None, await endpoint.handle({"action": "snapshot"}))]
@@ -162,7 +162,7 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
     def forward(self):""").replace(b"3.0", b"self.value")
         self.file.write_bytes(startup)
         running = self.deploy("original")
-        self.assertEqual((await running.handle(self.msg))["code"], "COLD_START_REQUIRED")
+        self.assertEqual((await running.handle(self.msg))["code"], "PLAN_UNRESOLVED")
         self.assertEqual((await running.handle({"action": "boot-check"}))["code"], "COLD_START_REQUIRED")
         cold = self.deploy("new", cold=True)
         self.assertFalse(cold.restart["calibratable"])
@@ -260,6 +260,51 @@ class RestartTransactions(unittest.IsolatedAsyncioTestCase):
             damaged = deepcopy(kept["evidence"])
             damaged.pop(field)
             self.assertFalse(ref.verified(damaged, kept["plan"], "apply"))
+
+    async def test_no_direct_receiver_reuses_frozen_bytes_before_install(self):
+        from vllm_ascend_hotreload.managed import definition_plan as resolver
+        service = self.deploy("expand")
+        self.file.write_bytes(EQUAL)
+        lookups = []
+        lookup = resolver.lookup_many
+
+        async def hide_direct(*args, **kwargs):
+            rows = await lookup(*args, **kwargs)
+            lookups.append(rows)
+            if len(lookups) == 1:
+                return [dict(row, matches=[]) for row in rows]
+            return rows
+
+        # deploy() loads fixture modules outside sys.modules. The full
+        # linker also requires the imported module, as in a real process.
+        with patch.dict(sys.modules, {NAME: self.modules[0]}), patch.object(
+                resolver, "lookup_many", hide_direct), patch.object(
+                resolver, "freeze", wraps=resolver.freeze) as freeze:
+            result = await service.handle(dict(action="plan", worktree=str(self.repo), auto_resolve=True))
+        self.assertEqual(result["code"], "PLANNED", str(result)[:600])
+        self.assertEqual(result["source"]["strategy"], "joint_update")
+        self.assertEqual(freeze.call_count, 1)
+        self.assertEqual(self.client.calls["install"], 0)
+
+    async def test_agent_comparison_cannot_promote_or_override_primary_canary(self):
+        service = self.deploy("compare")
+        msg = dict(worktree=str(self.repo), auto_resolve=True, action="trial", agent_directed=True,
+                   compare_only=True, request_id="compare")
+        self.file.write_bytes(EQUAL)
+        self.assertEqual((await service.handle(msg))["code"], "AGENT_POLICY_REQUIRED")
+        service.policy = "agent"
+        reply = await service.handle(msg)
+        self.assertEqual(reply["code"], "TRIAL_RESTORED", str(reply)[:500])
+        self.assertTrue(reply["baseline_restored"])
+        self.assertTrue(reply["compare_only"])
+        self.assertNotIn("trial_id", reply)
+        refused = await service.handle(dict(action="apply", trial_id="compare", request_id="keep"))
+        self.assertEqual(refused["code"], "UNVERIFIED_TRIAL")
+        self.file.write_bytes(DIFFERENT)
+        mismatch = await service.handle(dict(msg, request_id="primary"))
+        self.assertEqual(mismatch["code"], "REJECTED")
+        self.assertTrue(mismatch["evidence"]["baseline_restored"])
+        self.assert_clean()
 
     async def test_trial_and_retained_successors_revert_to_their_real_parent(self):
         service = self.deploy("chain")
@@ -470,7 +515,7 @@ class LiveScheduler(Scheduler):
 
         self.client.inject = truncated
         plan = await service.handle({**msg, "action": "plan"})
-        self.assertEqual(plan["code"], "COLD_START_REQUIRED", str(plan)[:500])
+        self.assertEqual(plan["code"], "PLAN_UNRESOLVED", str(plan)[:500])
         self.assertEqual(self.client.calls["install"], 0)
         self.assert_clean()
 
@@ -481,7 +526,7 @@ class LiveScheduler(Scheduler):
         self.assertEqual(plan["code"], "PLANNED", str(plan)[:500])
         self.client.workers[0].model_runner.late_alias = prior
         apply = await service.handle({"action": "apply", "plan_id": plan["plan_id"], "request_id": "late"})
-        self.assertIn(apply["code"], {"STALE_PLAN", "COLD_START_REQUIRED"})
+        self.assertIn(apply["code"], {"STALE_PLAN", "PLAN_UNRESOLVED"})
         self.assertIs(prior.__func__.__code__, original)
         self.assertEqual(self.client.calls["install"], 0)
         self.assert_clean()
@@ -574,6 +619,9 @@ class LiveScheduler(Scheduler):
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-qm", "jit model")
         service = self.deploy("joint-graphs", shapes=(1, 2))
+        # The simulated JIT retains framework ownership. Its next admission
+        # checks device headroom on the shared CPU test double.
+        self.modules[0].torch.npu.mem_get_info = lambda: (12 << 30, 16 << 30)
         for rank, module in zip(self.client.workers, self.modules):
             # The CPU fixture has two interpreters' worth of globals but a
             # single sys.modules. Select each actual namespace for its RPC.
@@ -585,6 +633,7 @@ class LiveScheduler(Scheduler):
 
     async def test_cached_executor_rebuilds_and_restores_under_graph_transaction(self):
         from tests.test_joint_revision import EXECUTOR, Kernel, Program
+        os.environ.pop("RSI_LIVE_MIN_FREE_MIB", None)
         self.stack.enter_context(patch.object(Kernel, "warmup", lambda self, grid: Program(self.fn), create=True))
         startup = EXECUTOR.replace("+= 1", "+= 0").encode() + BEFORE.replace(
             b"    def forward(self):", b"    def __init__(self):\n        super().__init__()\n"
@@ -610,6 +659,7 @@ class LiveScheduler(Scheduler):
             self.assertIs(h._compiled_cache, parent)
         keep = await service.handle({"action": "apply", "trial_id": "direct", "request_id": "keep"})
         self.assertEqual(keep["code"], "COMMITTED", str(keep)[:900])
+        self.assertEqual(keep["evidence"]["resource_budget"]["min_free_hbm_bytes"], 12 << 30)
         for rank, h, parent in zip(self.client.workers, holders, parents):
             self.assertIsNot(h._compiled_cache, parent)
             stats = rank.participant.active.stats()["joint"]
@@ -741,20 +791,53 @@ class LiveScheduler(Scheduler):
         service = self.deploy("shared")
         plan = await service.handle(self.msg)
         self.assertEqual(plan["code"], "PLANNED")
+        self.assertEqual(plan["spec"]["targets"], ["model.forward"])
         for worker in self.client.workers:
             model = worker.model_runner.model
             model.first = type(model)()
             model.second = model.first
             worker.participant.sites = sites.discover(worker.model_runner)
             self.assertEqual(set(worker.participant.sites), {"model.forward"})
-        rejected = await service.handle(self.msg)
-        self.assertEqual(rejected["code"], "COLD_START_REQUIRED", str(rejected)[:450])
-        missing = rejected["source"]["blockers"][0]["diagnostics"]
-        self.assertEqual([row["site"] for row in missing], ["model.first.forward", "model.second.forward"])
+        # The legacy catalogue omits both names. Discovery must add the
+        # physical child once and guard its second registration on each rank.
+        fresh = await service.handle(self.msg)
+        self.assertEqual(fresh["code"], "PLANNED", str(fresh)[:450])
+        self.assertEqual(fresh["spec"]["targets"], ["model.first.forward", "model.forward"])
+        processes = fresh["source"]["definitions"][0]["processes"]
+        self.assertEqual([p["model_aliases"] for p in processes if p["role"] == "worker"], [1, 1])
         retry = await service.handle({"action": "apply", "plan_id": plan["plan_id"], "request_id": "old"})
         self.assertEqual(retry["code"], "REJECTED", str(retry)[:450])
         self.assert_clean()
         self.assertEqual(self.client.calls["install"], 0)
+
+        # Only the secondary path disappears. The canonical receiver set and
+        # every function object remain unchanged, so a path-only guard would miss it.
+        other = self.client.workers[1].model_runner.model
+        del other.second
+        drift = await service.handle({"action": "apply", "plan_id": fresh["plan_id"], "request_id": "drift"})
+        self.assertEqual(drift["code"], "REJECTED", str(drift)[:450])
+        self.assertIn("changed since discovery", drift["reason"])
+        self.assertEqual(self.client.calls["install"], 0)
+        self.assert_clean()
+
+        other.second = other.first
+        saved = [alias.__func__.__code__ for alias in self.aliases]
+        for worker in self.client.workers:
+            def step(index, model=worker.model_runner.model):
+                hidden = model.first.forward() + model.second.forward()
+                model.compute_logits((model.forward() + hidden) / 3)
+            worker.step = step
+        trial = await service.handle({**self.msg, "action": "trial", "request_id": "shared-both"})
+        self.assertEqual(trial["code"], "TRIAL_RESTORED", str(trial)[:450])
+        for rank, original in zip(self.client.workers, saved, strict=True):
+            model = rank.model_runner.model
+            self.assertIs(model.first, model.second)
+            self.assertIs(model.second.forward.__func__.__code__, original)
+        for row in trial["evidence"]["workers"]:
+            child, root = row["active"]["stats"]["member_calls"]
+            self.assertGreater(root, 0)
+            self.assertEqual(child, 2 * root)
+        self.assert_clean()
 
     async def test_partial_install_and_seal_failure_restore_both_ranks(self):
         self.file.write_bytes(EQUAL)

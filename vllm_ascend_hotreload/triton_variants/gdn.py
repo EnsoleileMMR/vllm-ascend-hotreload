@@ -89,6 +89,7 @@ def build(variant):
             if any(x.dtype != y.dtype or not x.equal(y) for x, y in zip(actual, expected)):
                 raise NumericalMismatch("GDN preflight mismatch")
 
-    return [target], probe, getattr(torch.npu, "is_current_stream_capturing", lambda: False), [
+    from . import capture_probe
+    return [target], probe, capture_probe(torch), [
         owner, layout, sys.modules[__name__],
     ]

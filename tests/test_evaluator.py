@@ -9,6 +9,28 @@ def run(speed, delta=1, output="stable"):
 
 
 class Evaluator(unittest.TestCase):
+    def test_operator_only_report_never_claims_a_serving_gain_or_hides_errors(self):
+        from vllm_ascend_hotreload.managed.evaluator import confirmed_group
+
+        def phase(rate):
+            sample = dict(elapsed_ms=16000 / rate, tokens_s=rate, ttft_ms=1., tpot_ms=2.)
+            return dict(samples=[sample] * 3, summary={k: _summary([v] * 3) for k, v in sample.items()},
+                        tokens=16, output_digest="a" * 64, stable_output=True,
+                        concurrency=1, prompt_tokens=64, warmups=1)
+
+        phases = phase(100), phase(130), phase(100)
+        self.assertEqual(evaluate(*phases)["verdict"], "IMPROVEMENT")
+        report = evaluate(*phases, operator_only=["runner.function.kernel"])
+        self.assertEqual(report["reason"], "OPERATOR_NOT_ON_SERVING_PATH")
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertTrue(confirmed_group(report, 3, 1, single=True, operator_only=True))
+        self.assertFalse(confirmed_group(report, 3, 1, single=True))
+        self.assertFalse(confirmed_group(evaluate(*phases), 3, 1, single=True, operator_only=True))
+        phases[1]["output_digest"] = "b" * 64
+        result = evaluate(*phases, operator_only=True)
+        self.assertEqual(result["verdict"], "OUTPUT_MISMATCH")
+        self.assertNotIn("reason", result)
+
     def test_accepts_only_separated_ranges(self):
         for speed, verdict in [(99, "INCONCLUSIVE"), (100, "INCONCLUSIVE"), (104, "IMPROVEMENT"),
                                (90, "REGRESSION")]:

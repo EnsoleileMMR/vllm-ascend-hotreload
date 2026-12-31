@@ -77,4 +77,5 @@ def build(variant):
             if not ranks.equal(original.selected_token_ranks) or not ranks.equal(expected):
                 raise NumericalMismatch("sampled-token rank mismatch")
 
-    return [target], probe, lambda: False, [owner, layout, sys.modules[__name__]]
+    from . import capture_probe
+    return [target], probe, capture_probe(torch), [owner, layout, sys.modules[__name__]]

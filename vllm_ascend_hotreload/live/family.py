@@ -3,6 +3,18 @@
 from hashlib import sha256
 import re
 
+# A whole-source revision can touch several methods on every layer. This
+# budget is distinct from the legacy model_group/HTTP command below. The
+# signed Python package has its own final, exact byte check.
+MAX_DEFINITION_RECEIVERS = 1024
+MAX_DEFINITION_BYTES = 96 * 1024
+
+
+def receiver_budget(paths):
+    """Size of the newline-delimited ASCII labels covered by the site digest."""
+    return (len(paths) <= MAX_DEFINITION_RECEIVERS
+            and sum(map(len, paths)) + len(paths) - 1 <= MAX_DEFINITION_BYTES)
+
 
 def family_site(targets):
     """Bind the approval to exact paths. A subset needs its own authorization."""
@@ -22,7 +34,9 @@ def definition_path(path):
     if (type(path) is not str or not 1 <= len(path) <= 512 or not path.isascii()
             or not re.fullmatch(r"(?:model|runner|worker|engine\.scheduler)\.(?:[A-Za-z0-9_]+\.)*[A-Za-z_]\w*", path)):
         return False
-    return all(not part.startswith("__") for part in path.split("."))
+    fields = path.split(".")
+    return (all(not part.startswith("__") for part in fields[:-1])
+            and (fields[-1] == "__call__" or not fields[-1].startswith("__")))
 
 
 def local_targets(targets, engine):
@@ -70,13 +84,13 @@ def matches_owner(plan, row, core, *, restored=False):
 def definition_site(targets, snapshot, pin=None):
     """Bind one or more complete Worker definitions to the entire source snapshot."""
     if (type(snapshot) is not str or not re.fullmatch("[0-9a-f]{64}", snapshot)
-            or type(targets) is not list or not 1 <= len(targets) <= 128
+            or type(targets) is not list or not 1 <= len(targets) <= MAX_DEFINITION_RECEIVERS
             or not all(definition_path(s) for s in targets)
             or targets != sorted(set(targets))):
         raise ValueError("expected distinct live sites for a frozen revision")
+    if not receiver_budget(targets):
+        raise ValueError("complete receiver paths exceed the signed inventory budget")
     body = "\n".join(targets).encode("ascii")
-    if len(body) > 8 * 1024:
-        raise ValueError("target paths exceed 8 KiB")
     if pin is not None and (type(pin) is not str or not re.fullmatch("[0-9a-f]{64}", pin)):
         raise ValueError("invalid cold target pin")
     site = "definitions." + snapshot + "." + sha256(body).hexdigest()

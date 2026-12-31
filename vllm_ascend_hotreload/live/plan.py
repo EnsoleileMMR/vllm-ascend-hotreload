@@ -2,6 +2,8 @@
 
 from dataclasses import asdict, dataclass, replace
 
+from .activation import SAMPLING_PROBES, sampling_probes
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -14,8 +16,11 @@ class Plan:
     targets: tuple[str, ...] = ()
     capture_targets: tuple[str, ...] = ()
     capture_owners: tuple[str, ...] = ()
+    probe_rows: tuple[int, ...] = ()
+    custom_logprobs: bool = False
+    sampling_penalties: bool = False
 
-    def definitions(self, targets, live, bundle=None, *, engine=False):
+    def definitions(self, targets, live, bundle=None, *, engine=False, thresholds=()):
         """Compose one ordered revision across Python, JIT, native and graph resources."""
         if engine and (bundle or self.recapture):
             raise ValueError("scheduler cannot own device resources")
@@ -45,10 +50,27 @@ class Plan:
             elif not (engine and step == "verify_resources"):
                 actions.append(step)
         captured = tuple(k for k in targets if self.recapture and k in live and live[k].in_model)
-        return replace(self, actions=tuple(actions), levels=tuple(levels), targets=targets, capture_targets=captured)
+        rows = set()
+        probes = set()
+        if not engine:
+            for n in set(thresholds).union((bundle or {}).get("thresholds", ())):
+                rows.update((n - 1, n))
+            probes = sampling_probes(live[k] for k in targets if k in live)
+            if probes:
+                rows.add(3)
+        return replace(self, actions=tuple(actions), levels=tuple(levels), targets=targets, capture_targets=captured,
+                       probe_rows=tuple(sorted(n for n in rows if n > 0)[:8]),
+                       **{key: key in probes for key in SAMPLING_PROBES})
 
     def to_dict(self):
         result = asdict(self)
+        for key in SAMPLING_PROBES:
+            if not result[key]:
+                result.pop(key)
+        if self.probe_rows:
+            result["probe_rows"] = list(self.probe_rows)
+        else:
+            result.pop("probe_rows")
         if self.capture_owners:
             result["capture_owners"] = list(self.capture_owners)
         else:

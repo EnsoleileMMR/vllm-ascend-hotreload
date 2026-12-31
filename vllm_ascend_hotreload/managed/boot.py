@@ -19,7 +19,12 @@ def enroll(env, snapshot):
             from .extensions import parse
             data = parse(item.after)
             name = data["module"]
-            files.append({"module": name, "path": name + ".so", "sha256": data["sha256"]})
+            if "program" in data:
+                from ..live.cold_program import stub
+                files.append({"module": name, "path": name + ".py", "sha256": hashlib.sha256(stub(data)).hexdigest(),
+                              "program": data["sha256"]})
+            else:
+                files.append({"module": name, "path": name + ".so", "sha256": data["sha256"]})
             continue
         path = item.path.removeprefix("src/")
         module = path[:-3].replace("/", ".").removesuffix(".__init__")
@@ -56,6 +61,10 @@ def inspect_worker():
             if not location or not path.is_relative_to(root) or Path(location).resolve(strict=True) != path:
                 modules[name] = "different_origin"
             elif path.resolve(strict=True) != path or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+                modules[name] = "changed_file"
+            elif "program" in item and (
+                    path.with_suffix(".hrp").resolve(strict=True) != path.with_suffix(".hrp")
+                    or hashlib.sha256(path.with_suffix(".hrp").read_bytes()).hexdigest() != item["program"]):
                 modules[name] = "changed_file"
             else:
                 modules[name] = "loaded"

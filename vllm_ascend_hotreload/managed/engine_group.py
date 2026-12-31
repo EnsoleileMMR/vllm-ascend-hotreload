@@ -225,7 +225,8 @@ async def execute(group, action, body, decide):
             return {**base, "code": "RECOVERY_REQUIRED"}
     elif body.get("benchmark"):
         from .evaluator import confirmed_group
-        if not confirmed_group(result.get("benchmark"), body["benchmark"], group.state["topology"]["dp"]):
+        if not confirmed_group(result.get("benchmark"), body["benchmark"], group.state["topology"]["dp"],
+                               operator_only=result.get("operator_only"), unexercised=result.get("unexercised")):
             return {**base, "code": "RECOVERY_REQUIRED"}
     if "logprob_ref" in body:
         from .reference import confirmed as confirm_reference

@@ -4,21 +4,22 @@ import asyncio
 from collections import OrderedDict, deque
 import re
 
-from .ipc import MAX_IN, call, encode, private
+from .ipc import MAX_OUT, call, encode, private, request_fits
 from .frontends import FrontendGroup
 from .desired import SettingsBlocked, diff, native_manifest, view
 from .planner import Plan, Rejected, digest, level
 from .receipts import Records, valid_id
 
-WRITES = ("trial", "apply", "rollback", "limits-reference", "restart-reference")
+WRITES = ("trial", "apply", "rollback", "limits-reference", "restart-reference", "evaluate")
 _VERSION = {"max_level", "expected_revision"}
-_PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref",
+_PLAN = _VERSION | {"spec", "desired", "worktree", "file", "files", "site", "all_matches", "logprob_ref", "joint",
                     "restart_equivalent", "auto_resolve", "workload"}
 _WRITE = {"request_id", "on_busy"}
 _ALLOWED = {
     "status": set(), "sites": {"selector"}, "kv": {"selector"}, "kv-format": set(), "receipt": {"request_id"},
     "plan": _PLAN,
-    "trial": _PLAN | _WRITE | {"plan_id", "benchmark"},
+    "trial": _PLAN | _WRITE | {"plan_id", "benchmark", "graph_scope", "compare_only"},
+    "evaluate": _PLAN | _WRITE | {"keep_on_success", "command_digest"},
     "apply": _PLAN | _WRITE | {"plan_id", "trial_id", "require_gain"},
     "rollback": _VERSION | _WRITE | {"to"},
     "limits-reference": _WRITE | {"prior"},
@@ -33,7 +34,14 @@ def _validate(msg):
         return "INVALID_ACTION"
     if msg.keys() - {"action"} - _ALLOWED[action] or ("site" in msg and "worktree" not in msg):
         return "INVALID_FIELDS"
+    if "compare_only" in msg and (msg["compare_only"] is not True or msg.get("auto_resolve") is not True
+                                  or msg.get("benchmark", 0) != 0 or msg.keys() & {"logprob_ref", "workload"}):
+        return "INVALID_FIELDS"
+    if "graph_scope" in msg and msg["graph_scope"] != "rebuild":
+        return "INVALID_FIELDS"
     modes = msg.keys() & {"auto_resolve", "restart_equivalent"}
+    if "joint" in msg and (msg["joint"] is not True or msg.get("auto_resolve") is not True):
+        return "INVALID_FIELDS"
     if modes and (len(modes) != 1 or msg[next(iter(modes))] is not True or "worktree" not in msg
                   or msg.keys() & {"site", "file", "files", "all_matches"}):
         return "INVALID_FIELDS"
@@ -64,7 +72,11 @@ def _validate(msg):
 
 
 class Controller:
-    def __init__(self, folder, workspace=None, *, pd_peer=None, restart=None):
+    def __init__(self, folder, workspace=None, *, pd_peer=None, restart=None, policy="strict"):
+        if policy not in ("strict", "agent"):
+            raise ValueError("unknown update policy")
+        self.policy = policy
+        self.native_pid = None
         self.folder = private(folder)
         self.records = Records(folder)
         self.plans = OrderedDict()
@@ -91,7 +103,12 @@ class Controller:
             return await path.read(action, body)
         return await call(path, {"action": action, "instance": state["instance"], "body": body}, timeout=1500)
 
-    async def handle(self, msg):
+    async def handle(self, msg, *, decision=None):
+        if msg.get("action") == "evaluate" and (
+                decision is None or "session" not in msg or type(msg.get("expected_revision")) is not int
+                or type(msg.get("keep_on_success")) is not bool
+                or not re.fullmatch("[a-f0-9]{64}", str(msg.get("command_digest")))):
+            return {"code": "INVALID_FIELDS"}
         if "session" in msg:
             if msg["session"] != self.folder.name:
                 return {"code": "STALE_SESSION", "reason": "deployment was relaunched, check status and re-plan"}
@@ -100,6 +117,14 @@ class Controller:
             msg = {k: v for k, v in msg.items() if k != "session"}
         if msg.get("action") == "pd_internal" and self.companion is not None:
             return await self.companion.handle(msg)
+        if msg.keys() & {"joint", "graph_scope", "compare_only"} and msg.get("agent_directed") is not True:
+            return {"code": "AGENT_POLICY_REQUIRED"}
+        if "agent_directed" in msg:
+            if getattr(self, "policy", "strict") != "agent":
+                return {"code": "AGENT_POLICY_REQUIRED"}
+            if msg["agent_directed"] is not True or msg.get("action") not in ("plan", "trial", "apply", "evaluate"):
+                return {"code": "INVALID_FIELDS"}
+            msg = {k: v for k, v in msg.items() if k != "agent_directed"}
         problem = _validate(msg)
         if problem:
             return {"code": problem}
@@ -133,14 +158,19 @@ class Controller:
                     code = "GROUP_READY" if group.engines else "API_ONLY"
                 except Rejected:
                     code, revision = "READ_ONLY", None
-            if self.uncertain:
+            if self.uncertain or getattr(self, "evaluating", None):
                 code = "BUSY" if self.lock.locked() else "RECOVERY_REQUIRED"
             if reserved:
                 code = "RECOVERY_REQUIRED" if self.companion.failed else "BUSY"
             active = [s["operation"] for s in members if self.uncertain
                       and isinstance(s.get("operation"), dict)
                       and s["operation"].get("request_id") == self.uncertain]
+            from .capabilities import report
             return {"code": code, "frontends": members, "pending_recovery": self.uncertain,
+                    "runtime": report(self, members, code, revision),
+                    **({"evaluation": self.evaluating} if getattr(self, "evaluating", None) else {}),
+                    "policy": getattr(self, "policy", "strict"),
+                    **({"native_pid": self.native_pid} if getattr(self, "policy", "strict") == "agent" else {}),
                     **({"workspace": str(self.workspace.root), "auto_resolve": True}
                        if getattr(self, "workspace", None) else {}),
                     **({"restart": {k: v for k, v in self.restart.items() if not k.startswith("_")}}
@@ -156,6 +186,9 @@ class Controller:
             return {"code": "BUSY"}
         async with self.lock:
             try:
+                if action == "evaluate":
+                    from .evaluation import run
+                    return await run(self, msg, decision)
                 result = await self._dispatch(msg)
                 if action in WRITES and result.get("code") == "NOOP":
                     # Never let retrying a no-op after another publication turn
@@ -169,13 +202,17 @@ class Controller:
                 if isinstance(exc, SettingsBlocked):
                     return {"code": exc.code, "reason": str(exc), "blocked_settings": exc.blocked}
                 if hasattr(exc, "report"):
+                    if getattr(self, "policy", "strict") == "agent" and exc.code == "PLAN_UNRESOLVED":
+                        return {"code": "AGENT_DECISION_REQUIRED", "planner_code": exc.code,
+                                "reason": str(exc), "source": {**exc.report, "strategy": "agent"}}
                     return {"code": exc.code, "reason": str(exc), "source": exc.report}
                 return {"code": exc.code, "reason": str(exc)}
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 return {"code": "RECOVERY_REQUIRED" if self.uncertain else "UNAVAILABLE", "request_id": rid}
 
-    async def _dispatch(self, msg):
+    async def _dispatch(self, msg, *, publication_id=None):
         action = msg["action"]
+        diagnostics = {}
         members = await self.discover()
         if not members:
             return {"code": "STARTING"}
@@ -257,6 +294,8 @@ class Controller:
             spec = {"prior": msg["prior"]}
         elif action == "rollback":
             target = state["rollback_target"]
+            if publication_id is not None and target != publication_id:
+                raise Rejected("STALE_REVISION", "active publication changed during evaluation")
             if target is None:
                 raise Rejected("NO_HISTORY", "no active change to roll back")
             prior = self.records.get(target)
@@ -296,10 +335,11 @@ class Controller:
                     return {"code": "NOOP", "revision": state["revision"], "spec": view(state)}
             elif "worktree" in msg:
                 options = {}
-                if approved and msg.keys() & {"site", "file", "files", "all_matches"}:
+                if approved and msg.keys() & {"site", "file", "files", "all_matches", "joint"}:
                     raise Rejected("INVALID_SCOPE", "a cold target requires a complete worktree")
                 if approved or msg.get("restart_equivalent") or msg.get("auto_resolve"):
                     from .definition_plan import resolve
+                    options["grouped"] = True
                     if approved:
                         options["approval"] = policy
                     if state.get("rollback_target"):
@@ -314,9 +354,12 @@ class Controller:
                 if proposal["code"] != "OK":
                     return proposal
                 spec, source = proposal["spec"], proposal["source"]
+                if proposal.get("native_build_stats"):
+                    diagnostics["native_build_stats"] = proposal["native_build_stats"]
             elif "trial_id" in msg:
                 record = self.records.get(msg["trial_id"])
-                if action != "apply" or not record or record["result"]["code"] != "TRIAL_RESTORED":
+                if (action != "apply" or not record or record["result"]["code"] != "TRIAL_RESTORED"
+                        or record["result"].get("compare_only")):
                     raise Rejected("UNVERIFIED_TRIAL", "need a successfully restored trial")
                 if msg.get("require_gain") and record["result"].get("performance", {}).get("verdict") != "IMPROVEMENT":
                     raise Rejected("GAIN_NOT_PROVEN", "no improvement established with this candidate")
@@ -331,9 +374,10 @@ class Controller:
                     raise Rejected("UNKNOWN_PLAN", "plan expired or belongs to another service")
             if plan:
                 spec = plan.check(state, cap)
-                source = plan.as_dict()["source"]
-                ref = plan.as_dict().get("logprob_ref")
-                workload = plan.as_dict().get("workload")
+                saved = plan.as_dict()
+                source = saved["source"]
+                ref = saved.get("logprob_ref")
+                workload = saved.get("workload")
                 if workload is not None and "trial_id" in msg:
                     from .workload import previous_output
                     expected_output = previous_output(record["result"], "trial")
@@ -365,8 +409,10 @@ class Controller:
                         # can appear between a trial and a later publication.
                         from .definition_plan import resolve
                         refresh = {"auto_resolve": True, "worktree": str(self.workspace.root)}
+                        if source.get("joint_requested"):
+                            refresh["joint"] = True
                         active = parent if source.get("parent_lineage") else None
-                        check = await resolve(self.workspace, refresh, state["revision"], lookup,
+                        check = await resolve(self.workspace, refresh, state["revision"], lookup, grouped=True,
                                               approval=policy if approved else None, current=active, frozen=frozen)
                         if check.get("spec") != spec or digest(check.get("source")) != digest(source):
                             raise Rejected("STALE_PLAN", "runtime bindings changed after discovery")
@@ -377,7 +423,7 @@ class Controller:
                     pin = await asyncio.to_thread(authorized, policy, source["snapshot"], spec["targets"])
                     if pin != source.get("approved_pin") or not spec["site"].endswith("." + pin):
                         raise Rejected("STALE_PLAN", "cold approval changed after planning")
-            if len(encode(spec)) > MAX_IN - 1024:
+            if not request_fits(spec, len(encode(spec)) + 1024):
                 raise Rejected("REQUEST_TOO_LARGE", "reduce the number or size of selected edits")
             runtime = await self.request(path, state, "plan", spec)
             if runtime["code"] != "OK":
@@ -389,8 +435,20 @@ class Controller:
                 if runtime["plan"].get("scope") != "engine_group":
                     raise Rejected("UNSUPPORTED", "paired verification requires a Worker or scheduler plan")
                 runtime["plan"]["pair"] = await self.companion.plan(path)
-            fresh = Plan.create(state, spec, runtime["plan"], cap if plan is None else plan.as_dict()["max_level"],
+            fresh = Plan.create(state, spec, runtime["plan"], cap if plan is None else saved["max_level"],
                                 source=source, logprob_ref=ref, workload=workload)
+            if spec.get("targets") and spec["site"].startswith("definitions."):
+                from ..live.family import local_targets
+                # A controller receipt must contain both the plan and the
+                # complete live inventory of every participant it changes.
+                owners = fresh.as_dict()["modify"]
+                cost = len(fresh.snapshot)
+                for engine in (True, False):
+                    keys = local_targets(spec["targets"], engine)
+                    count = sum(name.startswith("engine") == engine for name in owners)
+                    cost += count * (len(encode(keys)) + 4 * len(keys))  # two per-receiver counters
+                if cost > MAX_OUT:
+                    raise Rejected("RECEIVER_BUDGET", "the full receiver evidence cannot fit the receipt")
             if plan and plan.id != fresh.id:
                 raise Rejected("STALE_PLAN", "runtime dependencies changed")
             plan = fresh
@@ -398,13 +456,20 @@ class Controller:
             if len(self.plans) > 512:
                 self.plans.popitem(last=False)
             if action == "plan":
-                return {"code": "PLANNED", **plan.as_dict()}
+                return {"code": "PLANNED", **plan.as_dict(), **diagnostics}
 
         if on_busy == "refuse" and state["requests"]:
             return {"code": "BUSY", "requests": state["requests"]}
         rid = msg["request_id"]
         body = {**spec, "request_id": rid, "instance": state["instance"], "expected_epoch": expected,
                 "max_level": cap, "on_busy": on_busy}
+        if msg.get("compare_only"):
+            if (paired or isinstance(path, FrontendGroup) or (source or {}).get("scope") != "complete_worktree"
+                    or source.get("validation") != "unchanged_baseline" or source.get("owner", "worker") != "worker"):
+                raise Rejected("INVALID_SCOPE", "comparison requires a single Worker group with a baseline")
+            body["compare_only"] = True
+        if "graph_scope" in msg:
+            body["graph_scope"] = msg["graph_scope"]
         if benchmark:
             body["benchmark"] = benchmark
         if ref is not None:
@@ -413,7 +478,7 @@ class Controller:
             body["workload"] = workload
             if expected_output is not None:
                 body["expected_output"] = expected_output
-        if len(encode(body)) > MAX_IN - (2048 if paired else 1024):
+        if not request_fits(body, len(encode(body)) + (2048 if paired else 1024)):
             raise Rejected("REQUEST_TOO_LARGE", "reduce the reference or candidate size before submitting")
         fingerprint = digest(msg)
         verify = None
@@ -424,7 +489,7 @@ class Controller:
                 previous = prior["result"]["evidence"] if action == "rollback" else None
 
                 def verify(engine):
-                    return verified(engine, publication, action, previous)
+                    return verified(engine, publication, action, previous, compare_only=bool(msg.get("compare_only")))
 
                 if isinstance(path, FrontendGroup):
                     path.verify_publication = verify
@@ -469,7 +534,8 @@ class Controller:
                 code = "RECOVERY_REQUIRED"
         elif code == want and benchmark and not isinstance(path, FrontendGroup):
             from .evaluator import confirmed_group
-            if not confirmed_group(reply.get("benchmark"), benchmark, 1, single=True):
+            if not confirmed_group(reply.get("benchmark"), benchmark, 1, single=True,
+                                   operator_only=reply.get("operator_only"), unexercised=reply.get("unexercised")):
                 code = "RECOVERY_REQUIRED"
         if code == want and ref is not None:
             from .reference import confirmed
@@ -487,13 +553,17 @@ class Controller:
         if code == "RECOVERY_REQUIRED" and paired:
             await self.companion.isolate(path)
         result = {"code": code, "request_id": rid, "base_revision": expected,
-                  "revision": reply.get("epoch"), "evidence": reply}
+                  "revision": reply.get("epoch"), "evidence": reply, **diagnostics}
         if "decision" in intent:
             result["decision"] = intent["decision"]
         if plan:
             result["plan"] = plan.as_dict()
         if code == "TRIAL_RESTORED":
-            result.update(trial_id=rid, baseline_restored=True)
+            result["baseline_restored"] = True
+            if msg.get("compare_only"):
+                result["compare_only"] = True
+            else:
+                result["trial_id"] = rid
         if code == "ROLLED_BACK":
             result["restored_revision"] = published["base_revision"]
         if code == "REFERENCE":
@@ -508,4 +578,6 @@ class Controller:
                                  "change": plan.as_dict()["spec"] if plan else spec})
         if code != "RECOVERY_REQUIRED":
             self.uncertain = None
+        from .capabilities import record
+        record(self, [s for _, s in members], result)
         return result

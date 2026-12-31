@@ -84,7 +84,8 @@ class Plan:
             if runtime.get("scope") == "frontend_group" or runtime.get("pair"):
                 raise Rejected("UNSUPPORTED", "a custom batch requires a local engine verification endpoint")
             value["workload"] = workload
-        return cls(encode(value), digest(value))
+        snapshot = encode(value)
+        return cls(snapshot, hashlib.sha256(snapshot).hexdigest())
 
     def as_dict(self):
         return {"plan_id": self.id, **json.loads(self.snapshot)}

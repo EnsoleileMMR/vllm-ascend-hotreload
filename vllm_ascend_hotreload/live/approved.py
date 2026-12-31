@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 _DOMAIN = b"vllm-ascend-hotreload/live/approval/v1\0"
 _ABIS = {"python": ("python-v1",), "triton": ("triton-v1",),
-         "native": ("copy", "copy_small", "add", "hc256", "hc512", "extension-v1")}
+         "native": ("copy", "copy_small", "add", "hc256", "hc512", "extension-v1", "program-v1", "pybind11-v1")}
 _LIMIT = {"python": 256 * 1024, "triton": 256 * 1024, "native": 64 * 1024**2}
 _HEX = re.compile("[0-9a-f]{64}")
 _SITE = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*")
@@ -193,11 +193,15 @@ def resolve(kind: str, site: str, variant: str) -> Approved:
     return approved
 
 
-def _check_entry(kind, data):
+def _check_entry(kind, data, abi=None):
     """Publisher-side format check only. Signing still requires code review."""
     if kind == "native":
-        if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or data[16:18] != b"\x03\x00":
-            raise ValueError("expected an ELF64 little-endian shared object")
+        if abi == "program-v1":
+            from .bundle import unpack
+            unpack(data)
+            return
+        from .bundle import check_host
+        check_host(data)
         return
     if detect_encoding(BytesIO(data).readline)[0] != "utf-8":
         raise ValueError("candidate source must use UTF-8 without a BOM")
@@ -255,7 +259,7 @@ def _publish_payload(root, signer, profile, kind, site, data, abi):
     scope = _scope(profile, kind, site)
     if not data or len(data) > _LIMIT[kind]:
         raise ValueError("candidate payload outside allowed size")
-    _check_entry(kind, data)
+    _check_entry(kind, data, abi)
     digest = sha256(data).hexdigest()
     meta = _metadata(scope, digest, abi, "grant")
     path = _path(root, scope, digest, "grant")
@@ -278,7 +282,7 @@ def import_grant(env, kind, site, digest, raw):
     public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key))
     root = _private(store)
     grant = _verify(public, raw, scope, digest, "grant")
-    _check_entry(kind, grant.payload)
+    _check_entry(kind, grant.payload, grant.abi)
     _require_active(root, public, scope, digest)
     path = _path(root, scope, digest, "grant")
     try:

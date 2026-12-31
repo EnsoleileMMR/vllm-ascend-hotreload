@@ -40,7 +40,7 @@ class DependencyIndex:
             self.edges += len(names)
         return names
 
-    def readers(self, mod, items, *, method_names=()):
+    def readers(self, mod, items, *, method_names=(), direct=False):
         """Invert global dependencies once per queried module, including nested launch closures."""
         reverse = {}
         for key, value in items:
@@ -79,9 +79,59 @@ class DependencyIndex:
                 continue
             if vars(mod).get(fn.__name__) is value:
                 key = fn.__name__
-            for symbol in self.names(fn.__code__, "globals", _globals):
+            names = (self.names(fn.__code__, "direct", _direct_globals) if direct
+                     else self.names(fn.__code__, "globals", _globals))
+            for symbol in names:
                 reverse.setdefault(symbol, set()).add((key, bool(inner)))
         return reverse
+
+    def table_consumers(self, symbols):
+        """Second pass for a kernel selected from a live Python dispatch table.
+
+        Only inspect exact dictionaries and direct global loads. No getters,
+        imports or evaluation of selection expressions. Return names, not
+        objects. The worker repeats this lookup at the installation fence.
+        """
+        import sys
+        providers = {}
+        for symbol in sorted(set(symbols)):
+            module, _, key = symbol.rpartition(".")
+            owner = sys.modules.get(module)
+            if not isinstance(owner, ModuleType):
+                continue
+            obj = vars(owner).get(key)
+            inner = _inner(obj)
+            if inner and (inner[1].__module__, inner[1].__name__) == (module, key):
+                providers[id(obj)] = symbol
+        if not providers:
+            return []
+        result = set()
+        for name, mod in tuple(sys.modules.items()):
+            if (type(name) is not str or not name.startswith(("vllm.", "vllm_ascend."))
+                    or type(mod) is not ModuleType or vars(mod).get("__name__") != name):
+                continue
+            items = tuple(vars(mod).items())
+            tables = {}
+            for field, table in items:
+                if (type(field) is not str or field.startswith("__") or not field.isidentifier()
+                        or type(table) is not dict or not 0 < len(table) <= self.capacity):
+                    continue
+                rows = [(key, providers[id(obj)]) for key, obj in tuple(table.items())
+                        if id(obj) in providers and type(key) is str and 0 < len(key) <= 256]
+                if rows:
+                    tables[field] = rows
+            if not tables:
+                continue
+            readers = self.readers(mod, items, method_names=tables.keys(), direct=True)
+            for field, bindings in tables.items():
+                for caller, compiled in readers.get(field, ()):
+                    if compiled:
+                        raise ValueError("compiled function reads a mutable kernel table")
+                    for key, provider in bindings:
+                        result.add((name + "." + caller, name + "." + field, key, provider))
+                        if len(result) > 256:
+                            raise ValueError("kernel table discovery exceeds the control message budget")
+        return [list(row) for row in sorted(result)]
 
     def consumers(self, symbols, *, aliases_out=None):
         """Walk through JIT inlining and imports to the observable Python launchers.
@@ -136,8 +186,23 @@ class DependencyIndex:
                     if len(aliases_out) > 128:
                         raise ValueError("too many live JIT aliases")
 
+            # A function-local from-import never populates the module globals.
+            # Only inspect loaded functions naming a live provider in bytecode.
+            local = {}
+            for provider in identities.values():
+                origin, _, key = provider.rpartition(".")
+                local.setdefault(origin, set()).add(key)
             for name, mod in modules:
                 items = tuple(vars(mod).items())
+                for field, fn in items:
+                    if (type(field) is not str or type(fn) is not FunctionType or fn.__globals__ is not vars(mod)
+                            or field != fn.__qualname__ or not fn.__code__.co_names
+                            or local.keys().isdisjoint(fn.__code__.co_names)):
+                        continue
+                    from .reachability import _local_launch
+                    if any(_local_launch(fn, parent, key, grid=True) for parent in fn.__code__.co_names
+                           for key in local.get(parent, ())):
+                        result.add(name + "." + field)
                 aliases = {k for k, obj in items if type(k) is str and id(obj) in identities}
                 qualified = {k: (obj, parents[id(obj)]) for k, obj in items
                              if type(k) is str and id(obj) in parents}

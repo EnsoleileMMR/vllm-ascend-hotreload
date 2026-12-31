@@ -17,6 +17,12 @@ class Target:
     # Only used for definition edits behind an overriding super() dispatcher.
     delegates: tuple = ()
     dispatch: str = ""
+    # Extra registered names and saved bound methods share the same receiver.
+    # They are guard evidence, never separate patch or probe targets.
+    model_aliases: tuple = ()
+    cached_methods: tuple = ()
+    # A module-function edit can rely on these unchanged model receivers.
+    caller_guards: tuple = ()
 
     def base_method(self):
         chain = iter(self.delegates)

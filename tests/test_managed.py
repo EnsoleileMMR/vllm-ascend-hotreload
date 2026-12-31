@@ -102,6 +102,82 @@ class Management(unittest.IsolatedAsyncioTestCase):
     async def query(self, action, **kwargs):
         return await call(self.path, {"action": action, **kwargs})
 
+    def evaluation(self, keep=False):
+        return dict(action="evaluate", expected_revision=0, session=self.root.name, request_id="bench",
+                    keep_on_success=keep, command_digest="1" * 64, spec=SPEC)
+
+    async def test_single_publication_external_evaluation(self):
+        async def evaluate(active):
+            self.assertEqual(active["revision"], 1)
+            self.assertEqual((await self.query("rollback", request_id="other"))["code"], "BUSY")
+            self.assertEqual((await self.query("status"))["evaluation"], "bench")
+            receipt = await self.query("receipt", request_id="bench")
+            info = receipt["evaluation"]
+            self.assertEqual(info["phase"], "measuring")
+            self.assertEqual((info["base_revision"], info["candidate_revision"]), (0, 1))
+            self.assertNotEqual(info["publication"], info["planned_rollback"])
+            return {"exit_code": 0}
+        result = await call(self.path, self.evaluation(), evaluate=evaluate)
+        self.assertEqual(result["code"], "EVALUATED_RESTORED", result)
+        self.assertEqual(result["evaluation"]["phase"], "restored")
+        self.assertEqual(result["evaluation"]["rollback"], result["evaluation"]["planned_rollback"])
+        self.assertTrue(result["baseline_restored"])
+        self.assertTrue((await call(self.path, self.evaluation(), evaluate=evaluate))["replayed"])
+        self.assertEqual(self.calls.count("apply"), 1)
+        self.assertEqual(self.calls.count("rollback"), 1)
+        self.assertNotIn("trial", self.calls)
+
+    async def test_keep_external_only_by_explicit_choice(self):
+        async def evaluate(active):
+            return {"exit_code": 0}
+        result = await call(self.path, self.evaluation(True), evaluate=evaluate)
+        self.assertEqual(result["code"], "COMMITTED")
+        self.assertNotIn("rollback", self.calls)
+        self.assertEqual((await self.query("rollback", request_id="later"))["code"], "ROLLED_BACK")
+
+    async def test_disconnected_evaluator_restores_without_client(self):
+        # A one-shot caller closes its socket upon receiving the interim response.
+        self.assertEqual((await call(self.path, self.evaluation(True)))["code"], "CANDIDATE_ACTIVE")
+        for _ in range(100):
+            result = await self.query("receipt", request_id="bench")
+            if result["code"] != "IN_PROGRESS":
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(result["code"], "EVALUATION_FAILED", result)
+        self.assertTrue(result["baseline_restored"])
+        self.assertEqual(self.calls.count("rollback"), 1)
+
+    async def test_evaluation_does_not_undo_another_publication(self):
+        async def changed(active):
+            self.snapshot["rollback_target"] = "different"
+            return {"exit_code": 0}
+        result = await call(self.path, self.evaluation(), evaluate=changed)
+        self.assertEqual(result["code"], "RECOVERY_REQUIRED")
+        self.assertFalse(result["baseline_restored"])
+        self.assertNotIn("rollback", self.calls)
+
+    async def test_cli_command_sees_active_revision(self):
+        import sys
+        from vllm_ascend_hotreload.managed import quick
+        args = quick.parse(["try", "--spec", "-", "--target", "dev", "--", sys.executable, "-c",
+                            "import json,os; assert json.loads(os.environ['HR_CONTEXT'])['revision']==1"])
+        args.request_id = "cli"
+        with patch("vllm_ascend_hotreload.managed.cli.directory", return_value=self.root), \
+                patch("vllm_ascend_hotreload.managed.ipc.directory", return_value=self.root), \
+                patch.object(quick, "read_spec", return_value={
+                    "code": [{"kind": "python", "target": "runner.sample", "source": "observe"}]}):
+            reply = await quick.execute(args)
+        self.assertEqual(reply["code"], "EVALUATED_RESTORED", reply)
+        self.assertEqual(reply["experiment"]["performance"], "EXTERNAL_UNVERIFIED")
+
+    async def test_failed_external_never_keeps(self):
+        async def fail(active):
+            return {"exit_code": 2}
+        result = await call(self.path, self.evaluation(True), evaluate=fail)
+        self.assertEqual(result["code"], "EVALUATION_FAILED")
+        self.assertTrue(result["baseline_restored"])
+        self.assertEqual(result["evaluation"]["exit_code"], 2)
+
     async def test_native_enrollment_hash_abi_and_recheck_before_commit(self):
         from hashlib import sha256
         from tests.test_worktree import new_checkout, Owner

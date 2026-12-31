@@ -36,12 +36,61 @@ def active_variants() -> dict[str, list[str]]:
     return result
 
 
-def in_model(site: str) -> bool:
+def in_model(site: str, *, runner=None) -> bool:
     """Never infer graph membership from an unrecognized name."""
     entry = catalog().get(site) if isinstance(site, str) else None
     if not entry:
         raise ValueError("unknown Triton site")
-    return entry.in_model
+    if entry.in_model or runner is None:
+        return entry.in_model
+    owner = sys.modules.get(entry.module)
+    if owner is None:
+        raise ValueError("Triton owner is no longer loaded")
+    return _model_uses_owner(runner, owner, entry.kernels)
+
+
+def _model_uses_owner(runner, owner, symbols):
+    """Widen a normally eager recipe if a live layer holds its launch path.
+
+    A module reference deliberately covers sibling launchers. Never narrow a
+    graph recipe, import a module or invoke a layer/property during planning.
+    """
+    from .live.graph_runtime import model_root, registered_layers
+
+    namespace = vars(owner)
+    targets = {id(namespace[key]) for key in symbols}
+    functions = [f for f in namespace.values()
+                 if type(f) is FunctionType and f.__globals__ is namespace]
+    # Follow local wrapper chains backwards, including imported aliases.
+    while True:
+        before = len(targets)
+        for fn in functions:
+            if any(id(namespace[name]) in targets for name in fn.__code__.co_names if name in namespace):
+                targets.add(id(fn))
+        if len(targets) == before:
+            break
+    targets.add(id(owner))
+    seen = set()
+    root = model_root(runner)
+    if root is None:
+        return False
+    for _, layer, fields in registered_layers(root):
+        if any(id(value) in targets for value in fields.values()):
+            return True
+        for cls in type(layer).__mro__:
+            if cls in seen:
+                continue
+            seen.add(cls)
+            for fn in vars(cls).values():
+                if type(fn) in (staticmethod, classmethod):
+                    fn = fn.__func__
+                if id(fn) in targets:
+                    return True
+                if type(fn) is FunctionType and any(
+                        id(fn.__globals__[name]) in targets
+                        for name in fn.__code__.co_names if name in fn.__globals__):
+                    return True
+    return False
 
 
 def private_caller(owner, launchers, *names):
@@ -148,8 +197,10 @@ class KernelPatch:
         self._shapes = Counter()
         self._binaries = Counter()
         self._probe_binaries = Counter()
+        self._private_binaries = None
         self._worker_probe = None
         self._unidentified = 0
+        self._verification_finished = False
         self.edited_symbol = None
         self.rebuilt_chain = ()
         self.prepare_ms = 0.0
@@ -190,6 +241,20 @@ class KernelPatch:
         else:
             cache = self._probe_binaries if self._probing else self._binaries
             cache[str(binary)] += 1
+
+    def _record_private(self, symbol, tensor, compiled):
+        """Verify only the changed launcher's actual dispatch while drained."""
+        if symbol == self.edited_symbol and not self._probing:
+            from .live.paths import dispatched_program
+            compiled = dispatched_program(compiled)
+            binary = getattr(compiled, "hash", None)
+            if (not isinstance(binary, (str, bytes)) or not binary.strip()
+                    or not self._programs.verified_jit(compiled, self._capture(), launcher=symbol)):
+                self._unidentified += 1
+                return
+            raw = binary.encode() if isinstance(binary, str) else binary
+            self._private_binaries[sha256(raw).hexdigest()] += 1
+        KernelPatch._record(self, symbol, tensor, compiled)
 
     def validate(self, probe: Callable):
         """Exercise private candidates without writing into live call sites."""
@@ -255,9 +320,24 @@ class KernelPatch:
 
     def install(self):
         self._swap(True)
+        owner = getattr(self, "_programs", None)
+        if (not self._verification_finished and self.edited_symbol and owner is not None
+                and (self.edited_symbol in owner.private_jit or None in owner.private_jit)):
+            if self._private_binaries is None:
+                self._private_binaries = Counter()
+            self._record = self._record_private
+
+    def finish_verification(self):
+        # Undo can fail and reinstall the previously published patch. Its
+        # temporary ownership check must not reappear on normal requests.
+        self._verification_finished = True
+        vars(self).pop("_record", None)
 
     def restore(self):
-        self._swap(False)
+        try:
+            self._swap(False)
+        finally:
+            vars(self).pop("_record", None)
 
     @property
     def calls(self):
@@ -298,6 +378,8 @@ class KernelPatch:
         if self._worker_probe is not None:
             result["worker_probe_launches"] = dict(self._worker_probe[0])
             result["worker_probe_jit"] = dict(self._worker_probe[1])
+        if self._private_binaries is not None:
+            result["private_binaries"] = dict(self._private_binaries)
         return result
 
 

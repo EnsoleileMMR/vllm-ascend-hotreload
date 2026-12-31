@@ -5,7 +5,9 @@ from pathlib import Path
 import re
 import stat
 
-from ..live.graph_runtime import capture_keys, evidence_keys
+from ..live.activation import MAX_PROBE_ROWS, SAMPLING_PROBES, first_wave
+from ..live.family import MAX_DEFINITION_RECEIVERS
+from ..live.graph_runtime import capture_keys, capture_ok, evidence_keys
 from .ipc import decode, encode
 from .planner import Rejected, digest
 
@@ -164,7 +166,8 @@ def confirmed(reply, info):
             or not _hex(meta.get("snapshot")) or meta["snapshot"] != info.get("snapshot", meta["snapshot"])
             or not _hex(meta.get("receivers")) or not _hex(meta.get("model"))
             or type(meta.get("tp")) is not int or not 1 <= meta["tp"] <= 256
-            or type(reply.get("receiver_count")) is not int or not 1 <= reply["receiver_count"] <= 128):
+            or type(reply.get("receiver_count")) is not int
+            or not 1 <= reply["receiver_count"] <= MAX_DEFINITION_RECEIVERS):
         return False
     dp, width = meta.get("dp", 1), meta.get("width", meta["tp"])
     if (type(dp) is not int or type(width) is not int or dp < 1 or width < meta["tp"]
@@ -182,22 +185,132 @@ def _coverage(counts, shapes):
             and all(type(n) is int and n > 0 for n in counts.values()))
 
 
-def capture_ok(worker, targets, shapes, capture):
-    """Require per-entry on-stream hits and every planned descriptor."""
-    stats = worker["active"]["stats"]
-    by_site = stats["member_captures"]
-    recorded = worker["recordings"]
-    return bool(shapes and capture and capture <= set(targets) and len(by_site) == len(targets)
-                and len(stats["member_calls"]) == len(targets)
-                and all(type(n) is int and 0 <= n <= calls and (n >= len(shapes) if key in capture else n == 0)
-                        for n, key, calls in zip(by_site, targets, stats["member_calls"]))
-                and type(worker["capture_hits"]) is int and worker["capture_hits"] > 0
-                and type(stats["capture_calls"]) is int and _coverage(recorded, shapes)
-                and sum(recorded.values()) <= min(worker["capture_hits"], stats["capture_calls"])
-                and sum(by_site) == stats["capture_calls"])
+def _branch_checks(result, rows, *, undo=False, custom_logprobs=False, sampling_penalties=False,
+                   compare_only=False, original=None):
+    if not rows:
+        return not result.get("branches") and custom_logprobs is False and sampling_penalties is False
+    proof = result.get("branches") or {}
+    expected = {"custom_logprobs": custom_logprobs, "sampling_penalties": sampling_penalties}
+    if any(type(enabled) is not bool or proof.get(k, False) is not enabled
+           or (result.get("plan") or {}).get(k, False) is not enabled for k, enabled in expected.items()):
+        return False
+    limit = proof.get("limit", rows[-1])
+    if (not 1 <= len(rows) <= MAX_PROBE_ROWS or not all(type(n) is int and n > 0 for n in rows)
+            or list(rows) != sorted(set(rows)) or type(limit) is not int or not 0 < limit <= rows[-1]
+            or proof.get("rows") != sorted({min(n, limit) for n in rows})
+            or any(type(n) is not int for n in proof["rows"])):
+        return False
+    before = proof.get("before")
+    from ..live.branch_calls import consistent
+    after = proof.get("after")
+    if compare_only:
+        if undo:
+            if not original or before != original.get("unwrapped") or after != original.get("before"):
+                return False
+        elif proof.get("compare_only") is not True:
+            return False
+    elif before != after:
+        return False
+    return (_hex(before) and _hex(after) and (undo or after == proof.get("unwrapped")
+            and consistent(proof.get("execution", {}), "after", "unwrapped") is not False))
 
 
-def verified(engine, plan, action, prior=None):
+def _same_branch_checks(previous, restored):
+    # The observation phase names differ on undo. Only output digests and
+    # input policy belong to the rollback contract.
+    return all(previous.get(k) == restored.get(k) for k in ("before", "after", "rows", "limit", *SAMPLING_PROBES))
+
+
+def _verified_rows(engine, plan, action, prior=None):
+    """A retry may add inputs only, with the original revision restored on every rank."""
+    source = plan["source"]
+    active = prior.get("engine", prior) if action == "rollback" else engine
+    cold = source.get("validation") == "cold_target"
+    rows = [] if cold else list(plan["runtime"].get("probe_rows", ()))
+    retries = active.get("retries", [])
+    graph = active.get("graph_expansion")
+    reused = active.get("reused_inputs")
+    seed = active.get("first_wave")
+    undo = engine.get("restoration", {}) if action == "trial" else engine if action == "rollback" else {}
+    if (undo.get("retries") or undo.get("graph_expansion") or undo.get("reused_inputs")
+            or undo.get("first_wave") is not None or not isinstance(retries, list)
+            or len(retries) + int(graph is not None) > 2):
+        raise ValueError("invalid coverage attempts")
+    # Graph and input expansions share one sequence. Graph evidence is
+    # checked separately in verified_transition, including rank identity.
+    if graph is not None and (type(graph["attempt"]) is not int
+                              or not 1 <= graph["attempt"] <= len(retries) + 1):
+        raise ValueError("invalid graph expansion order")
+    if not retries and reused is None and seed is None:
+        return rows
+    if cold or source.get("owner", "worker") != "worker" or not active["workers"]:
+        raise ValueError("unexpected coverage expansion")
+    def expand(proposed):
+        if (not isinstance(proposed, list) or not 0 < len(proposed) <= MAX_PROBE_ROWS
+                or any(type(n) is not int or n <= 0 or n > 2048 and n not in rows for n in proposed)
+                or proposed != sorted(set(proposed)) or not set(rows) < set(proposed)):
+            raise ValueError("invalid expanded inputs")
+        return proposed
+
+    if seed is not None:
+        if rows or reused is not None:
+            raise ValueError("unexpected first-wave override")
+        rows = expand(first_wave(seed))
+    if reused is not None:
+        if not isinstance(reused["request_id"], str) or not reused["request_id"]:
+            raise ValueError("missing input source")
+        rows = expand(reused["probe_rows"])
+    original = {key: active["before"][key] for key in ("output", "logits")}
+    for index, retry in enumerate(retries, 1):
+        # A later graph expansion adds baseline requests, changing its digest.
+        baseline = original
+        if graph is not None:
+            if graph["attempt"] <= index:
+                index += 1
+            else:
+                baseline = graph["before"]
+        if (type(retry["attempt"]) is not int or retry["attempt"] != index or retry["outcome"] != "NOT_HIT"
+                or not isinstance(retry["missing"], list) or not retry["missing"]
+                or not all(isinstance(s, str) and s for s in retry["missing"])
+                or retry["before"] != baseline or retry["restored"] != baseline):
+            raise ValueError("invalid retry history")
+        aborted = retry["aborted"]["worker"]
+        if (len(aborted) != len(active["workers"])
+                or any(a["rank"] != w["rank"] or a["pid"] != w["pid"] or a["stage"] != "clean"
+                       or a["epoch"] + 1 != w["epoch"] or a["lineage"] != source.get("parent_lineage", [])
+                       for a, w in zip(aborted, active["workers"]))):
+            raise ValueError("unverified retry restoration")
+        rows = expand(retry["probe_rows"])
+    if active["plan"]["probe_rows"] != rows or undo and undo["plan"]["probe_rows"] != rows:
+        raise ValueError("retry inputs do not match final verification")
+    return rows
+
+
+def _checkpoint_ok(engine, action):
+    """Bind the saved baseline to the same workers, trial and graph generation."""
+    key = engine.get("trial_graphs")
+    workers = engine.get("workers", ())
+    if key is None:
+        return not any(w.get("graph", {}).get("retained_baseline") for w in workers)
+    if (action != "trial" or not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key)
+            or not workers or not engine["plan"].get("recapture")):
+        return False
+    restored = engine["restoration"]["workers"]
+    if len(restored) != len(workers):
+        return False
+    for a, b in zip(workers, restored):
+        old, new = a["graph"], b["graph"]
+        if (old.get("retained_baseline") != key or new.get("restored_baseline") != key
+                or old.get("restored_baseline") or new.get("retained_baseline")
+                or a["pid"] != b["pid"] or a["rank"] != b["rank"]
+                or old["kind"] != "full" or new["kind"] != "full"
+                or old["rebuilds"] != new["rebuilds"] or old["descriptors"] != new["descriptors"]
+                or old.get("pending_retirements") or new.get("pending_retirements")):
+            return False
+    return True
+
+
+def verified(engine, plan, action, prior=None, *, compare_only=False):
     """A success code alone cannot certify restored or uninstrumented execution."""
     from ..live.family import evidence_groups, local_targets, matches_owner, source_owner
     source, spec = plan["source"], plan["spec"]
@@ -216,8 +329,16 @@ def verified(engine, plan, action, prior=None):
         return capture_keys(graph, owners)
 
     def joint_ok(stats, graph, removed):
-        from .changes import _closure
+        from ..live.branch_calls import direct_branches, peer_kernels, peers_reached, unselected
+        from .changes import _closure, driver_helpers, verified_parameters
+        from ..live.graph_runtime import CAPTURE_DRIVER
         item = stats["joint"]
+        if item.get("restored_bindings", {}) != source.get(
+                "parent_restored_bindings" if removed else "restored_bindings", {}):
+            return False
+        from .owned_state import verified as scratch_verified
+        if not scratch_verified({} if removed else source.get("owned_state", {}), item.get("workspaces", [])):
+            return False
         roots = {d["module"] + "." + d["qualname"] for d in source["definitions"]}
         helpers = {d["symbol"] for d in source["changes"]
                    if d["kind"] == "python" and d["operation"] in ("add", "modify")} - roots
@@ -227,7 +348,18 @@ def verified(engine, plan, action, prior=None):
         launches = source["launches"]
         if parent:
             helpers, native, launches = set(parent["helpers"]), set(parent["native"]), parent["launches"]
-        if (item.get("native", {}) != {k: row["sha256"] for k, row in artifacts.items()}
+        pinned = (parent or source).get("helper_digests", {})
+        if item.get("helper_digests", {}) != pinned or not pinned.keys() <= helpers:
+            return False
+        skipped = unselected(item)
+        for name in skipped & artifacts.keys():
+            row = artifacts[name]
+            image = item.get("host_images", {}).get(name, {})
+            if (row.get("binding") != "pybind11" or "program" in row
+                    or image.get("host_sha256") != row["sha256"]
+                    or any(image.get(k) != row[k] for k in ("module", "entry"))):
+                return False
+        if (item.get("native", {}) != {k: row["sha256"] for k, row in artifacts.items() if k not in skipped}
                 or native != artifacts.keys()
                 or not parent and bool(artifacts) != ("L3" in plan["runtime"]["levels"])):
             return False
@@ -252,33 +384,94 @@ def verified(engine, plan, action, prior=None):
             return False
         calls = item["launches"]
         parameters = source["parent_parameters"] if removed else source.get("parameters", {})
+        if item.get("branch_reads"):
+            eligible = parent.get("branch_sites", ()) if parent else direct_branches(
+                source, eager=bool(source.get("jit_observers")) and not plan["runtime"].get("recapture"))
+            peers = parent.get("branch_peers", {}) if parent else peer_kernels(source)
+            if not item["branch_reads"].keys() <= set(eligible) or not peers_reached(peers, calls, skipped):
+                return False
+        if skipped and (owner != "worker" or source.get("validation") == "cold_target"
+                        or "recompile_aot" in plan["runtime"].get("actions", ()) and not removed):
+            return False
         if (set(item["helpers"]) != helpers or set(calls) != set(launches)
-                or item.get("parameters", {}) != parameters or item.get("parameter_misses", 0)
-                or any(type(n) is not int or n <= 0 for n in (*calls.values(), *item["helpers"].values()))
+                or not verified_parameters(parameters, item.get("parameters", {})) or item.get("parameter_misses", 0)
+                or any(type(n) is not int or n <= 0 for name, n in calls.items() if name not in skipped)
+                or any(type(n) is not int or n <= 0 for name, n in item["helpers"].items() if name not in skipped)
                 or item["probes"] != 0 or item["retired_calls"] != 0 or item["unidentified"] != 0
                 or sum(item["binaries"].values()) != sum(calls.values())):
             return False
         captured = set(plan["runtime"].get("capture_targets", []))
         graph_roots = {d["module"] + "." + d["qualname"] for d in source["definitions"]
                        if captured.intersection(d["receivers"])}
+        drivers = {d["module"] + "." + d["qualname"] for d in source["definitions"]
+                   if CAPTURE_DRIVER in captured and CAPTURE_DRIVER in d["receivers"]}
+        controls = (set(parent.get("driver_helpers", ())) if parent else
+                    driver_helpers(source["dependencies"], graph_roots, drivers, pinned))
+        observed = item.get("driver_helpers", {})
+        if (observed.keys() != controls or controls and stats.get("driver_calls") != 1
+                or any(type(n) is not int or not 0 < n <= item["helpers"][name] or item["captures"][name] != 0
+                       for name, n in observed.items())):
+            return False
         expected = (set(parent.get("in_graph", ())) if parent else
-                    _closure(source["dependencies"], graph_roots) & (helpers | calls.keys()))
+                    _closure(source["dependencies"], graph_roots) & (helpers | calls.keys()) - controls)
+        if not removed and "recompile_aot" in plan["runtime"].get("actions", ()):
+            if (set(pinned) != helpers or helpers - expected or native or sites or controls
+                    or stats["aot"].get("helpers", {}) != item["helpers"]):
+                return False
+            expected -= helpers
         if parent:
             captured = set(source.get("parent_capture_targets", ()))
         expected.update(path + "@executor" for path in sites if path in captured)
-        recordings = item["recordings"]
-        return (set(item["in_graph"]) == expected and (not expected or
-                (bool(graph["shapes"]) and set(recordings) == recording_keys(graph, removed)
-                 and all(set(row) == expected and all(type(n) is int and n > 0 for n in row.values())
-                         for row in recordings.values()))))
+        if set(item["in_graph"]) != expected:
+            return False
+        if item.get("boundary_kernels"):
+            from ..live.paths import boundary_kernels
+            allowed = parent.get("boundary_kernels", []) if parent else boundary_kernels(source)
+            if allowed != item["boundary_kernels"]:
+                return False
+        if expected:
+            from ..live.paths import recording_scope
+            recording_scope(item, recording_keys(graph, removed), graph["rebuilds"], skipped=skipped)
+        return True
 
     def workers(result, removed=False):
+        from ..live.branch_calls import skipped_on_all
+        from ..live.device_probe import verified as device_verified
+        publication = prior.get("engine", prior) if action == "rollback" else engine
+        scope = publication.get("operator_only", ())
+        if owner == "worker" and (parents if removed else source.get("strategy") == "joint_update"):
+            skipped = skipped_on_all(result["workers"])
+            if not removed and result.get("unexercised", []) != skipped:
+                return False
+        elif result.get("unexercised"):
+            return False
+        if scope and (owner != "worker" or plan["runtime"].get("recapture")
+                      or source.get("validation") == "cold_target"):
+            return False
+        for rank, w in enumerate(result["workers"]):
+            if removed and source.get("owned_state"):
+                from .owned_state import retired
+                held = publication["workers"][rank]
+                if (held["pid"] != w["pid"] or not retired(source["owned_state"],
+                        held["active"]["stats"]["joint"]["workspaces"], w.get("retired_workspace"))):
+                    return False
+            if removed and scope:
+                checks = publication["workers"][rank]["active"]["stats"]["device_checks"]
+                if (w["pid"] != publication["workers"][rank]["pid"] or sorted(checks) != list(scope)
+                        or w.get("device_restored") != {k: r["before"] for k, r in checks.items()}):
+                    return False
+            elif not removed and not device_verified((w.get("active") or {}).get("stats", {}),
+                                                      w.get("receivers", []), scope, sealed=True):
+                return False
         if owner == "engine":
             if (plan["runtime"].get("owner") != "engine" or len(result["workers"]) != worker_count
                     or any(w["rank"] != i or w["ok"] is not True or w["stage"] != "clean"
                            or w["lineage"] or w["active"] is not None for i, w in enumerate(result["workers"]))):
                 return False
         if plan["runtime"].get("recapture"):
+            from ..live.graph_runtime import verified_transition
+            if not verified_transition(result, plan["runtime"], publication if removed else None):
+                return False
             targets = local_targets(spec["targets"], False)
             capture = set(plan["runtime"].get("capture_targets", targets))
             if removed:
@@ -286,6 +479,10 @@ def verified(engine, plan, action, prior=None):
                                                for key in group), False)
                 capture = set(source.get("parent_capture_targets", ()))
             probes = result["after"] if removed else result["unwrapped"]
+            if not removed and "recompile_aot" in plan["runtime"].get("actions", ()):
+                from ..live.aot_shapes import consistent
+                if not consistent(result["workers"], (result.get("branches") or {}).get("rows", ())):
+                    return False
             for i, row in enumerate(result["workers"]):
                 graph = row["graph"]
                 shapes = evidence_keys(graph)
@@ -293,7 +490,8 @@ def verified(engine, plan, action, prior=None):
                         or not _coverage(graph["replays"], shapes) or graph["replays"] != probes["replay"][i]
                         or not _coverage(result["after"]["replay"][i], shapes)
                         or (not removed or capture) and not capture_ok(
-                            row, targets, recording_keys(graph, removed), capture)):
+                            row, targets, recording_keys(graph, removed), capture,
+                            aot=not removed and "recompile_aot" in plan["runtime"].get("actions", ()))):
                     return False
         return (result["validation"]["snapshot"] == source["snapshot"] and
                 all(group_ok(result[role], role == "engines", count, size, removed)
@@ -323,6 +521,38 @@ def verified(engine, plan, action, prior=None):
                 continue
             stats = active["stats"]
             hits = stats["member_calls"]
+            inactive = stats.get("member_recordings", {}).get("inactive", {})
+            isolated = stats.get("member_recordings", {}).get("capture_only")
+            if isolated and not removed:
+                from ..live.branch_calls import direct_branches
+                branches = direct_branches(source)
+                declarations = {d["module"] + "." + d["qualname"] for d in source["definitions"]
+                                if list(d["receivers"]) == [isolated]}
+                symbols = stats["joint"]["in_graph"]
+                if (core or len(declarations) != 1 or not symbols
+                        or any(k not in branches or branches[k][0] not in declarations for k in symbols)):
+                    return False
+            watched = source.get("parent_jit_observers" if removed else "jit_observers", {})
+            if watched or stats.get("jit_observers"):
+                from ..live.jit_scope import verified_observers
+                from ..live.branch_calls import dormant_entry
+                if (core or inactive or watched != stats.get("jit_observers")
+                        or not verified_observers(stats, watched)
+                        or len(hits) != len(watched) or not (any(hits) or dormant_entry(stats))):
+                    return False
+            if inactive:
+                # Reconcile the live probe group with the signed source
+                # partition. A hit in another function cannot justify a skip.
+                groups_by_def = (source["parent_receivers"] if removed else
+                                 [d["receivers"] for d in source["definitions"]])
+                if (core or not plan["runtime"].get("recapture") or not isinstance(inactive, dict)
+                        or any(not any(site in g and peer in g for g in groups_by_def)
+                               for site, peer in inactive.items())):
+                    return False
+                ordered = local_targets(sorted(s for group in groups_by_def for s in group), False)
+                if len(ordered) != len(hits) or any(not value and key not in inactive
+                                                    for key, value in zip(ordered, hits)):
+                    return False
             strategy = "swap_definition" if core else source.get("parent_strategy" if removed else "strategy",
                                                                  "swap_definition")
             expected_site = source["parent_site"] if removed else spec["site"]
@@ -343,7 +573,8 @@ def verified(engine, plan, action, prior=None):
                     or stats["sealed"] is not True or stats["installed"] is not True
                     or stats["current"] is not True or stats["errors"] != 0
                     or stats["definitions"] != definitions or len(hits) != targets
-                    or not all(type(v) is int and v > 0 for v in hits) or stats["calls"] != sum(hits)):
+                    or not all(type(v) is int and (v > 0 or v == 0 and (inactive or watched)) for v in hits)
+                    or stats["calls"] != sum(hits)):
                 return False
         return True
 
@@ -354,12 +585,29 @@ def verified(engine, plan, action, prior=None):
                 and workers(result, removed=True))
 
     try:
+        if not _checkpoint_ok(engine, action):
+            return False
+        if "native_build" in source:
+            from .native_build import verified_build
+            if not verified_build(source):
+                return False
         if owner != source_owner(spec) or plan["runtime"].get("owner", "worker") != owner:
             return False
         groups = evidence_groups(plan)
         worker_count = (groups["workers"][0] if "workers" in groups else
                         sum(label.startswith("worker:") for label in plan["verify"]))
+        rows = _verified_rows(engine, plan, action, prior)
+        # Independent cold references have their own fixed workload. They do
+        # not authorize a proof for additional, unmeasured input branches.
+        probes = ({} if source.get("validation") == "cold_target" else
+                  {key: plan["runtime"].get(key, False) for key in SAMPLING_PROBES})
+        if engine.get("compare_only", False) is not compare_only or compare_only and action != "trial":
+            return False
+        if not _branch_checks(engine, rows, undo=action == "rollback", compare_only=compare_only, **probes):
+            return False
         if action == "rollback":
+            if rows and not _same_branch_checks(prior.get("engine", prior)["branches"], engine["branches"]):
+                return False
             return restored(engine, sample(prior.get("engine", prior)["before"]))
         baseline, candidate = sample(engine["before"]), sample(engine["after"])
         check = engine["validation"]
@@ -371,12 +619,17 @@ def verified(engine, plan, action, prior=None):
             meta = check["reference"]
             if (check["matches_target"] is not True or digest(meta) != check["pin"]
                     or meta["snapshot"] != source["snapshot"] or meta["receivers"] != digest(spec["targets"])
+                    or engine.get("graph_transition") and not matches_graph_target(meta, engine["workers"])
                     or candidate != meta["canary"]):
                 return False
         elif check["matches_target"] is not None or candidate != baseline:
             return False
         if action == "trial":
             restore = engine["restoration"]
+            if (not _branch_checks(restore, rows, undo=True, compare_only=compare_only,
+                                   original=engine.get("branches"), **probes) or rows and not compare_only and
+                    not _same_branch_checks(engine["branches"], restore["branches"])):
+                return False
             return sample(restore["before"]) == candidate and restored(restore, baseline)
         return action == "apply"
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError, RecursionError):
@@ -404,6 +657,27 @@ def context(c, workers, snapshot, targets):
     }
 
 
+def matches_graph_target(meta, workers):
+    """Every rebuilt graph must match the separately booted target, including its padding."""
+    return bool(workers and meta.get("graph") == "full" and meta.get("descriptors") and all(
+        w["graph"].get("kind") == "full" and w["graph"].get("shapes") == meta["shapes"]
+        and w["graph"].get("descriptors") == meta["descriptors"] for w in workers))
+
+
+def _driver_extension(actual, meta, targets):
+    from ..live.graph_runtime import CAPTURE_DRIVER
+    if (CAPTURE_DRIVER not in targets or actual.get("receivers") != digest(targets)
+            or meta.get("receivers") != actual["receivers"]
+            or actual.get("graph") != "full" or meta.get("graph") != "full"
+            or not actual.get("descriptors") or type(meta.get("descriptors")) is not dict
+            or type(meta.get("shapes")) is not list or not all(type(n) is int and n > 0 for n in meta["shapes"])):
+        return False
+    # Only a strict superset admits the exact same canonical workload as
+    # the independent reference. Existing descriptors must not be redefined.
+    return (set(actual["shapes"]) < set(meta["shapes"])
+            and all(meta["descriptors"].get(k) == row for k, row in actual["descriptors"].items()))
+
+
 def expected(c, workers, spec):
     from ..live.transaction import _require
     parts = spec["site"].split(".")
@@ -420,11 +694,15 @@ def expected(c, workers, spec):
         return None
     meta = data["evidence"]
     actual = context(c, workers, parts[1], spec["targets"])
+    extension = _driver_extension(actual, meta, spec["targets"])
+    if extension:
+        # Recheck the deferred fields on *every* rank before running a canary.
+        actual.update(shapes=meta["shapes"], descriptors=meta["descriptors"])
     _require(not c.history and not getattr(c, "pair_probe", None)
              and len(parts) == 4 and parts[3] == data["pin"]
              and digest(meta) == data["pin"] and meta == {**actual, "canary": meta["canary"]},
              "cold source, runtime or receivers differ")
-    return {"pin": data["pin"], "evidence": meta}
+    return {"pin": data["pin"], "evidence": meta, **({"graph_extension": True} if extension else {})}
 
 
 def boot_targets(runner, worker=None, *, compiled=False, graphs=False):
@@ -437,6 +715,7 @@ def boot_targets(runner, worker=None, *, compiled=False, graphs=False):
     data = decode(os.environ[_BOOT].encode())
     if data.get("artifacts"):
         from .boot import inspect_worker
+        from ..live.cold_program import check
         from ..live.extensions import entry_point
         import sys
         status = inspect_worker()
@@ -445,7 +724,9 @@ def boot_targets(runner, worker=None, *, compiled=False, graphs=False):
             name = row["module"]
             if (status["snapshot"] != data["snapshot"] or status["modules"].get(name) != "loaded"
                     or status["modules"].get(owner) != "loaded"
-                    or vars(sys.modules[owner]).get(alias) is not entry_point(sys.modules[name], row, symbol)):
+                    or vars(sys.modules[owner]).get(alias) is not (
+                        check(sys.modules[name], row) if "program" in row
+                        else entry_point(sys.modules[name], row, symbol))):
                 raise ValueError("cold extension differs from the pinned snapshot: " + symbol)
     targets = set()
     checked = set()

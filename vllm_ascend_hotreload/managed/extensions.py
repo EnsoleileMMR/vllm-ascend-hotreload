@@ -4,6 +4,7 @@ import json
 import re
 from hashlib import sha256
 
+from ..live import bundle
 from .planner import Rejected
 
 _LIMIT = 16384
@@ -29,20 +30,31 @@ def parse(data):
         if len(data) > _LIMIT:
             raise ValueError("oversized manifest")
         row = json.loads(data, object_pairs_hook=_object)
-        fields = {"module", "entry", "entries", "kind", "abi", "tile", "sha256", "inputs"}
+        fields = {"module", "entry", "entries", "kind", "abi", "tile", "sha256", "inputs", "program", "binding"}
         if (type(row) is not dict or row.keys() - fields
                 or not all(_name(row.get(k)) for k in ("module", "kind"))
-                or not re.fullmatch("rsi_[A-Za-z0-9_]+", row["module"]) or not _sha(row.get("sha256"))
+                or not _sha(row.get("sha256"))
                 or type(row.get("abi")) is not int or row["abi"] != 1
                 or "tile" in row and (type(row["tile"]) is not int or row["tile"] <= 0)
                 or type(row.get("inputs", {})) is not dict
                 or not all(_sha(value) for value in row.get("inputs", {}).values())):
             raise ValueError("invalid extension fields")
+        if row.get("binding") == "ascend-split":
+            if "program" not in row:
+                raise ValueError("missing split program")
+        elif "binding" in row:
+            if (row["binding"] != "pybind11" or row["kind"] != "pybind11"
+                    or {"tile", "program", "entry"} & row.keys()):
+                raise ValueError("invalid standalone pybind11 extension")
+        elif not re.fullmatch("rsi_[A-Za-z0-9_]+", row["module"]):
+            raise ValueError("invalid extension module name")
         entries = row.get("entries", [row.get("entry")])
         if (("entries" in row) == ("entry" in row) or type(entries) is not list
                 or not 1 <= len(entries) <= 128 or not all(map(_name, entries))
                 or len(set(entries)) != len(entries)):
             raise ValueError("invalid extension entry list")
+        if "program" in row:
+            bundle.validate(row)
         return row
     except (RecursionError, ValueError) as exc:
         raise Rejected("INVALID_NATIVE_ARTIFACT", "expected one reviewed v1 extension manifest") from exc
@@ -94,7 +106,7 @@ def bind(snapshot, modules, imports, reached):
             bound[symbol] = {**image, "entry": entry}
     unused = images.keys() - {row["module"] for row in bound.values()}
     if unused:
-        raise Rejected("UNREACHED_ARTIFACT", sorted(unused)[0])
+        raise Rejected("UNREACHED_ARTIFACT", min(unused))
     return dict(sorted(bound.items()))
 
 
@@ -108,25 +120,43 @@ def _receipt(row):
     return {k: v for k, v in row.items() if k != "entry"}
 
 
-def checked_image(workspace, row):
+def suffix(row):
+    return ".hrp" if "program" in row else ".so"
+
+
+def check_payload(payload, row):
+    from ..live import approved
+    if "program" in row:
+        bundle.unpack(payload, row)
+    else:
+        approved._check_entry("native", payload)
+
+
+def checked_image(workspace, row, *, build_root=None):
     """Authenticate against the operator's private build receipt, never data in Git alone."""
     from ..live import approved
-    if workspace.native_root is None:
+    if isinstance(build_root, dict):
+        build_root = build_root.get(row["module"])
+        if build_root is None:
+            raise Rejected("ARTIFACT_MISMATCH", "no build for native module " + row["module"])
+    if workspace.native_root is None and build_root is None:
         raise Rejected("NATIVE_NOT_ENROLLED", "enroll a reviewed build directory with --native-dir")
+    if "binding" in row and build_root is None:
+        raise Rejected("NATIVE_PACKAGE_REQUIRED", "generated native imports require a verified source build")
     try:
-        root = approved._private(workspace.native_root)
+        root = approved._private(build_root if build_root is not None else workspace.native_root)
         key = row["sha256"]
         receipt = parse(approved._read(root / (key + ".json"), _LIMIT, secret=True))
-        payload = approved._read(root / (key + ".so"), approved._LIMIT["native"], secret=True)
+        payload = approved._read(root / (key + suffix(receipt)), approved._LIMIT["native"], secret=True)
         if receipt != _receipt(row) or sha256(payload).hexdigest() != key:
             raise Rejected("ARTIFACT_MISMATCH", "native build or its ABI changed")
-        approved._check_entry("native", payload)
+        check_payload(payload, receipt)
         return payload
     except (OSError, ValueError) as exc:
-        raise Rejected("INVALID_NATIVE_ARTIFACT", "need private digest-named .so and .json files") from exc
+        raise Rejected("INVALID_NATIVE_ARTIFACT", "need private digest-named .so or .hrp and .json files") from exc
 
 
-def publish(workspace, artifacts):
+def publish(workspace, artifacts, *, build_root=None):
     from ..live import approved
     images, size = {}, 0
     for symbol, row in artifacts.items():
@@ -134,7 +164,7 @@ def publish(workspace, artifacts):
             raise Rejected("INVALID_NATIVE_ARTIFACT", "native binding path too long")
         digest = row["sha256"]
         if digest not in images:
-            images[digest] = _receipt(row), checked_image(workspace, row)
+            images[digest] = _receipt(row), checked_image(workspace, row, build_root=build_root)
         receipt, payload = images[digest]
         if receipt != _receipt(row):
             raise Rejected("ARTIFACT_MISMATCH", "conflicting declarations for the same native build")
@@ -145,4 +175,4 @@ def publish(workspace, artifacts):
     for symbol, row in artifacts.items():
         _, payload = images[row["sha256"]]
         approved._publish_payload(workspace.store, workspace._signer, workspace.profile, "native",
-                                  "extensions." + symbol, payload, "extension-v1")
+                                  "extensions." + symbol, payload, bundle.image_abi(row))

@@ -60,9 +60,9 @@ def _performance(engine, plan=None):
         if "replica_output_digests" in phases[0]:
             workload = (plan or {}).get("workload")
             dp = plan["topology"].get("dp", 1) if workload else phases[0]["concurrency"]
-            if not confirmed_group(report, repeats, dp, workload):
+            if not confirmed_group(report, repeats, dp, workload, operator_only=engine.get("operator_only")):
                 return None
-        if evaluate(*phases) == report:
+        if evaluate(*phases, operator_only=engine.get("operator_only")) == report:
             return report["verdict"]
     except (KeyError, TypeError, ValueError, OverflowError):
         pass

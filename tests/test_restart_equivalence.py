@@ -71,7 +71,8 @@ class DependencyChecks(unittest.TestCase):
     def test_constructor_state_and_body_never_split(self):
         with self.assertRaises(restart.NeedsRebuild) as exc:
             restart.analyze(snapshot(BASE, NEXT.replace("factor = 2", "factor = 3")))
-        self.assertEqual(exc.exception.report["strategy"], "fresh_process")
+        self.assertEqual(exc.exception.report["strategy"], "unresolved")
+        self.assertNotIn("next_action", exc.exception.report)
         self.assertEqual(exc.exception.report["blockers"][0]["symbols"], ["Layer.__init__"])
 
     def test_inherited_startup_and_alias_execution_must_see_the_new_revision(self):

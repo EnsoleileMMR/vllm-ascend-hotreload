@@ -5,7 +5,7 @@ from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from vllm_ascend_hotreload.live.bindings import references, _MISSING
+from vllm_ascend_hotreload.live.bindings import Slots, references, _MISSING
 
 
 class Bindings(unittest.TestCase):
@@ -58,6 +58,37 @@ cached = old.run
             self.assertIs(m.alias, root.shared)
         self.assertIs(m.cached, cached)
         self.assertIs(m.alias, original)
+
+    def test_launcher_globals_and_module_share_one_write_and_undo(self):
+        # A dispatch closure can retain the defining namespace itself.
+        m = self.mod
+        m.dispatch = m.make(vars(m))
+        independent = dict(vars(m))
+        root = NS(namespace=vars(m), copy=independent)
+        plan = references(self.replacements, (root,))
+        self.assertIn((id(m), "old"), plan.entries)
+        self.assertNotIn((id(vars(m)), "old"), plan.entries)
+        for active, expected in ((True, self.after), (False, self.before)):
+            plan.write(active)
+            self.assertIs(m.dispatch()["old"], expected)
+            self.assertIs(independent["old"], expected)
+
+    def test_preplanned_module_entry_is_not_rediscovered_through_its_dict(self):
+        m = self.mod
+        m.launcher_globals = vars(m)
+        for owner in (m, vars(m)):
+            slots = Slots()
+            slots.add(owner, "old", self.after)
+            extra = references(self.replacements, (vars(m),), skip=slots.entries)
+            self.assertFalse({(id(m), "old"), (id(vars(m)), "old")} & extra.entries.keys())
+            slots.entries.update(extra.entries)
+            slots.write(True)
+            reverse = {id(self.after): (self.after, self.before, "kernel")}
+            late = references(reverse, skip=slots.entries, rollback=True)
+            self.assertNotIn((id(vars(m)), "old"), late.entries)
+            self.assertNotIn((id(m), "old"), late.entries)
+            slots.write(False)
+            self.assertIs(m.old, self.before)
 
     def test_dispatch_override_keeps_original_public_argument_order(self):
         module = sys.modules["vllm.triton_utils.dispatcher"] = ModuleType("vllm.triton_utils.dispatcher")

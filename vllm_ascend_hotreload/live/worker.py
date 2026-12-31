@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import time
 
+from .activation import MAX_PROBE_ROWS, capture_requests, first_wave, hints
 from .graph import Graphs
 from .family import FamilyBinding, validate_family
 from .definitions import Definitions
@@ -57,6 +58,10 @@ class Participant:
     role = "worker"
 
     def __init__(self, worker):
+        from uuid import uuid4
+        # A UniProc executor and its driver can share an interpreter. A PID
+        # alone cannot distinguish that from two remote PID namespaces.
+        self.inventory_owner = uuid4().hex
         self.worker = worker
         self.runner = r = worker.model_runner
         config = r.vllm_config
@@ -70,6 +75,8 @@ class Participant:
             raise ValueError("invalid resource limit")
 
     def _init_code(self):
+        from .programs import Registry
+        self.programs = Registry() if self.role == "worker" else None
         self.epoch = 0
         self.active = self.active_plan = None
         self.layers = []
@@ -111,7 +118,20 @@ class Participant:
         from .extensions import residency
         history = [self.before, *(layer[0] for layer in self.layers)]
         memory = {**_memory(), **residency(self.active, rollback=history, staged=self.pending)}
-        return dict(**self._code_status(), compiled=self.compiled, graph_limit=self.graph_limit,
+        programs = self.programs.report(self.active, history, self.pending)
+        code = self._code_status()
+        if programs["omitted_bindings"] and code["active"]:
+            from .programs import active_bindings, verify_bindings
+            stats = code["active"]["stats"]
+            joint = stats.get("joint") or {"binaries": stats.get("private_binaries", {})}
+            try:
+                programs["evidence"] = verify_bindings(active_bindings(self.active), joint)
+            except ValueError as exc:
+                # An early snapshot may precede the first launch. The controller
+                # decides at the verification boundary when evidence is required.
+                programs["evidence"] = {"error": str(exc)}
+        return dict(**code, compiled=self.compiled, graph_limit=self.graph_limit,
+                    programs=programs,
                     standby_jit=len(self._jit_standby),
                     rss_limit_kb=self.rss_limit_kb,
                     capture_hits=self.capture_hits, recordings=self.recordings, graph=self.graphs.snapshot(),
@@ -150,6 +170,8 @@ class Participant:
         signed = packages.signed(variant)
         targets = ()
         dispatched = False
+        driver = False
+        recompile = False
         if "targets" in spec:
             validate_family(spec)
             if not self.managed or (self.graphs.breakable and not site.startswith("definitions.")):
@@ -157,12 +179,21 @@ class Participant:
             targets = tuple(spec["targets"])
             if site.startswith("definitions."):
                 from .discovery import resolve_signed
-                bundle = {}
-                live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets, bundle=bundle)
+                bundle, thresholds = {}, set()
+                live = resolve_signed(packages.approved.resolve(kind, site, variant), self, targets,
+                                      bundle=bundle, thresholds=thresholds)
                 if resolved is not None:
                     resolved.update(live)
                 scopes = [entry.in_model for entry in live.values()]
-                dispatched = any(scopes) and all(t.dispatch for t in live.values() if t.in_model)
+                from .graph_runtime import CAPTURE_DRIVER, capture_only
+                driver = bool(self.graphs.plan) and capture_only(live, self.runner)
+                model_sites = [t for key, t in live.items() if t.in_model and not (driver and key == CAPTURE_DRIVER)]
+                dispatched = bool(model_sites) and all(t.dispatch for t in model_sites)
+                if (self.compiled and model_sites and not driver and not dispatched and self.graphs.plan
+                        and not any(bundle.get(k) for k in ("artifacts", "executors", "private_methods", "owned_state"))
+                        and self.active is None and set(live) == set(targets)):
+                    from .aot import root_for
+                    recompile = root_for(self.runner, live) is not None
             else:
                 live = discover(self.runner)
                 scopes = [self._owner(key, live).in_model for key in targets]
@@ -177,7 +208,7 @@ class Participant:
             owners = active_variants()
             if site not in owners or (not signed and variant not in owners[site]):
                 raise ValueError("unregistered kernel")
-            in_model = model_kernel(site)
+            in_model = model_kernel(site, runner=self.runner if self.graphs.plan else None)
         else:
             if site not in self.sites:
                 raise ValueError("unknown, ambiguous or unsupported call target")
@@ -188,15 +219,21 @@ class Participant:
                 python_binding(self.sites[site], site, variant, testing=self.testing)
         if signed and not site.startswith("definitions."):
             grant = packages.approved.resolve(kind, site, variant)
-            if kind == "native" and (grant.abi == "extension-v1" or
+            if kind == "native" and (grant.abi in ("extension-v1", "program-v1", "pybind11-v1") or
                                      (grant.abi in hc_native.KINDS) != (site == hc_native.SITE)):
                 raise ValueError("wrong approved native ABI for site")
         if in_model:
             self.graphs.inventory.require_known_scope()
+            if self.graphs.inventory.pieces and not recompile and (not driver or dispatched):
+                raise ValueError("ACL pieces need a verified Python capture driver")
         result = classify(kind, site, variant, in_model=in_model, graphs=self.graphs.plan,
-                          compiled=self.compiled, dispatched=dispatched)
+                          compiled=self.compiled and not (driver or recompile), dispatched=dispatched)
+        if recompile:
+            actions = list(result.actions)
+            actions.insert(actions.index("recapture_plan"), "recompile_aot")
+            result = replace(result, actions=tuple(actions))
         if targets:
-            result = (result.definitions(targets, live, bundle) if site.startswith("definitions.")
+            result = (result.definitions(targets, live, bundle, thresholds=thresholds) if site.startswith("definitions.")
                       else replace(result, targets=targets))
             if result.capture_targets:
                 owners = self.graphs.inventory.capture_owners(live[key].owner for key in result.capture_targets)
@@ -217,6 +254,8 @@ class Participant:
                 raise ValueError("per-worker publication budget reached")
         if result.recapture:
             import torch
+            from .graph import queue_mode
+            queue_mode(torch.npu)
             if self.managed and getattr(self.runner.vllm_config, "parallel_config", None) is not None:
                 self.graphs.rendezvous()
             if not callable(getattr(torch.npu, "is_current_stream_capturing", None)):
@@ -228,10 +267,6 @@ class Participant:
             reserved += int(bool(self.active_plan and self.active_plan.recapture))
             if self.graphs.rebuilds + reserved + 2 > self.graph_limit:
                 raise ValueError("no remaining graph budget for a trial and its restoration")
-        if result.recapture and self.graphs.plan and os.getenv("TASK_QUEUE_ENABLE") != "0":
-            raise ValueError("live graph rebuild requires TASK_QUEUE_ENABLE=0")
-        if self.rss_limit_kb and _memory()["rss_kb"] >= self.rss_limit_kb:
-            raise ValueError("Worker RSS too high for a new trial")
         return result
 
     def _candidate(self, plan, resolved=None):
@@ -242,6 +277,15 @@ class Participant:
                                           roots=(self.worker, self.runner) if self.role == "worker" else ())
             if isinstance(self.active, Definitions) and not patch.covers(self.active):
                 raise ValueError("wrong predecessor code")
+            if "recompile_aot" in plan.actions:
+                from .aot import Revision, root_for
+                root = root_for(self.runner, resolved)
+                if (root is None or not isinstance(patch, Definitions) or self.active is not None
+                        or self.graphs.inventory.active() != {"target"}
+                        or any(r["kind"] != "full" and "acl_piece" not in r["fields"]
+                               for r in self.graphs.inventory.rows.values())):
+                    raise ValueError("AOT rebuild needs a single, verifiable compiled model")
+                patch.aot = Revision(root, patch)
             return patch
         if plan.kind == "native" and plan.site == hc_native.SITE and not packages.signed(plan.variant):
             return hc_native.prepare(plan.site, plan.variant)
@@ -255,12 +299,13 @@ class Participant:
             return native_binding(target, plan.site, plan.variant)
         return python_binding(target, plan.site, plan.variant, testing=self.testing)
 
-    def _start_probe(self):
+    def _start_probe(self, rows=()):
         """Temporary logits observation, entirely outside graph capture."""
         import torch
         if self.observer:
             raise RuntimeError("probe already active")
         self.scores = []
+        self.branch_calls = {}
 
         def record(logits):
             if logits is None:
@@ -277,6 +322,9 @@ class Participant:
                                 "logits", "probe", record)
         from contextlib import ExitStack
         with ExitStack() as probes:
+            if rows:
+                from .branch_calls import observe_branches
+                probes.enter_context(observe_branches(self.pending or self.before, rows, self.branch_calls))
             if self.service_probe is None:
                 probes.enter_context(self.graphs.replay_probe())
             else:
@@ -288,6 +336,10 @@ class Participant:
 
     def _recapture(self):
         candidate = self.active
+        if getattr(candidate, "aot", None):
+            self.recordings = candidate.aot.capture(self.graphs, self.plan.probe_rows)
+            self.capture_hits = sum(self.recordings.values())
+            return
         hits = candidate.calls if candidate else 0
         with self.graphs.recordings(candidate) as counts:
             self.graphs.recapture()
@@ -295,14 +347,36 @@ class Participant:
         self.capture_hits = candidate.calls - hits if candidate else 0
         if candidate is not None:
             shapes = self.graphs.recording_labels(candidate)
-            if (not counts or set(counts) != shapes or any(v <= 0 for v in counts.values())
+            driver_only = getattr(candidate, "driver_calls", 0) == 1 and not candidate.capture_members
+            covered = driver_only or all(v > 0 for v in counts.values())
+            if not covered and getattr(candidate, "member_recordings", None):
+                from .graph_runtime import capture_ok
+                # A conditional branch can skip every edited method in one
+                # bucket. Check the proof again on recovery as well as install.
+                row = {"active": {"stats": candidate.stats()}, "graph": self.graphs.snapshot(),
+                       "recordings": counts, "capture_hits": self.capture_hits}
+                covered = capture_ok(row, [m.site for m in candidate.members], shapes,
+                                     {m.site for m in candidate.members if m.target.in_model})
+            if (not counts or set(counts) != shapes or not covered
                     or sum(counts.values()) > self.capture_hits):
                 raise ValueError("missing on-stream recording evidence after rebuild")
 
     def _restore_graph(self):
         """Rebuild from the actual sealed parent. Never reuse its old capture receipt."""
+        if self.active is None and getattr(self.graphs, "checkpoint", None):
+            self.graphs.restore_trial()
+            self.capture_hits, self.recordings = 0, None
+            return
+        if (self.active is None and getattr(self, "plan", None) and "recompile_aot" in self.plan.actions
+                and self.graphs.inventory.pieces):
+            self.capture_hits, self.recordings = 0, None
+            self.graphs.recapture(switch_pieces=True)
+            return
         if isinstance(self.active, Definitions):
-            if not self.active.capture_members:
+            if self.active.aot:
+                self._recapture()
+                return
+            if not self.active.capture_members and not self.active.capture_driver:
                 self.capture_hits, self.recordings = 0, None
                 self.graphs.recapture()
                 return
@@ -312,7 +386,7 @@ class Participant:
             self._recapture()
 
     def run(self, action, data):
-        if action in ("rebuild", "abort"):
+        if action in ("rebuild", "abort", "exercise"):
             return self._run(action, data)
         from ..live_scheduler import _inspection
         with _inspection():
@@ -331,16 +405,29 @@ class Participant:
                 from .dependencies import index
                 aliases = {}
                 matches = index.consumers(data["identity"]["symbols"], aliases_out=aliases)
-                return {"matches": matches, "jit_aliases": aliases}
+                result = {"matches": matches, "jit_aliases": aliases}
+                if data["identity"].get("include_tables"):
+                    result["jit_tables"] = index.table_consumers(data["identity"]["symbols"] + matches)
+                return result
             if data["identity"].get("kind") == "triton":
                 from ..managed.triton_edit import find_kernels
                 return {"matches": find_kernels(data["identity"], data["checkout"])}
             from ..managed.source import lookup_targets
             identity = data["identity"]
             if self.managed and "file_hash" in identity:
-                from .discovery import discover_definition
-                return discover_definition(self.runner, identity, data["checkout"], worker=self.worker,
-                                           compiled=self.compiled, graphs=self.graphs.plan)[1]
+                from .discovery import Inventory, discover_definition
+                index = Inventory.worker(self.runner, identity["module"], self.worker)
+
+                def read(item):
+                    row = discover_definition(self.runner, item, data["checkout"], worker=self.worker,
+                                              compiled=self.compiled, graphs=self.graphs.plan, index=index)[1]
+                    row["process"]["worker_owner"] = self.inventory_owner
+                    return row
+
+                if identity.get("kind") == "definition_group":
+                    from ..managed.inventory import observe
+                    return {"matches": [], "process": observe(identity, "worker", read)}
+                return read(identity)
             return lookup_targets(self.sites, identity, data["checkout"])
         if action == "sites":
             return self.describe(data["prefix"], data.get("after", ""))
@@ -353,15 +440,61 @@ class Participant:
             from .audit import weights
             return {"content": weights(self.runner.get_model())}
         if action == "probe":
-            return self._start_probe()
+            return self._start_probe((data or {}).get("rows", ()))
         if action == "scores":
             self.probes.close()
             self.observer = None
-            return {"scores": self.scores, "graph": self.graphs.snapshot()}
+            result = {"scores": self.scores, "graph": self.graphs.snapshot(),
+                      **({"branch_calls": self.branch_calls} if self.branch_calls else {})}
+            if data.get("admit"):
+                from .extensions import residency
+                from .resource_budget import inspect_budget
+                if self.tx is not None or self.stage != "clean":
+                    raise RuntimeError("cannot collect during an active transition")
+                self.programs.collect()
+                result["budget"] = budget = inspect_budget(
+                    self.programs.backlog(), {**_memory(), **residency()}, self.rss_limit_kb, torch.npu,
+                    previous=getattr(self, "_last_admission", None))
+                self._last_admission = budget.get("usage")
+            return result
         return self.transition(action, data)
 
     def transition(self, action, data):
         """Shared staged switch, entered only after the owning process is drained."""
+        programs = getattr(self, "programs", None)
+        if programs is not None and action == "prepare" and not self.tx:
+            if not data["undo"]:
+                with programs.prepare(self, tx=data.get("tx")):
+                    return self._transition(action, data)
+            programs.collect()
+        return self._transition(action, data)
+
+    def _switch_graph(self, *, restoring):
+        from contextlib import nullcontext
+        programs = getattr(self, "programs", None)
+        # During an overlay a candidate can still call its predecessors.
+        # On restore, the removed version must not enter the next generation.
+        owners = [self.active, *(layer[0] for layer in getattr(self, "layers", ()))]
+        if not restoring:
+            owners.append(self.before)
+        guarded = programs is not None and (bool(programs.pinned) or any(
+            getattr(p, "_programs", None) is not None for p in owners))
+        if guarded:
+            previous = self.graphs.rebuilds
+            checkpoint = getattr(getattr(self.graphs, "checkpoint", None), "key", None)
+        with programs.capture(owners) if programs is not None else nullcontext():
+            if restoring:
+                self._restore_graph()
+            else:
+                self._recapture()
+            if guarded:
+                graph = self.graphs.snapshot()
+                restored = restoring and checkpoint and graph.get("restored_baseline") == checkpoint
+                if (not graph["ready"] or graph["pending_retirements"] or graph["opaque_graph_handles"]
+                        or not restored and self.graphs.rebuilds <= previous):
+                    raise RuntimeError("cannot release programs without a verified graph transition")
+
+    def _transition(self, action, data):
         if action == "prepare":
             if self.tx or self.epoch != data["epoch"]:
                 raise RuntimeError("stale or busy participant")
@@ -376,14 +509,47 @@ class Participant:
                     raise ValueError("wrong rollback target")
             else:
                 plan = self._classify(data["spec"], resolved=resolved)
+                if "probe_rows" in data:
+                    rows = data["probe_rows"]
+                    if (not self.managed or not plan.targets or not isinstance(rows, list)
+                            or len(rows) > MAX_PROBE_ROWS
+                            or not all(type(n) is int and n > 0 and (n <= 2048 or n in plan.probe_rows)
+                                       for n in rows)
+                            or rows != sorted(set(rows)) or not set(plan.probe_rows) < set(rows)):
+                        raise ValueError("invalid probe expansion")
+                    plan = replace(plan, probe_rows=tuple(rows))
             patch = None if undo else self._candidate(plan, resolved)
+            candidates = hints(patch) if isinstance(patch, Definitions) else ()
+            requests = capture_requests(patch) if data.get("first_wave") and plan.recapture else ()
+            extra = None
+            if data.get("first_wave") and not plan.probe_rows and candidates:
+                extra = first_wave(candidates)
+                if extra:
+                    plan = replace(plan, probe_rows=tuple(extra))
+            if (data.get("device_controls") and self.managed and isinstance(patch, Definitions)
+                    and not plan.recapture and not self.graphs.plan and not self.compiled):
+                from .device_probe import prepare
+                patch.device_checks = prepare(patch, self.runner, plan.probe_rows)
             self.plan, self.before, self.pending = plan, self.active, patch
             self.tx, self.stage = data["tx"], "prepared"
             self.old_capture_hits = self.capture_hits
             self.old_recordings = self.recordings
             previous = self.layers[-1][0] if self.layers else None
             next_active = previous if undo else patch
-            return {"digest": next_active.digest if next_active else "base", "plan": plan.to_dict()}
+            retain = False
+            admission = {}
+            if (data.get("trial_graphs") and not undo and self.managed and not self.compiled
+                    and self.active is None and plan.recapture and isinstance(patch, Definitions)):
+                from .graph_checkpoint import available
+                retain = not getattr(patch.joint, "workspaces", None) and available(self.graphs, admission)
+            return {"digest": next_active.digest if next_active else "base", "plan": plan.to_dict(),
+                    **({"capture_requests": requests} if requests else {}),
+                    **({"expanded_first_wave": True} if extra else {}),
+                    **({"retainable": True} if retain else {}),
+                    **({"graph_admission": admission} if admission else {}),
+                    **({"device_controls": sorted(patch.device_checks)}
+                       if getattr(patch, "device_checks", None) else {}),
+                    **({"probe_candidates": candidates} if candidates else {})}
         if action == "abort" and self.tx is None:
             return self.status()
         if self.tx is None or data["tx"] != self.tx:
@@ -392,8 +558,15 @@ class Participant:
             if self.testing and data.get("reject_rank") == self.worker.rank:
                 raise ValueError("injected rank rejection")
             self.stage = "installing"
+            if data.get("retain"):
+                if not data.get("trial_graphs") or self.before is not None or not self.plan.recapture:
+                    raise ValueError("invalid graph checkpoint request")
+                self.graphs.save_trial(self.tx)
             if self.pending is None:
                 self.before.restore()
+                if getattr(self.before, "device_checks", None):
+                    from .device_probe import recheck
+                    self.device_restored = recheck(self.before, "restored")
                 self.active = self.layers[-1][0] if self.layers else None
             else:
                 if isinstance(self.pending, Definitions):
@@ -406,14 +579,19 @@ class Participant:
             self.stage = "building"
             self.capture_hits, self.recordings = 0, None
             if self.plan.recapture:
-                if self.pending is None:
-                    self._restore_graph()
-                else:
-                    self._recapture()
+                self._switch_graph(restoring=self.pending is None)
             self.stage = "built"
+            return self.status()
+        if (action == "exercise" and self.stage == "built" and self.managed
+                and isinstance(self.pending, Definitions) and self.pending.device_checks):
+            from .device_probe import exercise
+            exercise(self.pending)
             return self.status()
         if action == "seal" and self.stage == "built" and isinstance(self.pending, Definitions):
             self.pending.seal()
+            if self.pending.device_checks:
+                from .device_probe import recheck
+                recheck(self.pending, "unwrapped")
             return self.status()
         if action == "commit" and self.stage == "built":
             if isinstance(self.pending, Definitions) and not self.pending.sealed:
@@ -431,6 +609,10 @@ class Participant:
                 else:
                     self.active_plan = None
             else:
+                if self.plan.kind == "triton":
+                    from ..triton_live import KernelPatch
+                    if isinstance(self.pending, KernelPatch):
+                        self.pending.finish_verification()
                 if self.before is not None:
                     self.layers.append((self.before, self.active_plan, self.old_capture_hits, self.old_recordings))
                 self.active_plan = self.plan
@@ -449,19 +631,40 @@ class Participant:
             if self.stage != "prepared":
                 if self.pending is not None:
                     self.pending.restore()
+                    if getattr(self.pending, "device_checks", None):
+                        from .device_probe import recheck
+                        self.device_restored = recheck(self.pending, "restored")
                 elif self.before is not None and not self.before.installed:
                     self.before.install()
                 self.active = self.before
             self.capture_hits = self.old_capture_hits
             self.recordings = self.old_recordings
-            if data.get("building") and self.plan.recapture:
+            if (data.get("building") or self.stage in ("building", "built")) and self.plan.recapture:
                 # A restored candidate needs fresh evidence from the new graph.
-                self._restore_graph()
+                self._switch_graph(restoring=True)
+            elif data.get("retain") and getattr(self.graphs, "checkpoint", None):
+                # A failed install never detached the original graph.
+                if self.graphs.checkpoint.detached:
+                    raise RuntimeError("graph changed before rebuild")
+                self.graphs.checkpoint = None
         else:
             raise RuntimeError("action out of order")
+        programs = getattr(self, "programs", None)
+        removed = self.pending if action == "abort" else self.before if self.pending is None else None
+        if programs is not None:
+            programs.retire(removed, [self.active, *(layer[0] for layer in self.layers)])
+        retired = None
+        if isinstance(removed, Definitions) and removed.joint and getattr(removed.joint, "workspaces", None):
+            retired = removed.joint.retire_workspace()
         self.tx = self.before = self.pending = self.plan = None
         self.stage = "clean"
-        return self.status()
+        result = self.status()
+        if retired:
+            result["retired_workspace"] = retired
+        restored = vars(self).pop("device_restored", None)
+        if restored:
+            result["device_restored"] = restored
+        return result
 
 
 class LiveExtension:
@@ -490,4 +693,7 @@ def worker_action(worker, owner, action, data, ack):
             return dict(rank=worker.rank, ok=True, ms=round((time.monotonic() - start)*1000, 3), **labels, **result)
         except Exception as exc:
             logging.getLogger(__name__).exception("Hot reload %s failed on rank %s", action, worker.rank)
+            from .graph import PartialRecording
+            if action == "rebuild" and isinstance(exc, PartialRecording):
+                labels["outcome"] = "PARTIAL_HIT"
             return dict(rank=worker.rank, ok=False, error=f"{type(exc).__name__}: {exc}"[:300], **labels)

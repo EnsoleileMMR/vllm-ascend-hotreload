@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .checkout import PACKAGES, _locate
 from .planner import Rejected, digest
-from .source import analyze_all, conditional_jit
+from .source import _tree_hash, analyze_all, conditional_jit
 
 
 @dataclass(frozen=True)
@@ -131,7 +131,7 @@ def freeze(workspace, requested, *, complete=False):
     if unknown and not complete:
         raise Rejected("UNTRACKED_SOURCE", "track new files in a separate release or remove them from the checkout")
     if len(changed) > 32 and not complete:
-        raise Rejected("COLD_START_REQUIRED", "more than 32 changed files require a separate build")
+        raise Rejected("WORKTREE_BUDGET", "automatic inventory exceeded 32 changed files")
     rows = (_read_delta(workspace, changed + unknown) if complete else
             [File(*workspace._snapshot(changed, unknown, os.fsdecode(p))) for p in sorted(changed)])
     seen = set()
@@ -163,9 +163,8 @@ def freeze(workspace, requested, *, complete=False):
 
 class NeedsRebuild(Rejected):
     def __init__(self, snapshot, items):
-        super().__init__("COLD_START_REQUIRED", "cannot reproduce the complete edit in place")
-        self.report = {**snapshot.report(), "strategy": "fresh_process", "blockers": items,
-                       "next_action": "serve --boot-worktree DIR"}
+        super().__init__("PLAN_UNRESOLVED", "automatic planning did not establish an update route")
+        self.report = {**snapshot.report(), "strategy": "unresolved", "blockers": items}
 
 
 _STARTUP = {"<module>", "__init__", "__new__", "__post_init__", "init_device", "load_model",
@@ -337,6 +336,43 @@ def _optional_profile(key, path, before, after, graphs):
     return True
 
 
+def _probe_thresholds(module, old, new):
+    """Suggest extra canaries. Only an actual launch can establish a dispatch decision."""
+    if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Subscript) for n in ast.walk(new)):
+        return []
+    # analyze_all established that module initialization has not changed.
+    literals = {s.targets[0].id: s.value.value for s in module.body
+                if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                and isinstance(s.value, ast.Constant)}
+
+    def bounds(fn):
+        values = {}
+        # Convert a comparison to the first integer on the other side of
+        # its boundary. This also covers chains such as 9 < rows < 13.
+        flipped = {ast.Lt: ast.Gt, ast.LtE: ast.GtE, ast.Gt: ast.Lt, ast.GtE: ast.LtE, ast.Eq: ast.Eq}
+        for n in ast.walk(fn):
+            if not isinstance(n, ast.Compare):
+                continue
+            for lhs, op, rhs in zip([n.left, *n.comparators], n.ops, n.comparators):
+                kind = type(op)
+                if kind not in flipped:
+                    continue
+                if isinstance(lhs, ast.Constant) or isinstance(lhs, ast.Name) and lhs.id in literals:
+                    lhs, kind, rhs = rhs, flipped[kind], lhs
+                value = literals.get(rhs.id) if isinstance(rhs, ast.Name) else getattr(rhs, "value", None)
+                if isinstance(lhs, ast.Name) and type(value) is int and 0 < value < 2**31:
+                    boundary = value + int(kind in (ast.LtE, ast.Gt))
+                    values.setdefault((lhs.id, kind), set()).add(boundary)
+        return values
+
+    previous, current = bounds(old), bounds(new)
+    replaced = {n for k in previous.keys() & current.keys() for n in previous[k] ^ current[k]}
+    # A newly added branch is a cheap first guess. Do not turn arbitrary
+    # constants into test traffic or exceed the bounded verification set.
+    added = {n for k in current.keys() - previous.keys() for n in current[k] if 1 < n <= 2048}
+    return sorted(replaced | added)
+
+
 def analyze(snapshot, *, allow_triton=False):
     edits, blockers = [], []
     for f in snapshot.files:
@@ -363,6 +399,12 @@ def analyze(snapshot, *, allow_triton=False):
         impact = {kind: {**call_paths(original, roots), **call_paths(edited, roots)}
                   for kind, roots in (("startup", _STARTUP), ("graph", _GRAPH), ("step", _STEP))}
         before, after = _methods(old), _methods(new)
+        changed = {edit.qualname for edit in changes}
+        from .executors import executor_method
+        specializations = set()
+        if allow_triton and any(edit.kind == "python" for edit in changes):
+            from .changes import changed_launches
+            specializations = {name for name, _ in changed_launches(old, before, new, after, changed)}
         for edit in changes:
             key = edit.qualname
             item = {"path": f.path, "symbol": key}
@@ -372,19 +414,38 @@ def analyze(snapshot, *, allow_triton=False):
                 blockers.append({**item, "code": "NON_PYTHON_DEFINITION"})
             elif key.count(".") > 1 or key not in before or key not in after:
                 blockers.append({**item, "code": "NESTED_OWNER"})
+            elif executor_method(before, key):
+                blockers.append({**item, "code": "EXECUTOR_REBUILD_REQUIRED"})
             elif key in impact["startup"]:
                 blockers.append({**item, "code": "INITIALIZER_DEPENDENCY", "chain": impact["startup"][key]})
             elif ast.get_docstring(before[key], clean=False) != ast.get_docstring(after[key], clean=False):
                 blockers.append({**item, "code": "METHOD_METADATA"})
             elif _state_writes(before[key]) != _state_writes(after[key]):
                 blockers.append({**item, "code": "PERSISTENT_WRITE"})
+            elif key in specializations:
+                blockers.append({**item, "code": "MIXED_JIT_SCOPE"})
             else:
                 dependencies = {kind: paths[key] for kind, paths in impact.items() if key in paths}
                 if _optional_profile(key, dependencies.get("graph", []), before, after, (original, edited)):
                     dependencies["optional_profile"] = dependencies["graph"][0]
-                edits.append((edit, {**f.manifest(), "dependencies": dependencies}))
-    if len(edits) > 8:
-        blockers.append({"code": "TOO_MANY_DEFINITIONS"})
+                thresholds = _probe_thresholds(old, before[key], after[key])
+                # A helper may be called from an unchanged model method that
+                # the engine dispatches directly, outside the known roots.
+                # This is only a hint. The Worker verifies the old method,
+                # its concrete owners and the live call to the same function.
+                callers = {}
+                if "." not in key and not dependencies:
+                    callers = {caller: _tree_hash(before[caller]) for caller, refs in original.items()
+                               if "." in caller and caller not in changed and key in refs
+                               and key in edited.get(caller, ())}
+                edits.append((edit, {**f.manifest(), "dependencies": dependencies,
+                                     **({"caller_bodies": callers} if callers else {}),
+                                     **({"thresholds": thresholds} if thresholds else {})}))
+    # A complete plan has at least one distinct receiver per definition.
+    # Bound discovery before RPC, then check the actual paths and signed bytes.
+    from ..live.family import MAX_DEFINITION_RECEIVERS
+    if len(edits) > MAX_DEFINITION_RECEIVERS:
+        blockers.append({"code": "RECEIVER_BUDGET", "definitions": len(edits)})
     if len(edits) > 1 and any(edit.kind == "triton" for edit, _ in edits):
         blockers.append({"code": "MIXED_JIT_SCOPE", "reason": "the launchers require one joint update"})
     if blockers:
@@ -404,11 +465,14 @@ def materialize(snapshot, dest, *, workspace=None):
     roots, changed = {}, {}
     extensions = any(f.role == "extension" for f in snapshot.files)
     if extensions:
-        from .extensions import checked_image, manifests
+        from .extensions import checked_image, manifests, suffix
         if workspace is None:
             raise Rejected("NATIVE_NOT_ENROLLED", "cold extension needs a trusted build directory")
         for name, row in manifests(snapshot).items():
-            changed[Path(name + ".so")] = checked_image(workspace, row)
+            changed[Path(name + suffix(row))] = checked_image(workspace, row)
+            if "program" in row:
+                from ..live.cold_program import stub
+                changed[Path(name + ".py")] = stub(row)
     for row in snapshot.files:
         if row.role in ("support", "extension") or row.role == "native" and extensions:
             continue

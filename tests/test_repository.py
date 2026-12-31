@@ -30,6 +30,7 @@ class Repository(unittest.TestCase):
             for doc in directory.glob("*.md"):
                 # Triton launch syntax kernel[grid](...) is code, not a link.
                 prose = re.sub(r"(?ms)^`{3}[^\n]*\n.*?^`{3}[ \t]*$", "", doc.read_text(encoding="utf-8"))
+                prose = re.sub(r"`[^`\n]+`", "", prose)
                 for link in re.findall(r"\]\(([^)]+)\)", prose):
                     if link.startswith(("https:", "http:", "#")):
                         continue

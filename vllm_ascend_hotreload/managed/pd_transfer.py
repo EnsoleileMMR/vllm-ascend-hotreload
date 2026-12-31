@@ -90,7 +90,8 @@ def utility(core, action, body):
     s = core.scheduler
     current = getattr(core, "_rsi_receive", None)
     if action == "status":
-        return {"idle": idle(s) and not core.batch_queue and core.deferred_step is None,
+        from ..live_scheduler import step_idle
+        return {"idle": idle(s) and step_idle(core),
                 "observing": current is not None}
     if core.vllm_config.kv_transfer_config.kv_role != CONSUMER:
         raise ValueError("only the decoder observes completed loads")

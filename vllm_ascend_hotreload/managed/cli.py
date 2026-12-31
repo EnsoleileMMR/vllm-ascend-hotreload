@@ -35,7 +35,11 @@ async def request(target, action, *, timeout=1550, **fields):
 def serve_arguments(parser, *, quick=False):
     parser.add_argument("--name", required=not quick, default="dev" if quick else None)
     if quick:
+        parser.add_argument("--policy", choices=("strict", "agent"), default="strict",
+                            help="strict (default) or agent-directed scope, plan and external deployment actions")
         parser.add_argument("--native-dir", help="trust reviewed digest-named native builds in a private directory")
+        parser.add_argument("--native-builder", metavar="NAME",
+                            help="trust a private script in --native-dir to build frozen native inputs at planning")
     parser.add_argument("--enable-reconfigure", action="store_true",
                         help="serve RFC-compatible HTTP methods on a private admin.sock")
     parser.add_argument("--workspace", help="isolated Git checkout (created if missing)" if quick else
@@ -59,12 +63,13 @@ def serve_arguments(parser, *, quick=False):
 def launch(args, *, quick=False):
     from .serve import serve
     return serve(args.name, args.native, args.workspace, args.enable_reconfigure,
+                 policy=getattr(args, "policy", "strict"),
                  queue_capacity=args.queue_capacity, queue_timeout=args.queue_timeout,
                  pd_peer=args.pd_peer, limits_profile=args.limits_profile, limits_pins=args.limits_pin,
                  limits_ref=args.limits_ref,
                  boot_worktree=args.boot_worktree, restart_profile=args.restart_profile,
                  restart_ref=args.restart_ref, auto_workspace=quick and not args.boot_worktree,
-                 native_dir=getattr(args, "native_dir", None))
+                 native_dir=getattr(args, "native_dir", None), native_builder=getattr(args, "native_builder", None))
 
 
 def parse(argv):

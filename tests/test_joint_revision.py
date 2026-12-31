@@ -156,7 +156,7 @@ class Revision(unittest.TestCase):
         self.alias = self.layer.forward
         self.sites = {"model.forward": Target(self.layer, "forward", True)}
 
-    def plan(self, target, current=None):
+    def plan(self, target, current=None, *, force_joint=False):
         (self.repo / PATH).write_bytes(target.encode())
 
         async def lookup(body):
@@ -168,7 +168,26 @@ class Revision(unittest.TestCase):
             return {"code": "OK", **lookup_targets(self.sites, **body)}
 
         msg = {"worktree": str(self.repo), "auto_resolve": True}
+        if force_joint:
+            msg["joint"] = True
         return asyncio.run(definition_plan.resolve(self.ws, msg, 0, lookup, current=current))
+
+    def test_explicit_joint_route_avoids_narrow_grant(self):
+        self.install(BASE)
+        target = BASE.replace("+= 1", "+= 5")
+        with patch("vllm_ascend_hotreload.managed.source_plan.bind_edits",
+                   side_effect=AssertionError("unexpected narrow grant")):
+            proposal = self.plan(target, force_joint=True)
+        self.assertTrue(proposal["source"]["joint_requested"])
+        self.assertEqual(proposal["source"]["strategy"], "joint_update")
+        spec = proposal["spec"]
+        plan = Plan("python", spec["site"], spec["variant"], ("L0", "L1"), (), False,
+                    tuple(spec["targets"]), ())
+        rev = packages.build_family(plan, self.sites)
+        rev.install()
+        self.assertEqual(self.alias([2]), 14)
+        rev.restore()
+        self.assertEqual(self.alias([2]), 6)
 
     def build(self, target, capture=False, standby=None, prior=None):
         proposal = self.plan(target, self.current if prior else None)
@@ -248,6 +267,12 @@ class Revision(unittest.TestCase):
         rev.seal()
         holder.executor("new")
         table = holder._compiled_cache
+        self.assertTrue(rev._owned())
+        # A distinct program object may still point to another JIT owner.
+        late = table["new"][0]
+        late.src = SimpleNamespace(fn=object())
+        self.assertFalse(rev._owned())
+        late.src.fn = holder.kernel
         self.assertTrue(rev._owned())
         table["known"], table["other"] = table["other"], table["known"]
         self.assertFalse(rev._owned())
@@ -881,6 +906,172 @@ class Layer:
             self.assertIs(self.module.launch, expected)
             self.assertEqual(self.alias([-5]), result)
 
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_native_to_renamed_kernel_retires_the_correct_original_slot(self):
+        startup = BASE.split("@triton.jit\ndef second")[0].replace("first", "launch") + (
+            "class Layer:\n    def forward(self, x):\n        launch[(1,)](x)\n        return x[0]\n")
+        native = "import triton\n" + self.extension(before=startup)
+        original = self.module.launch
+        with patch.object(live_extensions, "prepare", return_value=abs):
+            parent = self.build(native)
+        parent.install()
+        self.assertEqual(self.alias([-4]), 4)
+        parent.seal()
+        self.manifest.unlink()
+        renamed = startup.replace("launch", "replacement").replace("+= 1", "+= 2")
+        # A removed native name must not leave a callable in a live registry.
+        current = self.current
+        self.layer.saved = self.module.launch
+        with self.assertRaisesRegex(ValueError, "still bound in a registry"):
+            self.build(renamed, prior=parent)
+        self.assertIs(self.module.launch, abs)
+        del self.layer.saved
+        self.current = current
+        child = self.build(renamed, prior=parent)
+        child.install()
+        self.assertEqual(self.alias([-4]), -2)
+        child.seal()
+        self.assertNotIn("launch", vars(self.module))
+        self.assertTrue(child.covers(parent))
+        child.restore()
+        self.assertIs(self.module.launch, abs)
+        self.assertNotIn("replacement", vars(self.module))
+        self.assertEqual(self.alias([-4]), 4)
+        parent.restore()
+        self.assertIs(self.module.launch, original)
+        self.assertEqual(self.alias([-4]), -3)
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_deleted_jit_can_be_reintroduced_by_a_reviewed_native_entry(self):
+        startup = BASE.split("@triton.jit\ndef second")[0].replace("first", "launch") + (
+            "class Layer:\n    def forward(self, x):\n        launch[(1,)](x)\n        return x[0]\n")
+        native = "import triton\n" + self.extension(before=startup)
+        manifest = self.manifest.read_bytes()
+        self.manifest.unlink()
+        original = self.module.launch
+        eager = "import triton\nclass Layer:\n    def forward(self, x):\n        return x[0] + 1\n"
+        parent = self.build(eager)
+        parent.install()
+        self.assertEqual(self.alias([-4]), -3)
+        parent.seal()
+        self.assertNotIn("launch", vars(self.module))
+        self.manifest.write_bytes(manifest)
+        with patch.object(live_extensions, "prepare", return_value=abs):
+            child = self.build(native, prior=parent)
+        child.install()
+        self.assertEqual(self.alias([-4]), 4)
+        child.seal()
+        self.assertTrue(child.covers(parent))
+        child.restore()
+        self.assertNotIn("launch", vars(self.module))
+        self.assertEqual(self.alias([-4]), -3)
+        parent.restore()
+        self.assertIs(self.module.launch, original)
+
+    def test_retained_fusion_can_split_again_without_leaving_old_names(self):
+        self.install(BASE)
+        original = self.module.first, self.module.second
+        parent = self.build(FUSED)
+        parent.install()
+        self.assertEqual(self.alias([3]), 8)
+        parent.seal()
+        prior = self.module.fused, self.module.launch
+        split = BASE.replace("first", "stage_one").replace("second", "stage_two")
+        child = self.build(split, prior=parent)
+        self.assertEqual(set(self.source["withdrawn"]), {NAME + ".fused", NAME + ".launch"})
+        child.install()
+        self.assertEqual(self.alias([3]), 8)
+        child.seal()
+        self.assertTrue(child.covers(parent))
+        self.assertTrue({"fused", "launch", "first", "second"}.isdisjoint(vars(self.module)))
+        self.assertEqual(child.stats()["joint"]["retired_calls"], 0)
+        child.restore()
+        self.assertEqual((self.module.fused, self.module.launch), prior)
+        self.assertTrue({"stage_one", "stage_two"}.isdisjoint(vars(self.module)))
+        self.assertEqual(self.alias([3]), 8)
+        parent.restore()
+        self.assertEqual((self.module.first, self.module.second), original)
+
+    @unittest.skipUnless(os.name == "posix", "private build permissions")
+    def test_removing_a_new_native_branch_rejects_escaped_references(self):
+        native = self.extension(before=BASE).replace("from rsi_example", "import triton\nfrom rsi_example")
+        # A prior revision adds a separate native branch without displacing
+        # either of the Triton globals present at startup.
+        native = native.split("class Layer:")[0] + BASE.split("import triton\n")[1]
+        native = native.replace("        first[(1,)](x)", "        if x[0] < 0:\n"
+                                "            return launch(x[0])\n        first[(1,)](x)")
+        with patch.object(live_extensions, "prepare", return_value=abs):
+            parent = self.build(native)
+        parent.install()
+        self.assertEqual(self.alias([-4]), 4)
+        self.assertEqual(self.alias([1]), 4)
+        parent.seal()
+        self.manifest.unlink()
+        current = self.current
+        self.layer.escaped = self.module.launch
+        with self.assertRaisesRegex(ValueError, "still bound in a registry"):
+            self.build(FUSED.replace("launch", "combine"), prior=parent)
+        self.assertTrue(parent._owned())
+        self.current = current
+        del self.layer.escaped
+        child = self.build(FUSED.replace("launch", "combine"), prior=parent)
+        self.assertEqual(self.source["withdrawn"], [NAME + ".launch"])
+        child.install()
+        self.assertEqual(self.alias([3]), 8)
+        child.seal()
+        child.restore()
+        self.assertIs(self.module.launch, abs)
+        self.assertEqual(self.alias([-4]), 4)
+        parent.restore()
+        self.assertEqual(self.alias([-4]), -6)
+
+    def test_sampler_call_helper_and_jit_change_as_a_single_revision(self):
+        # vLLM #71490: skip pre-filling the output, with a corresponding
+        # defaulted launcher argument and a constexpr in another module.
+        provider = """import triton
+@triton.jit
+def count(buf, single):
+    buf[0] = 1 if single else buf[0]
+def sampled(buf):
+    count[(1,)](buf, False)
+    return buf[0]
+"""
+        before = """from vllm_ascend.counts import sampled
+class Layer:
+    def __call__(self, x):
+        return sampled([1])
+    def forward(self, x):
+        return self(x)
+"""
+        path = "vllm_ascend/counts.py"
+        self.install(before, {path: provider})
+        self.sites = {"runner.sampler.__call__": Target(self.layer, "__call__", False)}
+        saved, original = self.layer.__call__, self.module.sampled
+        module = sys.modules["vllm_ascend.counts"]
+        original_kernel = module.count
+        updated = provider.replace("def sampled(buf):", "def sampled(buf, single=False):").replace(
+            "def count(buf, single):", "def count(buf, single, block):").replace(
+            "(buf, False)", "(buf, single, 32)")
+        (self.repo / path).write_text(updated)
+        rev = self.build(before.replace("sampled([1])", "sampled(x, single=True)"))
+        rev.install()
+        value = [7]
+        self.assertEqual(self.layer(value), 1)
+        self.assertEqual(value, [1])
+        self.assertIsNot(module.count, original_kernel)
+        self.assertIs(self.module.sampled, original)
+        self.assertEqual(saved([8]), 1)
+        self.assertEqual(rev.stats()["joint"]["launches"], {"vllm_ascend.counts.count": 2})
+        rev.seal()
+        self.assertEqual(self.alias([9]), 1)
+        self.assertEqual(original([5]), 5)
+        rev.restore()
+        self.assertIs(module.count, original_kernel)
+        value = [7]
+        self.assertEqual(self.layer(value), 1)
+        self.assertEqual(value, [7])
+        self.assertEqual(original([5]), 5)
+
     def test_same_name_python_to_triton_and_back(self):
         before = """import triton
 def compute(x):
@@ -1054,6 +1245,71 @@ class Layer:
             self.assertIs(self.module.first, parent)
             self.assertEqual(self.module._BLOCK, 12944)
 
+    def test_retire_kernel_and_retune_new_launch_in_one_revision(self):
+        before = BASE.replace("import triton", "import triton\n_BLOCK = 128")
+        before = before.replace("first(x):", "first(x, BLOCK):").replace("first[(1,)](x)", "first[(1,)](x, BLOCK=_BLOCK)")
+        self.install(before)
+        original = self.module.first
+        update = before.replace("first", "replacement").replace("128", "256")
+        rev = self.build(update)
+        rev.install()
+        self.assertNotIn("first", vars(self.module))
+        self.assertEqual(self.alias([3]), 8)
+        stats = rev.stats()["joint"]
+        self.assertEqual(stats["parameters"], {NAME + ".replacement": {"BLOCK": 256}})
+        self.assertEqual(stats["parameter_misses"], 0)
+        self.assertEqual(stats["launches"][NAME + ".replacement"], 1)
+        rev.seal()
+        rev.restore()
+        self.assertIs(self.module.first, original)
+        self.assertNotIn("replacement", vars(self.module))
+        self.assertEqual(self.module._BLOCK, 128)
+        self.assertEqual(self.alias([3]), 8)
+
+    def _retune_group(self, split):
+        pair = BASE.replace("import triton", "import triton\n_BLOCK = 128")
+        for name in ("first", "second"):
+            pair = pair.replace(f"{name}(x):", f"{name}(x, BLOCK):").replace(
+                f"{name}[(1,)](x)", f"{name}[(1,)](x, BLOCK=_BLOCK)")
+        fused = FUSED.replace("import triton", "import triton\n_BLOCK = 256").replace(
+            "fused(x, bias):", "fused(x, bias, BLOCK):").replace(
+            "fused[(1,)](x, 1)", "fused[(1,)](x, 1, BLOCK=_BLOCK)")
+        self.install(fused if split else pair)
+        old = self.module._BLOCK
+        rev = self.build(pair if split else fused)
+        rev.install()
+        self.assertEqual(self.alias([3]), 8)
+        stats = rev.stats()["joint"]
+        names = ("first", "second") if split else ("fused",)
+        expected = {NAME + "." + name: {"BLOCK": 128 if split else 256} for name in names}
+        self.assertEqual(stats["parameters"], expected)
+        self.assertEqual(stats["parameter_misses"], 0)
+        self.assertEqual(stats["retired_calls"], 0)
+        self.assertTrue(all(stats["launches"][key] == 1 for key in expected))
+        rev.seal()
+        rev.restore()
+        self.assertEqual(self.module._BLOCK, old)
+        self.assertEqual(self.alias([3]), 8)
+        for name in names:
+            self.assertNotIn(name, vars(self.module))
+
+    def test_retune_and_split_kernel(self):
+        self._retune_group(True)
+
+    def test_retune_and_fuse_kernels(self):
+        self._retune_group(False)
+
+    def test_tile_replacement_must_retire_old_kernel_and_keep_parameter(self):
+        before = BASE.replace("import triton", "import triton\n_BLOCK = 128")
+        before = before.replace("first(x):", "first(x, BLOCK):").replace("first[(1,)](x)", "first[(1,)](x, BLOCK=_BLOCK)")
+        self.install(before)
+        update = before.replace("first", "replacement").replace("128", "256")
+        for unsafe in (update.replace("BLOCK=", "WIDTH=").replace("x, BLOCK):", "x, WIDTH):"),
+                       update + "\n@triton.jit\ndef first(x, BLOCK):\n    x[0] += 1\n"):
+            with self.subTest(unsafe=unsafe), self.assertRaises(restart.NeedsRebuild) as ctx:
+                self.plan(unsafe)
+            self.assertEqual(ctx.exception.report["blockers"][0]["code"], "CONSTANT_DEPENDENCY")
+
     def test_new_tile_controls_grid_and_launch_and_disappears_on_undo(self):
         self.install(BASE)
         self.triton.cdiv = lambda n, block: (n + block - 1) // block
@@ -1099,6 +1355,27 @@ class Layer:
         self.install(before)
         with self.assertRaises(restart.NeedsRebuild):
             self.plan(before.replace("128", "256"))
+
+    def test_threshold_is_a_python_dependency_not_a_triton_tile(self):
+        before = BASE.replace("import triton", "import triton\n_MIN_ROWS = 2").replace(
+            "first[(1,)](x)", "if len(x) >= _MIN_ROWS:\n            first[(1,)](x)")
+        self.install(before)
+        update = before.replace("_MIN_ROWS = 2", "_MIN_ROWS = 4")
+        rev = self.build(update)
+        self.assertEqual(self.alias([1, 2]), 4)
+        rev.install()
+        self.assertEqual(self.alias([1, 2]), 2)
+        self.assertEqual(self.alias([1, 2, 3, 4]), 4)
+        self.assertEqual(rev.joint.recipe["parameters"], {})
+        self.assertFalse(rev.joint.recipe["jit"])
+        rev.seal()
+        rev.restore()
+        self.assertEqual(self.alias([1, 2]), 4)
+        for unsafe in (update.replace("first[(1,)]", "first[(_MIN_ROWS,)]"),
+                       update.replace("+= 1", "+= _MIN_ROWS"),
+                       update + "\nFROZEN = _MIN_ROWS\n"):
+            with self.assertRaises(restart.NeedsRebuild):
+                self.plan(unsafe)
 
     def test_new_module_and_import_are_removed_on_undo(self):
         self.install(BASE)
@@ -1266,6 +1543,69 @@ class Layer:
         self.assertIs(self.layer.late[0], old)
         self.assertEqual(self.alias([3]), 8)
 
+    def test_direct_launcher_tile_only_change_retires_candidate_and_skips_unrelated_kernel(self):
+        before = """import triton
+@triton.jit
+def fused(x, tile):
+    x[0] = (x[0] + tile) * 2
+@triton.jit
+def other(x):
+    x[0] *= 2
+class Layer:
+    def forward(self, x):
+        tile = 8
+        fused[(1,)](x, tile)
+        return x[0]
+"""
+        self.install(before)
+        original, unrelated = self.module.fused, self.module.other
+        rev = self.build(before.replace("tile = 8", "tile = 4"))
+        rev.install()
+        try:
+            self.assertIsNot(self.module.fused, original)
+            self.assertIs(self.module.other, unrelated)
+            self.assertEqual(self.alias([2]), 12)
+            self.assertEqual(rev.joint.launches[NAME + ".fused"], 1)
+            rev.seal()
+            self.assertEqual(self.alias([2]), 12)
+        finally:
+            rev.restore()
+        self.assertIs(self.module.fused, original)
+        self.assertEqual(self.alias([2]), 20)
+
+    def test_registered_launcher_tile_only_change_uses_an_isolated_jit(self):
+        before = """import triton
+@triton.jit
+def packed(x, tile):
+    x[0] += tile
+class Launcher:
+    kernel = packed
+    def __call__(self, x):
+        tile = 8
+        self.kernel[(1,)](x, tile)
+REGISTERED = Launcher()
+class Layer:
+    def forward(self, x):
+        REGISTERED(x)
+        return x[0]
+"""
+        self.install(before)
+        owner = self.module.REGISTERED
+        original = owner.kernel
+        self.sites["model._jit_launcher.__call__"] = Target(owner, "__call__", True)
+        rev = self.build(before.replace("tile = 8", "tile = 4"))
+        rev.install()
+        try:
+            self.assertIsNot(owner.kernel, original)
+            self.assertEqual(self.alias([2]), 6)
+            self.assertEqual(rev.joint.launches[NAME + ".packed"], 1)
+            rev.seal()
+            self.assertEqual(self.alias([2]), 6)
+        finally:
+            rev.restore()
+        self.assertIs(owner.kernel, original)
+        self.assertEqual(self.alias([2]), 10)
+
     def test_registered_class_kernel_and_cached_arguments_are_restored(self):
         before = """import triton
 def kernel_launcher(fn):
@@ -1298,6 +1638,62 @@ class Layer:
         rev.restore()
         self.assertIs(owner.kernel, base)
         self.assertEqual(owner._kernel_arg_names, ("previous",))
+
+    def test_existing_holder_is_the_anchor_for_a_new_kernel_name(self):
+        helper = "vllm.model_executor.warmup.jit_warmup_triton_helper"
+        api = sys.modules[helper] = ModuleType(helper)
+        api.VllmTritonJitKernel = type("Base", (), {})
+        before = f"""import triton
+from {helper} import VllmTritonJitKernel
+@triton.jit
+def baseline(x):
+    x[0] += 1
+class Prepared(VllmTritonJitKernel):
+    kernel = baseline
+    version = 1
+    def __call__(self, x):
+        self.kernel[(1,)](x)
+launch = Prepared()
+class Layer:
+    def forward(self, x):
+        launch(x)
+        return x[0]
+"""
+        target = before.replace("baseline", "previously_unseen").replace("+= 1", "+= 6")
+        self.install(before)
+        m = self.module
+        original, owner = m.baseline, m.launch
+        owner._kernel_arg_names = ("old",)
+        cache = owner._compiled_cache = {}
+        for bad in (target.replace("version = 1", "version = 2"),
+                    target.replace("kernel = previously_unseen", "kernel = None")):
+            with self.assertRaises(restart.NeedsRebuild) as rejected:
+                self.plan(bad)
+            self.assertEqual(rejected.exception.report["blockers"][0]["code"], "STRUCTURAL_CHANGE")
+        for field, value in (("_warming", True), ("kernel", original), ("_compiled_cache", {"k": object()})):
+            with self.subTest(field=field), patch.object(owner, field, value, create=True):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    self.build(target)
+                self.assertIs(m.baseline, original)
+                self.assertNotIn("previously_unseen", vars(m))
+        rev = self.build(target)
+        rev.install()
+        self.assertNotIn("baseline", vars(m))
+        self.assertIs(m.launch, owner)
+        self.assertIs(owner.kernel, m.previously_unseen)
+        self.assertIsNot(owner._compiled_cache, cache)
+        self.assertEqual(owner._kernel_arg_names, ("x",))
+        self.assertEqual(self.alias([2]), 8)
+        self.assertEqual(rev.joint.launches[NAME + ".previously_unseen"], 1)
+        rev.seal()
+        self.layer.saved = m.previously_unseen
+        rev.restore()
+        self.assertNotIn("previously_unseen", vars(m))
+        self.assertIs(self.layer.saved, original)
+        self.assertIs(owner.kernel, original)
+        self.assertIs(owner._compiled_cache, cache)
+        self.assertEqual(owner._kernel_arg_names, ("old",))
+        self.assertEqual(self.alias([2]), 3)
 
     def test_cross_file_constructor_warmup_reuses_live_owner_without_reinitialization(self):
         kernel = """import triton

@@ -8,7 +8,8 @@ from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from vllm_ascend_hotreload.live.graph import Graphs
+from vllm_ascend_hotreload.live.graph import Graphs, queue_mode
+from vllm_ascend_hotreload.live.graph_runtime import dispatch_summary
 from vllm_ascend_hotreload.live.graph_runtime import Verification, capture_keys, evidence_keys, lifecycle
 
 
@@ -20,6 +21,48 @@ class Descriptor:
     num_ubatches: int = 1
 
 
+class TaskQueue(unittest.TestCase):
+    def test_legacy_preflight_requires_known_synchronous_mode(self):
+        with patch.dict("os.environ", TASK_QUEUE_ENABLE="0"):
+            self.assertEqual(queue_mode(NS()), 0)
+            with self.assertRaisesRegex(ValueError, "switch"):
+                queue_mode(NS(get_task_queue_enable=lambda: 1))
+        with patch.dict("os.environ", TASK_QUEUE_ENABLE="1"):
+            with self.assertRaisesRegex(ValueError, "inspect"):
+                queue_mode(NS())
+            self.assertEqual(queue_mode(NS(get_task_queue_enable=lambda: 0)), 0)
+
+    def test_temporary_queue_switch_even_on_failure(self):
+        g = Graphs(NS(cudagraph_manager=manager(Descriptor(4))))
+        for initial in (0, 1, 2):
+            calls = [initial]
+            npu = NS(get_task_queue_enable=lambda: calls[-1], set_task_queue_enable=calls.append,
+                     synchronize=lambda: None)
+            with self.assertRaisesRegex(RuntimeError, "broken"), g._sync_capture(npu):
+                self.assertEqual(calls[-1], 0)
+                raise RuntimeError("broken graph")
+            self.assertEqual(calls, [initial, 0, initial] if initial else [0])
+            self.assertEqual(g.queue, dict(before=initial, during=0, after=initial, restored=True))
+            evidence_keys(g.snapshot())
+            g.queue["after"] = 3
+            with self.assertRaisesRegex(ValueError, "queue"):
+                evidence_keys(g.snapshot())
+
+    def test_failed_restore_is_retried_without_adopting_temporary_mode(self):
+        g = Graphs(NS(cudagraph_manager=manager(Descriptor(4))))
+        modes = [2]
+        npu = NS(get_task_queue_enable=lambda: modes[-1], synchronize=lambda: None,
+                 set_task_queue_enable=lambda level: modes.append(0))
+        with self.assertRaisesRegex(RuntimeError, "restoration"), g._sync_capture(npu):
+            pass
+        self.assertFalse(g.snapshot()["ready"])
+        npu.set_task_queue_enable = modes.append
+        with g._sync_capture(npu):
+            self.assertEqual(modes[-1], 0)
+        self.assertEqual(modes[-1], 2)
+        self.assertTrue(g.queue["restored"])
+
+
 def manager(*descs):
     graphs = dict.fromkeys(descs)
     return NS(graphs=graphs, _graphs_captured=True, needs_capture=lambda: True,
@@ -27,6 +70,33 @@ def manager(*descs):
 
 
 class Inventory(unittest.TestCase):
+    def test_runner_drives_capture_once_without_being_recorded_on_stream(self):
+        from vllm_ascend_hotreload.managed.restart_reference import capture_ok
+        descs = [Descriptor(1), Descriptor(4)]
+        m = manager(*descs)
+        runner = NS(cudagraph_manager=m)
+        g = Graphs(runner)
+        driver = NS(site="runner.capture_model", target=NS(owner=runner), calls=0, capture_calls=0)
+        candidate = NS(capture_members=(), capture_driver=driver, capture_calls=0, capture_vector=())
+        with g.recordings(candidate) as records:
+            driver.calls += 1
+            for desc in descs:
+                m._capture_stream(desc)
+        self.assertEqual(records, {"1": 0, "4": 0})
+        self.assertEqual(candidate.driver_calls, 1)
+        stats = dict(member_calls=[1], member_captures=[0], capture_calls=0, driver_calls=1)
+        state = dict(active=dict(stats=stats), recordings=records, capture_hits=1)
+        self.assertTrue(capture_ok(state, [driver.site], g.labels, {driver.site}))
+        self.assertFalse(capture_ok(state, ["model.forward"], g.labels, {"model.forward"}))
+        stats["driver_calls"] = 0
+        self.assertFalse(capture_ok(state, [driver.site], g.labels, {driver.site}))
+        with self.assertRaisesRegex(ValueError, "capture driver"), g.recordings(candidate):
+            for desc in descs:
+                m._capture_stream(desc)
+        with self.assertRaisesRegex(ValueError, "capture driver"), g.recordings(candidate):
+            driver.calls += 1
+            m._capture_stream(descs[0])
+
     def test_program_changed_under_the_same_descriptor_invalidates_evidence(self):
         class Program:
             pass
@@ -300,6 +370,12 @@ class Inventory(unittest.TestCase):
             inventory.renew_pools(global_reset, lambda: (7, 0))
 
     def test_common_pool_renewal_after_retiring_all_owners(self):
+        self._check_common_pool_renewal(legacy=False)
+
+    def test_legacy_full_capture_retires_target_and_draft_together(self):
+        self._check_common_pool_renewal(legacy=True)
+
+    def _check_common_pool_renewal(self, legacy):
         class Program:
             pass
         ops = []
@@ -325,12 +401,19 @@ class Inventory(unittest.TestCase):
         g = Graphs(runner)
         g.fence = lambda: ops.append("fence")
         modules = {
-            "torch": NS(npu=NS(synchronize=lambda: ops.append("sync"))),
+            "torch": NS(npu=NS(synchronize=lambda: ops.append("sync"), get_task_queue_enable=lambda: 0)),
             "vllm.config": NS(set_current_vllm_config=nullcontext),
             "vllm_ascend.worker.sentinel": NS(graph_recovery=NS(_renew_graph_pool=renew)),
             "vllm_ascend.device_allocator.sleep_mem_optimized": NS(
                 AclGraphSleepWakeupManager=lambda *_: NS(sleep=lambda: ops.append("sleep"))),
         }
+        if legacy:
+            del runner.capture_model
+            recovery = modules["vllm_ascend.worker.sentinel"].graph_recovery
+            recovery._recapture_model = lambda r: capture()
+            with patch.dict(sys.modules, modules), self.assertRaisesRegex(ValueError, "segmented"):
+                lifecycle(runner, main, segmented=True)
+            self.assertFalse(ops)
         with patch.dict(sys.modules, modules):
             g.recapture()
             self.assertEqual(ops, ["sync", "fence", "sleep", "renew", "sync", "fence",
@@ -393,7 +476,7 @@ class Inventory(unittest.TestCase):
         graph.fence = lambda: None
         leaked = wrapper.entries[d].capture.segments[-1]
         modules = {
-            "torch": NS(npu=NS(synchronize=lambda: None)),
+            "torch": NS(npu=NS(synchronize=lambda: None, get_task_queue_enable=lambda: 0)),
             "vllm.config": NS(set_current_vllm_config=nullcontext),
             "vllm_ascend.worker.sentinel": NS(graph_recovery=NS(_renew_graph_pool=renew)),
             "vllm_ascend.device_allocator.sleep_mem_optimized": NS(
@@ -569,3 +652,14 @@ class Inventory(unittest.TestCase):
             self.assertEqual(ops[-1], "old")
             with self.assertRaises(ValueError):
                 lifecycle(r, m, segmented=True)
+
+
+class GraphDispatch(unittest.TestCase):
+    def test_classify_active_graphs_without_assuming_startup_flags(self):
+        desc = {"num_tokens": 8, "kind": "full", "fields": {"uniform_token_count": 1}}
+        token = {**desc, "fields": {"uniform_token_count": None}}
+        g = {"effective_mode": "FULL_DECODE_ONLY", "descriptors": {"d": desc}}
+        self.assertEqual(dispatch_summary([g, g]), {"uniform_requests": 2, "token_keyed": 0,
+                                                   "effective_modes": ["FULL_DECODE_ONLY"]})
+        self.assertEqual(dispatch_summary([{"descriptors": {"a": desc, "b": token}}]),
+                         {"token_keyed": 1, "uniform_requests": 1})

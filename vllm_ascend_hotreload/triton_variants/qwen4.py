@@ -13,6 +13,7 @@ from vllm_ascend.ops.triton.qwen4_exp import hc
 
 from ..triton_live import Launch, NumericalMismatch, private_caller
 from . import layout
+from .qwen4_inputs import input_tensor as _input
 
 
 @triton.jit
@@ -62,13 +63,6 @@ def _target(name, caller, arguments, invoke):
     return Launch(hc, name, caller, tuple(arguments.split()), invoke, outputs=(output,))
 
 
-def _input(rows, dim, scale):
-    # Deterministic values with non-unit row strides, independent of model RNG.
-    data = torch.arange(rows * (dim + 16), device="npu", dtype=torch.float32)
-    values = ((data % 127 - 63) * scale).to(torch.bfloat16)
-    return values.reshape(rows, -1)[:, :dim]
-
-
 def exercise(site):
     """Exercise an already registered torch.ops binding on an idle device."""
     x = _input(4, 8192, 0.0625).contiguous()
@@ -96,7 +90,8 @@ def _verify(reference, candidate, *args):
 
 
 def _recipe(targets, probe):
-    capture = getattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    from . import capture_probe
+    capture = capture_probe(torch)
     return targets, probe, capture, [hc, layout, sys.modules[__name__]]
 
 

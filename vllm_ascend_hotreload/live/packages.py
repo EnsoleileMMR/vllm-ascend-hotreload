@@ -1,6 +1,8 @@
 """Worker-side adapter for reviewed candidates. Signed code has full Worker privileges."""
 
+import ast
 import gc
+from hashlib import sha256
 import linecache
 import re
 import threading
@@ -56,6 +58,41 @@ def _pin(filename, source):
         return pin
 
 
+class RevisionSources:
+    """Pin one source document for a complete set of live definitions.
+
+    Compile each declaration separately in its own lexical scope. The shared
+    document only supplies source locations for inspect and lazy JIT reads.
+    Keeping a single reference per revision also makes the residency budget
+    independent of how many kernels a layer fuses or splits.
+    """
+
+    def __init__(self, factories, bundle):
+        sources = {(f.identity["module"], f.identity["qualname"]): f.source for f in factories.values()}
+        for module, group in (bundle or {}).get("modules", {}).items():
+            for key, item in group["definitions"].items():
+                if item["source"]:
+                    if (module, key) in sources:
+                        raise ValueError("duplicate definition in revision")
+                    sources[module, key] = item["source"]
+        self.offsets = {}
+        parts, offset = [], 0
+        for name, source in sorted(sources.items()):
+            self.offsets[name] = offset
+            part = source + "\n\n"
+            parts.append(part)
+            offset += part.count("\n")
+        text = "".join(parts)
+        self.filename = "<ascend-hr-" + sha256(text.encode()).hexdigest() + ".py>"
+        self.pin = _pin(self.filename, text)
+
+    def parse(self, module, key, text):
+        tree = ast.parse(text)
+        if len(tree.body) != 1:
+            raise ValueError("expected exactly one live declaration")
+        return ast.increment_lineno(tree, self.offsets[module, key])
+
+
 def _module(candidate):
     filename = "<rsi_" + candidate.digest + ".py>"
     source = candidate.payload.decode("utf-8")
@@ -79,20 +116,31 @@ def build_family(plan, sites, *, standby=None, prior=None, roots=()):
         raise ValueError("missing or incorrect signed snapshot")
     if methods is None:
         methods = ((plan.targets, getattr(mod, "__rsi_method__", None)),)
-    elif (type(methods) is not tuple or not (1 if definitions else 2) <= len(methods) <= 8
-          or hasattr(mod, "__rsi_method__")):
+    elif (type(methods) is not tuple or hasattr(mod, "__rsi_method__")
+          or not (1 if definitions else 2) <= len(methods) <= (len(plan.targets) if definitions else 8)):
         raise ValueError("invalid forward group")
     engine = definitions and bool(sites) and all(key.startswith("engine.scheduler.") for key in sites)
     local = local_targets(plan.targets, engine)
     if not local or tuple(sorted(key for paths, _ in methods for key in paths)) != plan.targets:
         raise ValueError("signed receiver set does not match the plan")
-    factories = {}
+    factories, file_hashes = {}, {}
+    # Start from the actual runtime methods. An outside alias of the same
+    # symbol must still invalidate the signed receiver set.
+    by_symbol = {}
+    if definitions and len(methods) > 1:
+        for path, target in sites.items():
+            method = target.method
+            symbol = getattr(method, "__module__", None), getattr(method, "__qualname__", None)
+            by_symbol.setdefault(symbol, {})[path] = target
     for paths, prepare in methods:
         if not callable(prepare) or not hasattr(prepare, "identity"):
             raise ValueError("expected a frozen method edit")
         if paths and not local_targets(paths, engine):
             continue
-        if not paths or tuple(find_targets(sites, prepare.identity, None)) != paths:
+        candidates = sites
+        if by_symbol:
+            candidates = by_symbol.get((prepare.identity["module"], prepare.identity["qualname"]), {})
+        if not paths or tuple(find_targets(candidates, prepare.identity, None, file_hashes=file_hashes)) != paths:
             raise ValueError("matching model receivers changed since planning")
         if factories.keys() & set(paths):
             raise ValueError("overlapping model receiver sets")

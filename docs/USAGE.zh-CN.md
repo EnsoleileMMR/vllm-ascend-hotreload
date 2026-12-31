@@ -72,7 +72,7 @@ hr try --target dev --request-id exp-01
 | `performance.verdict=REGRESSION` 或 `INCONCLUSIVE` | 分别表示性能退化或证据不足。不要标记为优化成功 |
 | `REJECTED` 且 `outcome=NOT_HIT` | 确认已恢复，换成能触发目标分支的[自定义负载](WORKLOAD.zh-CN.md)后用新 ID 再试 |
 | `REJECTED` 且 `outcome=ACCURACY_FAILED` | 检查 `matches_before` 及完整证据。若预期语义改变，先准备[独立冷启动参考](RESTART_EQUIVALENCE.zh-CN.md) |
-| `COLD_START_REQUIRED` | 读取 `blockers`，当前更新路线不能安全执行。服务不会自动重启 |
+| `PLAN_UNRESOLVED` / `AGENT_DECISION_REQUIRED` | 读取 `blockers` 和原始查找结果。自动规划未完成，服务不会自动重启 |
 | `BUSY`、`IN_PROGRESS` 或通信中断 | 先查现有会话和回执。重试同一请求要复用 `--session`、`--request-id` 及原始参数 |
 | `RECOVERY_REQUIRED` | 停止继续写入，保留现场并核对回执，不能假定已恢复 |
 | `STALE_SESSION` 或 `STALE_REVISION` | 重新执行 `hr` 读取现状，禁止把过期发布命令用于新实例 |
@@ -132,7 +132,7 @@ hr rollback
 
 在下方托管服务上使用 `plan --worktree /work/edits --restart-equivalent`。控制器先检查整份差异。可原地更新的方法会保留原函数对象，已有实例、事先保存的方法引用和后续新建实例都能使用新实现。临时探针在恢复接单前移除，并再次校验推理结果。
 
-没有新版参考时，工具要求校验结果与旧版相同。允许改变输出时，用 `--boot-worktree` 独立启动新版，生成 `restart-reference`，再把经审核的记录交给热服务。改到构造函数等启动逻辑会返回 `COLD_START_REQUIRED`，不会只发布一部分。[分步操作和实机结果](RESTART_EQUIVALENCE.zh-CN.md)
+没有新版参考时，工具要求校验结果与旧版相同。允许改变输出时，用 `--boot-worktree` 独立启动新版，生成 `restart-reference`，再把经审核的记录交给热服务。若构造函数改动没有可用的重建方案，自动规划会返回 `PLAN_UNRESOLVED`，不会只发布一部分。[分步操作和实机结果](RESTART_EQUIVALENCE.zh-CN.md)
 
 ### 托管模式快速开始
 

@@ -34,7 +34,7 @@ async def _inspect(path, slots, timeout):
             if type(members) is not list or not all(type(m) is dict for m in members):
                 raise ValueError("invalid controller membership")
             row = {"target": key, "code": reply["code"], "api_count": len(members)}
-            for field in ("revision", "session", "pending_recovery", "workspace", "operation"):
+            for field in ("revision", "session", "pending_recovery", "workspace", "operation", "policy", "native_pid", "runtime"):
                 if field in reply:
                     row[field] = reply[field]
             for field in ("topology", "serving_port"):

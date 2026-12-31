@@ -5,7 +5,12 @@ umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 dir=${1:?private output directory}
 tiles=(256 512)
-if (( $# > 1 )); then
+if (( $# == 2 )) && [[ -d "$2" && -f "$1/csrc/hc_kernel.asc" && -f "$1/csrc/hc_module.cpp" ]]; then
+    # hr serve --native-builder supplies isolated source and output directories.
+    here="$1/csrc"
+    dir="$2"
+    tiles=(256)
+elif (( $# > 1 )); then
     [[ $# == 2 && ( $2 == 256 || $2 == 512 ) ]] || { echo "expected tile 256 or 512" >&2; exit 2; }
     tiles=("$2")
 fi

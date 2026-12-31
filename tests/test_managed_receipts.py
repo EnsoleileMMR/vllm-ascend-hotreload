@@ -44,6 +44,20 @@ class ReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.path.mkdir(mode=0o700)
         self.records = Records(self.path)
 
+    def test_interrupted_evaluation_reports_both_inner_receipts(self):
+        self.records.save("eval", "f", dict(code="IN_PROGRESS", request_id="eval",
+                          evaluation=dict(publication="apply", planned_rollback="undo")))
+        self.records.save("apply", "a", dict(code="COMMITTED", request_id="apply", revision=3))
+        result = archived("dev", "s-old", "eval")
+        self.assertEqual(result["related_receipts"]["publication"]["revision"], 3)
+        self.assertEqual(result["related_receipts"]["rollback"]["code"], "UNKNOWN_REQUEST")
+        self.records.save("undo", "b", dict(code="ROLLED_BACK", request_id="undo",
+                                            revision=4, restored_revision=2))
+        result = archived("dev", "s-old", "eval")
+        self.assertEqual(result["related_receipts"]["rollback"]["restored_revision"], 2)
+        self.assertEqual(result["code"], "RECOVERY_REQUIRED")
+        self.assertFalse(result["live_revision_verified"])
+
     def test_archive_does_not_upgrade_incomplete_decisions(self):
         self.records.save("write", "f", {"code": "IN_PROGRESS", "decision": "commit", "request_id": "write"})
         result = archived("dev", "s-old", "write")

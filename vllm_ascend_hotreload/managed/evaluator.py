@@ -143,7 +143,7 @@ async def measure(c, repeats, *, tokens=16, workload=None):
             "output_digest": hashes[0], "stable_output": len(set(hashes)) == 1}
 
 
-def evaluate(original, candidate, restored, *, legacy=False):
+def evaluate(original, candidate, restored, *, legacy=False, operator_only=False, unexercised=()):
     """Require separation from both baseline ranges. No statistical significance claim."""
     runs = (original, candidate, restored)
     base, new, end = [x["summary"]["tokens_s"] for x in runs]
@@ -160,7 +160,7 @@ def evaluate(original, candidate, restored, *, legacy=False):
     ok = recovery_ok and candidate["stable_output"] and candidate["output_digest"] == original["output_digest"]
     if not ok:
         verdict = "OUTPUT_MISMATCH"
-    elif drift > 5 or (not legacy and abs(gain) <= floor):
+    elif unexercised or operator_only or drift > 5 or (not legacy and abs(gain) <= floor):
         verdict = "INCONCLUSIVE"
     elif new["min"] > max(base["max"], end["max"]):
         verdict = "IMPROVEMENT"
@@ -168,7 +168,9 @@ def evaluate(original, candidate, restored, *, legacy=False):
         verdict = "REGRESSION"
     else:
         verdict = "INCONCLUSIVE"
+    reason = "BRANCH_NOT_EXERCISED" if unexercised else "OPERATOR_NOT_ON_SERVING_PATH"
     return {"before": original, "candidate": candidate, "restored": restored, "output_match": ok,
+            **({"reason": reason} if ok and (unexercised or operator_only) else {}),
             "recovery_match": recovery_ok, "baseline_drift_pct": drift, "gain_pct": gain,
             **({} if legacy else {"min_effect_pct": floor}),
             "metric": ("workload_wave_tokens_s" if "workload_id" in original else
@@ -176,7 +178,7 @@ def evaluate(original, candidate, restored, *, legacy=False):
             "verdict": verdict}
 
 
-def confirmed_group(report, repeats, replicas, workload=None, *, single=False):
+def confirmed_group(report, repeats, replicas, workload=None, *, single=False, operator_only=False, unexercised=()):
     """Recompute an all-core benchmark verdict before using the leader's receipt."""
     metric = "workload_wave_tokens_s" if workload else "single_stream_tokens_s" if single else "dp_wave_tokens_s"
     if type(report) is not dict or report.get("metric") != metric:
@@ -215,6 +217,7 @@ def confirmed_group(report, repeats, replicas, workload=None, *, single=False):
                     v = sample[k]
                     if v is not None and (type(v) not in (int, float) or not 0 <= v <= elapsed):
                         return False
-        return report["output_match"] is True and evaluate(*phases) == report
+        return (report["output_match"] is True and
+                evaluate(*phases, operator_only=operator_only, unexercised=unexercised) == report)
     except (IndexError, KeyError, TypeError, ValueError, OverflowError):
         return False

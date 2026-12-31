@@ -56,6 +56,35 @@ def _capacity(scheduler) -> tuple[int, int]:
     )
 
 
+def step_idle(core) -> bool:
+    """Called in a serialized engine utility, never inside model execution."""
+    queue = core.batch_queue
+    if queue:
+        return False
+    missing = object()
+    deferred = getattr(core, "deferred_step", missing)
+    if deferred is not missing:
+        return deferred is None
+
+    # Some engines finish the deferred sample inside step_with_batch_queue
+    # and append its future before returning to the utility loop. Absence
+    # of a field alone does not prove this. Check the actual bound step.
+    from types import MethodType
+    step = getattr(core, "step_fn", None)
+    name = "step" if queue is None else "step_with_batch_queue"
+    if (type(step) is not MethodType or step.__self__ is not core
+            or step.__func__ is not getattr(type(core), name, None)):
+        return False
+    code = step.__func__.__code__
+    names = code.co_names
+    if "deferred_step" in names or "update_from_output" not in names:
+        return False
+    if queue is None:
+        return "_wait_for_output" in names and "execute_model" in names
+    return ("deferred_scheduler_output" in code.co_varnames and "sample_tokens" in names
+            and "appendleft" in names and "batch_queue" in names)
+
+
 @_inspection()
 def _drained(core) -> bool:
     # Both abort and wait cause PAUSED_NEW. A paused scheduler also excludes
@@ -79,8 +108,7 @@ def _drained(core) -> bool:
         return False
     return not (
         core.has_work()
-        or core.batch_queue
-        or core.deferred_step is not None
+        or not step_idle(core)
         or scheduler.requests
         or scheduler.num_waiting_for_streaming_input
         or any(scheduler.get_request_counts())

@@ -1,5 +1,7 @@
 # 一次更新 Python 调用方和 Triton 算子
 
+要把一层的多个算子融合、拆分或换到其他后端，可以直接提交一份完整修改。参见[跨文件 60→5 的执行路径替换](LAYER-REPLACEMENT.zh-CN.md)和[试用后如何判断资源是否释放](DEVICE-PROGRAMS.zh-CN.md)。
+
 在隔离的 Linux 研发服务上使用。编辑区和原生制品都必须可信，候选在推理进程内执行。下例沿用原生启动参数，在已安装包以外创建编辑区。示例代码取自 V2 Model Runner 的填充掩码场景，用于演示真实命中和回滚，性能收益需要测量。
 
 ```bash
@@ -63,6 +65,14 @@ hr rollback --target exp
 - 原生映像可能被设备程序引用，回滚只恢复绑定。管理状态的 `memory` 中，`active_extensions`、`staged_extensions`、`rollback_extensions`、`unclaimed_extensions` 和 `failed_extensions` 分别表示当前使用、准备中、仅供回滚、无版本引用和加载失败的映像数。`resident_image_bytes` 是制品字节数，不能用作 RSS 或显存读数。`coverage.min_extension_slots_free` 表示各 Worker 中最少的剩余扩展槽位。
 
 新路径已用 CPU 回归覆盖调用关系、版本切换、异常恢复和证据缺失。真实设备的编译、回放和内存回收仍需在目标部署验证。
+
+### 直接调用预编译程序时调整分块
+
+以 KDA 的 `StateCopyJitKernel` 为例，执行器缓存每个编译键对应的程序和常量，调用方用 `compiled[grid](..., *constants)` 发射。可以在 `compile` 中调整编译参数，或同时给 Kernel 增加尾部 `tl.constexpr` 参数，并返回匹配的新常量元组。涉及 Grid 的变化也需要同步修改正常的调用逻辑。
+
+热加载会在私有执行器中重建所有已有编译键，借助 Triton 的 `program.src.fn`、`signature` 和 `constants` 核对新声明、常量位置、值和类型。实际发射时再次核对参数。旧表保留用于恢复。任一键缺少新常量的编译证据、调用方还在传旧值或外部保存了无法迁移的裸程序时，工具会拦截相应操作。初始化阶段固化的网格、编译键结构和外部注册状态需要分别处理。
+
+这条路径已核对镜像内 KDA 源码，并用 CPU 模拟完成重建、发射和逐层恢复。尚未在真实 KDA 负载上验证。
 
 ## 调度器源码
 
@@ -156,6 +166,8 @@ hr try --request-id hc-joint
 ```
 
 在修改的 Python 文件顶层加入 `from rsi_hc import apply_into as hc_native_into`，在真实函数中直接调用 `hc_native_into(x, block, scales, result)`。HC 示例的输入和输出均是当前 NPU 上连续、32 字节对齐的 FP32 张量。形状分别是 `[R,C,P]`、`[R,P]`、`[R,C]`、`[R,C,P]`，P 是 8 的倍数。输出独立分配，结果按原逻辑转换到残差类型。保留不符合条件时的原有实现。
+
+同样的 Python 调用也可使用 [分离式设备程序构建](DEVICE-PROGRAMS.zh-CN.md)，直接修改源码并运行 `hr try`。此时由可信配方输出 `.hrp` 和清单，Worker 复用 Host 入口并管理逐版本的设备程序。
 
 其他算子可自行提供 `rsi_` 前缀的独立模块和任意直接入口，无需修改插件。构建端在 `$BUILDS` 放置仅所有者可读写的 `<sha256>.so` 与 `<sha256>.json`。编辑区 `hr-ops/<模块名>.json` 保存相同的清单。示例中要将占位值换为二进制的 64 位小写十六进制 SHA256。
 

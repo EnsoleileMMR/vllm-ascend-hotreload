@@ -236,6 +236,19 @@ class Quick(unittest.TestCase):
         self.assertEqual(data["executor_calls"], {"model.forward": [0, 1]})
         self.assertEqual(data["compiled_programs"], 8)
 
+    def test_recording_counts_distinct_expected_programs_across_workers(self):
+        graph = {"shapes": [1, 4], "descriptors": {
+            str(n): {"owner": "target", "kind": "full", "num_tokens": n, "fields": {"num_tokens": n}}
+            for n in (1, 4)}}
+        workers = [{"graph": graph}, {"graph": graph}]
+        stats = [{"joint": {"in_graph": ["f"], "launches": {"f": 500},
+                            "recordings": {"1": {"f": 80}, "4": {"f": hits}, "8": {"f": 12}}}}
+                 for hits in (1, 0)]
+        self.assertEqual(quick._recorded_programs(workers, stats, None), {"f": {"expected": 4, "hit": 3}})
+        self.assertEqual(quick._recorded_programs(workers, stats, ["unknown"]), {})
+        stats[1] = {}
+        self.assertEqual(quick._recorded_programs(workers, stats, None), {"f": {"expected": 4, "hit": 2}})
+
     def test_no_partial_change_or_invalid_arguments(self):
         reply = {"code": "COLD_START_REQUIRED", "source": {
             "blockers": [{"code": "INITIALIZER_DEPENDENCY"}], "next_action": "serve --boot-worktree DIR"}}

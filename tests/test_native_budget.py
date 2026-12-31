@@ -30,6 +30,83 @@ class NativeBudgetTest(unittest.TestCase):
         payload = self.data if data is None else data
         return native.materialize(abi, sha256(payload).hexdigest(), payload)
 
+    def test_small_images_need_live_headroom_after_reserved_count(self):
+        pool = extensions.ImagePool()
+        with patch.object(extensions, "_RESIDENT", pool), patch(
+                "vllm_ascend_hotreload.live.resource_budget.native_headroom") as budget:
+            budget.side_effect = ValueError("unknown headroom")
+            for n in range(8):
+                data = self.data + bytes([n])
+                extensions.load_image("rsi_a", sha256(data).hexdigest(), data)
+            budget.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "headroom"):
+                extensions.load_image("rsi_a", self.key, self.data)
+            self.assertEqual(len(pool), 8)
+            budget.side_effect = None
+            budget.return_value = {"host_available_bytes": 2**30}
+            extensions.load_image("rsi_a", self.key, self.data)
+            self.assertEqual(pool.loads[self.key]["host_available_bytes"], 2**30)
+            budget.side_effect = RuntimeError("must not check on reuse")
+            self.assertIs(extensions.load_image("rsi_a", self.key, self.data), self.module)
+            self.assertEqual(len(pool), 9)
+
+    def test_authenticated_split_host_uses_immutable_views(self):
+        from .test_device_programs import package
+        from vllm_ascend_hotreload.live.bundle import unpack
+        row, payload = package()
+        host, binary = unpack(memoryview(payload), row)
+        self.assertIs(host.obj, payload)
+        self.assertIs(binary.obj, payload)
+        pool = extensions.ImagePool()
+        for view in (host, memoryview(bytes(host))):
+            self.assertIs(extensions.load_image(row["module"], extensions.host_digest(row), view,
+                                               cache=pool), self.module)
+        self.loader.assert_called_once()
+        with self.assertRaises(ValueError):
+            extensions.load_image(row["module"], extensions.host_digest(row),
+                                  memoryview(bytearray(host)).toreadonly(), cache=pool)
+
+    def test_byte_and_count_caps_apply_to_the_whole_group(self):
+        pool = extensions.ImagePool()
+        pool.update({str(n): object() for n in range(8)})
+        pool.sizes.update(dict.fromkeys(pool, 64 * 1024**2 - 1))
+        with patch.object(extensions, "_RESIDENT", pool):
+            with self.assertRaisesRegex(ValueError, "aggregate"):
+                extensions._admit({"x": 5, "y": 4})
+            pool.update({str(n): None for n in range(8, extensions._LIMIT - 1)})
+            with self.assertRaisesRegex(ValueError, "count"):
+                extensions._admit({"x": 1, "y": 1})
+            self.loader.assert_not_called()
+
+    def test_host_headroom_checks_both_and_rejects_unknown_memory(self):
+        from vllm_ascend_hotreload.live import resource_budget as budget
+        mib = budget.MIB
+        with (patch.dict(sys.modules, {"torch": SimpleNamespace(npu=Mock())}),
+              patch.dict("os.environ", {"RSI_LIVE_MIN_FREE_MIB": "256"}),
+              patch.object(budget, "_host_headroom", return_value=300*mib) as host,
+              patch.object(budget, "_free_hbm", return_value=300*mib) as hbm):
+            self.assertEqual(budget.native_headroom(20*mib)["required_bytes"], 276*mib)
+            host.return_value = 257*mib
+            with self.assertRaisesRegex(ValueError, "headroom"):
+                budget.native_headroom(10*mib)
+            host.return_value = 300*mib
+            for free in (None, 256*mib):
+                hbm.return_value = free
+                with self.assertRaisesRegex(ValueError, "headroom"):
+                    budget.native_headroom(10*mib)
+
+    def test_native_diagnostic_distinguishes_binding_from_invocation(self):
+        from vllm_ascend_hotreload.managed.quick import compact
+        info = {"host_sha256": self.key, "entry": "test", "reused": False, "bind_s": .1}
+        row = {"host_images": {"m.fn": info}, "helpers": {"m.fn": 0}}
+        observations = extensions.binding_evidence([{"rank": 3, "active": {"stats": {"joint": row}}}])
+        out = compact({"code": "REJECTED", "evidence": {"outcome": "NOT_HIT",
+                                                         "native_observation": observations}})
+        self.assertEqual(out["unreached_native_entries"], ["m.fn"])
+        self.assertEqual(out["native_observation"][0]["host_calls"], 0)
+        self.assertEqual(out["native_observation"][0]["rank"], 3)
+        self.assertNotIn("device_programs", out)
+
     def test_preflight_checks_all_names_and_poisoned_images_before_loading(self):
         artifacts = {"one": {"module": "rsi_a"}, "two": {"module": "rsi_b"}}
         pool = extensions.ImagePool()

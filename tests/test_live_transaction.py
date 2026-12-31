@@ -21,6 +21,7 @@ import httpx
 from fastapi import FastAPI
 import torch
 
+from tests.cpu_deployment import deployment as cpu_deployment
 from tests.test_live_scheduler import Core
 from vllm_ascend_hotreload import live_scheduler
 from vllm_ascend_hotreload.live import plugin, transaction, worker
@@ -435,7 +436,6 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
 
     async def test_worktree_plan_is_frozen_and_executes_on_both_ranks(self):
         from tests.test_worktree import new_checkout
-        from vllm_ascend_hotreload.managed.controller import Controller as Deployment
         from vllm_ascend_hotreload.managed.source import Workspace
         from vllm_ascend_hotreload.managed.endpoint import ManagedEndpoint
         root, repo, path, original = new_checkout(self, Model)
@@ -447,7 +447,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             endpoint.control = self.control
             endpoint.info = {"topology": {"tp": 2}, "features": {}, "restrictions": []}
             endpoint.instance = self.control.instance
-            deployment = Deployment(root, source)
+            deployment = cpu_deployment(root, source)
 
             async def discover():
                 return [(None, await endpoint.handle({"action": "snapshot"}))]
@@ -482,7 +482,6 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
 
     async def _group_plan(self, shapes, *, ref=None):
         from tests.test_worktree import new_checkout
-        from vllm_ascend_hotreload.managed.controller import Controller as Deployment
         from vllm_ascend_hotreload.managed.source import Workspace
         from vllm_ascend_hotreload.managed.endpoint import ManagedEndpoint
         root, repo, path, original = new_checkout(self, Block)
@@ -497,7 +496,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         endpoint.control = self.control
         endpoint.info = {"topology": {"tp": 2}, "features": {}, "restrictions": []}
         endpoint.instance = self.control.instance
-        deployment = Deployment(root, source)
+        deployment = cpu_deployment(root, source)
 
         async def discover():
             return [(None, await endpoint.handle({"action": "snapshot"}))]

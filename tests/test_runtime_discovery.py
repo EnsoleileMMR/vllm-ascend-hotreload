@@ -125,6 +125,54 @@ class Report(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "owner replaced"):
             discovery.check_owners(self.runner, None, [member])
 
+    def test_registered_warmup_singleton_tracks_live_launch_and_rollback(self):
+        before = BASE + """
+class Launcher:
+    def __call__(self, x):
+        tile = 1024
+        return x // tile
+LAUNCH = Launcher()
+"""
+        self.load(before, before.replace("tile = 1024", "tile = 512"))
+        owner = self.module.LAUNCH
+        self.assertFalse(self.lookup(graphs=True)[0])
+        name = "vllm.model_executor.warmup.jit_warmup"
+        sys.modules[name] = types.SimpleNamespace(JitWarmupRegistry=types.SimpleNamespace)
+        sys.modules[name + "_triton_helper"] = types.SimpleNamespace(VllmTritonJitKernel=self.module.Launcher)
+        table = {owner: [((), {})]}
+        self.runner.vllm_config = config = object()
+        registry = self.runner.jit_warmup_registry = types.SimpleNamespace(vllm_config=config, _registrations=table)
+        owner._compiled_cache = {}
+        sites, report = self.lookup(graphs=True)
+        self.assertEqual(len(sites), 1, report)
+        label, target = next(iter(sites.items()))
+        self.assertTrue(label.startswith("model._jit_") and label.endswith(".__call__"))
+        self.assertTrue(target.in_model)
+        self.assertEqual(report["process"]["level"], "L2")
+        change = self.change(sites)
+        change.install()
+        try:
+            self.assertEqual(owner(1024), 2)
+            self.assertEqual(change.calls, 1)
+            discovery.check_owners(self.runner, None, change.members)
+            registry._registrations = {}
+            with self.assertRaisesRegex(ValueError, "owner replaced"):
+                discovery.check_owners(self.runner, None, change.members)
+        finally:
+            registry._registrations = table
+            change.restore()
+        self.assertEqual(owner(1024), 1)
+        self.module.LAUNCH = self.module.Launcher()
+        self.assertFalse(self.lookup(graphs=True)[0])
+        self.module.LAUNCH = owner
+        for attr, value in (("_warming", True), ("_compiled_cache", {1: object()})):
+            with patch.object(owner, attr, value, create=True):
+                self.assertFalse(self.lookup(graphs=True)[0])
+        registry.vllm_config = object()
+        self.assertFalse(self.lookup(graphs=True)[0])
+        registry.vllm_config = self.runner.vllm_config = None
+        self.assertFalse(self.lookup(graphs=True)[0])
+
     def test_classmethod_updates_cached_class_and_instance_dispatch(self):
         before = BASE.replace("    def adjust(self, x):", "    @classmethod\n    def adjust(cls, x):")
         self.load(before, before.replace("x + 4", "x + 9"))
@@ -153,6 +201,153 @@ class Report(unittest.TestCase):
         self.assertEqual(report["process"]["level"], "L2")
         self.assertIn("model.helper.adjust", report["process"]["references"])
         self.assertTrue(next(iter(sites.values())).in_model)
+
+    def _import_function(self, name):
+        other = types.ModuleType("vllm_ascend.user_of_kernel")
+        path = self.root / "caller.py"
+        path.write_text(f"from {NAME} import {name}\n")
+        other.__file__ = str(path)
+        setattr(other, name, getattr(self.module, name))
+        sys.modules[other.__name__] = other
+        return other
+
+    def test_live_patch_provider_is_bound_and_observed_per_model_layer(self):
+        before = BASE + ("\ndef patched_forward(self, x):\n    return x + 12\n"
+                         "Model.forward = patched_forward\n")
+        self.load(before, before.replace("x + 12", "x + 14"))
+        model = self.runner.model
+        model.child = self.module.Model()
+        self.npu.is_initialized = lambda: False
+        self.npu.is_current_stream_capturing = lambda: True
+        saved = model.child.forward
+        sites, report = self.lookup(graphs=True)
+        self.assertEqual(set(sites), {"model.forward", "model.child.forward"}, report)
+        worker = report["process"]
+        self.assertEqual(worker["level"], "L2")
+        host = discovery.process("api", self.identity, [])
+        host["pid"] += 1
+        self.assertTrue(host["forward_provider"])
+        self.assertFalse(definition_plan._foreign_dependency([host, worker], "worker"))
+        for update in ({"operator_user": True}, {"device_uninitialized": False},
+                       {"forward_provider": "other"}, {"references": ["api.forward"]}):
+            self.assertTrue(definition_plan._foreign_dependency([{**host, **update}, worker], "worker"))
+        self.assertTrue(definition_plan._foreign_dependency([host, worker, {"role": "worker"}], "worker"))
+        self.assertFalse(self.lookup(graphs=True, compiled=True)[0])
+        patch = self.change(sites)
+        patch.install()
+        self.assertEqual((model.forward(2), saved(3)), (16, 17))
+        self.assertEqual(patch.stats()["member_calls"], [1, 1])
+        self.assertEqual(patch.capture_calls, 2)
+        patch.seal()
+        self.assertEqual(saved(3), 17)
+        patch.restore()
+        self.assertEqual(saved(3), 15)
+        model.child.forward = lambda x: x
+        self.assertEqual(self.lookup()[1]["diagnostics"][0]["reason"], "INSTANCE_OVERRIDE")
+
+    def test_patch_provider_requires_an_actual_model_and_same_live_binding(self):
+        before = BASE + ("\ndef patched_forward(self, x):\n    return x + 12\n"
+                         "Model.forward = patched_forward\n")
+        self.load(before, before.replace("x + 12", "x + 14"))
+        model = self.runner.model
+        other = self.module.Model()
+        self.runner.unowned = other
+        self.assertFalse(self.lookup()[0])
+        del self.runner.unowned
+        sites, _ = self.lookup()
+        old = model.forward
+        self.module.Model.forward = lambda *args: 3
+        self.assertFalse(source.matches(old, self.identity))
+        self.assertFalse(self.lookup()[0])
+        with self.assertRaises(ValueError):
+            self.change(sites)
+
+    def test_jit_entry_needs_exact_import_and_idle_host(self):
+        before = BASE + "\ndef launch(x):\n    return x + 5\n"
+        self.load(before, before.replace("x + 5", "x + 9"))
+        other = self._import_function("launch")
+        self.assertFalse(self.lookup(graphs=True)[0])
+        self.identity["jit_entry"] = True
+        eager, report = self.lookup(graphs=False)
+        self.assertTrue(eager, report)
+        self.assertTrue(report["process"]["graph_sensitive"])
+        self.assertFalse(self.lookup(graphs=True, compiled=True)[0])
+        sites, row = self.lookup(graphs=True)
+        self.assertTrue(sites, row)
+        self.assertTrue(next(iter(sites.values())).in_model)
+        self.assertEqual(row["process"]["direct_imports"], [other.__name__])
+        self.npu.is_initialized = lambda: False
+        host = discovery.process("api", self.identity, [])
+        host["pid"] += 1
+        self.assertFalse(definition_plan._foreign_dependency([host, row["process"]], "worker"))
+        for update in ({"operator_user": True}, {"device_uninitialized": False}, {"jit_entry": "different"}):
+            self.assertTrue(definition_plan._foreign_dependency([{**host, **update}, row["process"]], "worker"))
+        other.alias = other.launch
+        self.assertFalse(self.lookup(graphs=True)[0])
+        del other.alias
+        for code in ("launch = None", "saved = launch(1)", "def run(x=launch(1)): pass"):
+            Path(other.__file__).write_text(f"from {NAME} import launch\n{code}\n")
+            self.assertFalse(self.lookup(graphs=True)[0])
+
+    def test_step_jit_shares_a_verified_import_with_its_local_driver(self):
+        before = "def score(x):\n    return x + 7\n" + BASE.replace("self.helper.adjust(x)", "external(x)")
+        self.load(before, before.replace("x + 7", "x + 9"))
+        self.identity["jit_entry"] = True
+        other = self._import_function("score")
+        exec("def external(x): return score(x)", vars(other))
+        self.module.external = other.external
+        sites, report = self.lookup(graphs=True)
+        self.assertTrue(sites, report)
+        worker = dict(report["process"], worker_owner="local")
+        host = dict(discovery.process("engine", self.identity, []), worker_owner="local")
+        self.assertEqual(worker["jit_entry"], NAME + ".score")
+        self.assertFalse(worker["graph_sensitive"])
+        self.assertEqual(worker["direct_imports"], [other.__name__])
+        self.assertFalse(definition_plan._foreign_dependency([host, worker], "worker"))
+        for diff in ({"worker_owner": "stale"}, {"operator_user": True}, {"jit_entry": "other"}):
+            self.assertTrue(definition_plan._foreign_dependency([{**host, **diff}, worker], "worker"))
+        other.alias = other.score
+        self.assertFalse(self.lookup(graphs=True)[0])
+
+    def test_sampling_override_requires_registered_and_installed_implementation(self):
+        before = "def score(x):\n    return x + 7\n" + BASE.replace("self.helper.adjust(x)", "platform_score(x)")
+        self.load(before, before.replace("x + 7", "x + 9"))
+        self.identity["jit_entry"] = True
+        class KernelOverride:
+            def __call__(self, x):
+                return self._impl(x)
+        dispatcher = types.ModuleType("vllm.triton_utils.dispatcher")
+        upstream = types.ModuleType("vllm.sample")
+        table = types.ModuleType("vllm_ascend.triton_kernel_overrides")
+        for mod in (dispatcher, upstream, table):
+            sys.modules[mod.__name__] = mod
+        table.__file__ = str(self.root / "table.py")
+        Path(table.__file__).write_text(
+            f"from {NAME} import score\nTRITON_KERNEL_OVERRIDES: dict = {{'vllm.sample.score': score}}\n")
+        target = table.score = self.module.score
+        wrapper = self.module.platform_score = upstream.score = KernelOverride()
+        wrapper._impl = wrapper.func = target
+        table.TRITON_KERNEL_OVERRIDES = {"vllm.sample.score": target}
+        dispatcher.KernelOverride = KernelOverride
+        dispatcher._registry = {"vllm.sample.score": (abs, target)}
+        sites, report = self.lookup(graphs=True)
+        self.assertTrue(sites, report)
+        worker = dict(report["process"], worker_owner="local")
+        host = dict(discovery.process("engine", self.identity, []), worker_owner="local")
+        self.assertFalse(definition_plan._foreign_dependency([host, worker], "worker"))
+        self.assertIn("vllm.sample.score", worker["direct_imports"])
+        self.assertFalse(worker["graph_sensitive"])
+        change = self.change(sites)
+        change.install()
+        try:
+            self.assertEqual(upstream.score(2), 11)
+        finally:
+            change.restore()
+        self.assertEqual(upstream.score(2), 9)
+        for owner, attr, bad in ((dispatcher, "_registry", {}), (upstream, "score", abs),
+                                 (table, "TRITON_KERNEL_OVERRIDES", {})):
+            with patch.object(owner, attr, bad):
+                self.assertFalse(self.lookup(graphs=True)[0])
 
     def test_direct_dispatch_is_distinct_from_inlined_and_fake_functions(self):
         from vllm_ascend_hotreload.live.plan import classify
@@ -183,6 +378,15 @@ direct_register_custom_op(op_name="compute", op_func=run, fake_impl=fake, dispat
         self.npu.is_initialized = lambda: False
         cpu = discovery.process("engine", self.identity, [])
         self.assertTrue(cpu["module_function"] and cpu["device_uninitialized"])
+        # A second Worker revision must still verify the unmodified API
+        # registration against BOTH the initial function and file digests.
+        import hashlib
+        path = Path(sys.modules[self.identity["module"]].__file__)
+        successor = dict(self.identity, parent="v1", before="changed",
+                         host_before=self.identity["before"], file_hash=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(discovery.process("api", successor, [])["dispatcher"], schema)
+        for mismatch in ({"host_before": "wrong"}, {"file_hash": "wrong"}, {"file_hash": None}):
+            self.assertNotIn("dispatcher", discovery.process("api", {**successor, **mismatch}, []))
         self.assertTrue(definition_plan._foreign_dependency([cpu, row["process"]], "worker"))
         cpu["pid"] += 1
         self.assertFalse(definition_plan._foreign_dependency([cpu, row["process"]], "worker"))
@@ -226,6 +430,20 @@ direct_register_custom_op(op_name="compute", op_func=run, fake_impl=fake, dispat
         with patch.dict(sys.modules, {"vllm.another": other}):
             self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
         self.assertIsNone(discovery._dispatcher(self.module, "fake"))
+        imported = self._import_function("run")
+        self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
+        sites, row = self.lookup(graphs=True)
+        self.assertTrue(sites, row)
+        self.assertEqual(row["process"]["dispatcher"], schema)
+        self.assertEqual(row["process"]["direct_imports"], [imported.__name__])
+        change = self.change(sites)
+        change.install()
+        try:
+            self.assertEqual(imported.run(4), 13)
+        finally:
+            change.restore()
+        self.assertEqual(imported.run(4), 9)
+        del sys.modules[imported.__name__]
         before += "\ndef direct(x):\n    return run(x)\n"
         self.load(before, before.replace("x + 5", "x + 9"))
         self.assertFalse(self.lookup(compiled=True, graphs=True)[0])
@@ -599,8 +817,28 @@ class Stage:
         with self.assertRaises(ValueError):
             discovery.resolve_signed(grant, participant, paths)
 
+    def test_callable_instance_requires_an_actual_execution_path(self):
+        before = """class Sampler:
+    def __call__(self, x):
+        return x + 4
+""" + BASE.replace("self.helper.adjust(x)", "self.sampler(x)")
+        self.load(before, before.replace("x + 4", "x + 6", 1))
+        self.runner.sampler = sampler = self.module.Sampler()
+        saved = sampler.__call__
+        sites, row = self.lookup(graphs=True)
+        self.assertEqual(list(sites), ["runner.sampler.__call__"], row)
+        self.assertEqual(row["process"]["dependencies"]["step"], ["Runner.execute_model", "Sampler.__call__"])
+        revision = self.change(sites)
+        revision.install()
+        self.assertEqual((sampler(2), saved(2)), (8, 8))
+        revision.seal()
+        revision.restore()
+        self.assertEqual((sampler(2), saved(2)), (6, 6))
+        sampler.__call__ = lambda x: x
+        self.assertFalse(self.lookup(graphs=True)[0])
+
     def test_signed_paths_are_labels_not_object_expressions(self):
         for invalid in ("runner.__init__", "worker.__class__.do", "model.x[0].g", "api.fn", "runner.1",
-                        "runner.a..b", "runner.a/../b", "worker.thing()"):
+                        "runner.a..b", "runner.a/../b", "worker.thing()", "runner.__call__.invoke"):
             with self.subTest(path=invalid), self.assertRaises(ValueError):
                 definition_site([invalid], "f"*64)

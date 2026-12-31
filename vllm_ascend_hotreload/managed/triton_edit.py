@@ -69,6 +69,8 @@ def build_edit(site, identity, source):
         rebuilt[unit.name] = _fresh_kernel(owner, unit.definition, body, rebuilt)
     symbol = chain[-1].name
     kernel = rebuilt[symbol]
+    from ..live.triton_programs import attach
+    attach(kernel, launcher=symbol)
     # Keep sibling kernels native. Their dispatches must not count as proof
     # that this edited branch ran in a real canary or graph.
     launches = [replace(t, invoke=_invoke(kernel if t.symbol == symbol else t.resolve())) for t in targets]

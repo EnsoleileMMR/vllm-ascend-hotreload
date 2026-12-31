@@ -3,6 +3,11 @@ from dataclasses import dataclass
 from typing import Callable
 
 
+def capture_probe(torch):
+    """Observe actual stream capture even for a normally eager launcher."""
+    return getattr(getattr(torch, "npu", None), "is_current_stream_capturing", lambda: False)
+
+
 class NumericalMismatch(ValueError):
     """The candidate ran but changed at least one expected output."""
 
