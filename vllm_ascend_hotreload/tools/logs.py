@@ -50,7 +50,7 @@ def _load(folder, request_id, *, name="atomic"):
         return None
 
 
-def _last(folder, actions):
+def _last(folder, actions, following=None):
     # Only an explicit --last needs enumeration. The usual ID lookup is one file.
     stores = [private(private(folder / "atomic") / "transactions")]
     if actions == RECOVERY:
@@ -66,6 +66,11 @@ def _last(folder, actions):
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_size <= MAX_OUT,
                     "invalid receipt", "INVALID_RECEIPT")
             candidate = decode(f.read(MAX_OUT + 1))["result"]
+        if (following is not None and path.parent == stores[0] and candidate.get("action") == "collect"
+                and candidate.get("code") == "OBSERVED" and len(following) < 9):
+            ref = candidate.get("reference") or {}
+            if ref.get("kind") == "restored_parent" and ref.get("receipt_id"):
+                following.append((ref["receipt_id"], candidate["request_id"]))
         if path.parent != stores[0]:
             # Expiry's internal tx_id is not the client's apply request ID.
             if expired is None:
@@ -101,7 +106,7 @@ def _operation(folder, row):
     version = row.get("resident")
     out = pick(row, "request_id", "action", "tx_id", "code", "instance", "revision", "plan_id", "published",
                "resident", "gate_open", "isolated", "released", "admission_closed_ns", "rollback",
-               "receipt_mtime_ns", "reason")
+               "receipt_mtime_ns", "reason", "progress", "errors", "release_pending")
     out["state"] = "UNCONFIRMED"
     out["ranks"] = [pick(r, "rank", "binding", "epoch", "generation", "stage", "graph_ready", "probe_active")
                     for r in ranks]
@@ -166,17 +171,21 @@ def _link(operation, observed):
                      (operation.get("verification") or {}).get("evidence_ids", [])),
                 "different candidate or unlinked observation", "EVIDENCE_MISMATCH")
         return "CANDIDATE"
+    ref = observed.get("reference") or {}
+    restored = operation["code"] == "ROLLED_BACK" and ref.get("kind") == "restored_parent"
     require(operation.get("revision") == observed.get("revision") and operation.get("gate_open") is True
             and observed.get("published") == operation.get("published")
-            and observed["receipt_mtime_ns"] >= operation["receipt_mtime_ns"],
+            and (restored or observed["receipt_mtime_ns"] >= operation["receipt_mtime_ns"]),
             "different published revision", "EVIDENCE_MISMATCH")
     return "SAME_REVISION"
 
 
-def project(folder, kind, request_id, verify_id=None):
+def project(folder, kind, request_id, verify_id=None, *, detail=False):
+    following = []
     if request_id is None:
         require(verify_id is None, "supply request_id when linking an observation")
-        request_id = _last(folder, OBSERVE if kind == "verifier" else RECOVERY)
+        request_id = _last(folder, OBSERVE if kind == "verifier" else RECOVERY,
+                           following if kind == "rollback" else None)
     row = _load(folder, request_id)
     require(row, "unknown V3 request", "UNKNOWN_REQUEST")
     action = row.get("action")
@@ -184,11 +193,10 @@ def project(folder, kind, request_id, verify_id=None):
         kind = "rollback" if action in RECOVERY or row["code"] == "RESTORED_AFTER_ERROR" else "verifier"
     result = dict(schema="hr.log/1", kind=kind, code="LOG", session=folder.name, request_id=request_id,
                   live_now="NOT_QUERIED", source="RECEIPT")
-    if action in OBSERVE or verify_id is not None:
-        from ..verifier.v3.log import observation
     if action in OBSERVE and kind == "verifier":
+        from ..verifier.v3.log import observation
         require(verify_id is None, "supply verify_id only with an operation")
-        return dict(result, verification=observation(row))
+        return dict(result, verification=observation(row, detail=detail))
     if kind == "rollback" and row["code"] == "CANDIDATE_INSTALLED":
         ended = _load(folder, row["tx_id"], name="expired")
         require(ended, "no automatic recovery receipt for this apply", "NO_TERMINAL_RECEIPT")
@@ -201,21 +209,55 @@ def project(folder, kind, request_id, verify_id=None):
     require(allowed if kind == "rollback" else action in VERSION, "wrong log kind", "WRONG_OPERATION")
     operation = _operation(folder, row)
     result["operation"] = operation
+    if detail:
+        operation["evidence"] = pick(row, "transaction", "integrity", "participants", "cleanup", "timings_ns",
+                                     "verification", "impact", "missing", "cost", "receipt_id", "participant_count",
+                                     "data_recovery")
     if kind == "rollback":
-        from ..rollback.log import restoration
+        from ..rollback.log import linked, replay_summary, restoration
         result["rollback"] = restoration(row, operation["state"] in ("RELEASED", "RECOVERY_RECEIPT"))
+        if following and row.get("receipt_id") and result["rollback"]["restoration"] == "CONFIRMED":
+            # Reuse the existing --last enumeration. No look-ahead on an ID lookup.
+            verify_id = [rid for key, rid in reversed(following[:8]) if key == row["receipt_id"]] or None
+            if len(following) > 8:
+                result["following_truncated"] = True
     if verify_id is not None:
-        observed = _load(folder, verify_id)
-        require(observed, "unknown collect request", "UNKNOWN_REQUEST")
-        result.update(link=_link(row, observed), verification=observation(observed))
+        from ..verifier.v3.log import observation
+        ids = verify_id if isinstance(verify_id, (list, tuple)) else [verify_id]
+        require(1 <= len(ids) <= 8 and all(valid_id(i) for i in ids) and len(set(ids)) == len(ids)
+                and (kind == "rollback" or len(ids) == 1), "select up to eight distinct rollback observations")
+        evidence = []
+        for rid in ids:
+            observed = _load(folder, rid)
+            require(observed, "unknown collect request", "UNKNOWN_REQUEST")
+            result["link"] = _link(row, observed)
+            if kind == "rollback" and row["code"] == "ROLLED_BACK":
+                linked(row, observed)
+            evidence.append(observation(observed, detail=detail))
+        result["verification"] = evidence[-1]
+        if kind == "rollback":
+            result["association"] = "RESTORED_PARENT" if following else "EXPLICIT"
+            result["rollback"]["recheck"] = "LINKED"
+            if len(evidence) > 1:
+                result["verifications"] = evidence
+            if result["rollback"]["restoration"] == "CONFIRMED":
+                result["rollback"]["graph_replay"] = replay_summary(evidence)
     return result
 
 
-async def local(target, session, fn, *args, **kwargs):
+async def local(target, session, fn, *args, compact=False, detail=False, **kwargs):
     start = time.perf_counter_ns()
 
     def run():
-        return fn(session_folder(target, session), *args, **kwargs)
+        require(type(compact) is type(detail) is bool and not (compact and detail),
+                "select compact or detail, not both")
+        result = fn(session_folder(target, session), *args, detail=detail, **kwargs)
+        if compact:
+            from .log_views import compact as summarize
+            return summarize(result)
+        if detail and result.get("code") in ("LOG", "LOG_RECORDED"):
+            result["view"] = "detail"
+        return result
 
     try:
         result = await asyncio.to_thread(run)

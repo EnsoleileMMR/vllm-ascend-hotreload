@@ -512,6 +512,37 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
                          {(0, "HIT"), (1, "NOT_RECORDED")})
         self.assertEqual(self.client.calls["generate"], 0)
 
+    async def test_armed_rollback_base_replay_in_one_window(self):
+        self.serve((1, 2))
+        await self.publish()
+        point = (await self.call("rollback.status", "RECOVERY_STATUS"))["point_id"]
+        arm = await self.call("arm", "OBSERVER_ARMED", point_id=point, on="rollback",
+                              objects=["model.forward"], view_version=1, selection={"graph": ["capture"]})
+        rb = await self.call("rollback.execute", "ROLLED_BACK", point_id=point, observe_id=arm["observe_id"])
+        self.assertEqual(self.client.calls["generate"], 0)
+        options = dict(objects=["model.forward"], source="base", view_version=1, inputs=self.inputs,
+                       selection={"execution": "entry", "graph": ["capture", "replay", "route"]})
+        out = await self.call("collect", "OBSERVED", **options)
+        self.assertEqual(out["cost"]["requests"], 3)
+        self.assertEqual(self.client.calls["generate"], 3)
+        self.assertTrue(out["cleanup"]["confirmed"])
+        links = out["summary"]["graph"]["joins"]
+        self.assertEqual({(r["rank"], r["descriptor"]) for r in links}, {(i, d) for i in (0, 1) for d in ("1", "2")})
+        self.assertTrue(all(r["result"] == "HIT" and r["tx_id"] == rb["tx_id"]
+                            and r["binding"] == "base" and r["capture_window"] == arm["observe_id"]
+                            for r in links), links)
+        from vllm_ascend_hotreload.rollback.log import linked
+        from vllm_ascend_hotreload.contracts.messages import Invalid
+        linked(rb, out)
+        for field in ("tx_id", "generation", "epoch", "terminal", "program", "descriptor"):
+            with patch.dict(links[1], {field: "wrong"}), self.assertRaises(Invalid):
+                linked(rb, out)
+        self.control._atomic.captures[1]["origin"]["tx_id"] = "old"
+        stale = await self.call("collect", "OBSERVED", **options)
+        self.assertFalse(stale["requested"]["complete"])
+        self.assertFalse(any(r["rank"] == 1 and r["result"] == "HIT" for r in stale["summary"]["graph"]["joins"]))
+        self.assertTrue(self.gate.open)
+
     async def test_leaked_observer_never_opens(self):
         self.serve()
         await self.stage()

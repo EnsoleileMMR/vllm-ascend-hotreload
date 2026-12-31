@@ -115,7 +115,17 @@ class Restored:
         if graph:
             self.graphs.append(key)
 
-    def start(self, active=None, *, entries=None, only=None):
+    def body(self, method):
+        fn = getattr(method, "__func__", method)
+        if self.observe_body and inspect.isfunction(fn) and hasattr(fn, "__wrapped__"):
+            # Use exactly the same validated guard chain as Definitions.install_plain.
+            # Do not trust a user supplied __wrapped__ attribute or count guard-only calls.
+            from ..managed.source import _definition
+            return _definition(method)
+        return fn
+
+    def start(self, active=None, *, entries=None, only=None, observe_body=False):
+        self.observe_body = observe_body
         patch = self.patch
         joint = getattr(patch, "joint", None)
         if self.plan.kind == "triton":
@@ -160,10 +170,10 @@ class Restored:
                 if fallback:
                     continue
                 method = target.method
-                fn = getattr(method, "__func__", method)
+                fn = self.body(method) if monitor else getattr(method, "__func__", method)
                 if monitor and inspect.isfunction(fn):
                     code = fn.__code__
-                    self.identities.append((target, fn, code))
+                    self.identities.append((target, getattr(method, "__func__", method), fn, code))
                     receivers = by_code.setdefault(id(code), (fn, {}))[1]
                     if by_code[id(code)][0] is not fn:
                         raise ValueError("ambiguous restored receiver code")
@@ -325,7 +335,8 @@ class Restored:
 
     def close(self):
         self.stack.close()
-        for target, fn, code in self.identities:
+        for target, outer, fn, code in self.identities:
             method = target.method
-            if getattr(method, "__func__", method) is not fn or fn.__code__ is not code:
+            if (getattr(method, "__func__", method) is not outer
+                    or self.body(method) is not fn or fn.__code__ is not code):
                 raise RuntimeError("parent receiver changed during verification")

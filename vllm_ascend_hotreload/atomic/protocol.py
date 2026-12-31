@@ -147,8 +147,9 @@ def validate(op, data):
             require(op == "collect" and "tx_id" not in data and data.get("objects")
                     and checks & {"python.execution", "python.binding", "binding", "triton.binding",
                                   "triton.params", "triton.artifact", "triton.launch"}
-                    and not checks & {"triton.retired", "graph.capture", "graph.replay", "graph.binding"}
-                    and (data.get("selection") or not checks & (KERNEL | {"triton.binding"})),
+                    and "triton.retired" not in checks
+                    and (data.get("selection") or not checks & (KERNEL | {"triton.binding", "graph.capture",
+                                                                          "graph.replay", "graph.binding"})),
                     "base observations require explicit enrolled Worker targets")
         if source == "capture":
             require(checks <= STATIC | {"triton.params", "triton.artifact"} and checks & (KERNEL | {"graph.capture"}),

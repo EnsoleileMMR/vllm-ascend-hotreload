@@ -6,7 +6,7 @@ from unittest.mock import patch
 import unittest
 
 from . import test_atomic_v3 as fixture
-from vllm_ascend_hotreload.tools import Verifier, Rollback, OptimizationLog, render_log
+from vllm_ascend_hotreload.tools import Verifier, Rollback, OptimizationLog
 from vllm_ascend_hotreload.tools import logs, log_cli
 from vllm_ascend_hotreload.verifier.v3.log import observation
 
@@ -53,8 +53,9 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(log["link"], "CANDIDATE")
             self.assertEqual(log["verification"]["evidence_id"], r["evidence_id"])
             self.assertTrue(log["verification"]["wave"]["wave_ns"])
-            self.assertIn("已发布", render_log(log))
-            self.assertIn("调用了目标函数", render_log(r, style="brief"))
+            self.assertEqual(log["operation"]["code"], "COMMITTED")
+            self.assertTrue(any(a["check"] == "python.execution" and a["result"] == "HIT"
+                                for a in log["verification"]["answers"]))
             self.assertNotIn("prompts", json.dumps(log))
             self.assertEqual((await self.ver.log())["request_id"], r["request_id"])
             self.assertTrue(self.gate.open)
@@ -63,16 +64,54 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
         pub = await self.publish()
         item = await self.ver.log(pub["request_id"])
         self.assertEqual(item["operation"]["verification"]["state"], "UNVERIFIED")
-        self.assertIn("未验证实际执行", render_log(item))
         rb = await self.call("rollback.execute", "ROLLED_BACK")
         out = await self.rb.log(rb["request_id"])
         self.assertEqual(out["rollback"]["restoration"], "CONFIRMED", out)
-        self.assertIn("已回滚", render_log(out))
+        self.assertEqual(out["operation"]["code"], "ROLLED_BACK")
         self.assertEqual(out["rollback"]["graph_replay"], "NOT_OBSERVED")
         self.assertEqual(out["operation"]["rollback"]["depth"], 0)
         self.assertEqual(len(out["rollback"]["ranks"]), 2)
         self.assertFalse((self.svc.folder / "optimization.jsonl").exists())
         self.assertEqual((await self.rb.log(pub["request_id"]))["code"], "WRONG_OPERATION")
+
+    async def test_last_links_only_the_same_recovery_including_compact_collects(self):
+        base = await self.ver.baseline(inputs=self.inputs)
+        await self.publish()
+        undo = await self.call("rollback.execute", "ROLLED_BACK")
+        rid = undo["request_id"]
+        self.assertEqual((await self.rb.log())["rollback"]["recheck"], "NOT_LINKED")
+        options = dict(inputs=self.inputs, baseline_id=base["baseline_id"], output="tokens", reuse=True)
+        first = await self.ver.collect(**options)
+        second = await self.ver.collect(detail=True, **options)
+        ids = [first["request_id"], second["request_id"]]
+        self.assertNotIn("facts", first)
+        self.assertIn("facts", second)
+        with patch.object(self.client, "collective_rpc", side_effect=AssertionError("unexpected RPC")):
+            log = await self.rb.log(compact=True)
+            self.assertEqual(log.get("association"), "RESTORED_PARENT", log)
+            self.assertEqual({v["request_id"] for v in log["verifications"]}, set(ids))
+            self.assertEqual(log["rollback"]["recheck"], "LINKED")
+            self.assertEqual(log["rollback"]["graph_replay"], "NOT_OBSERVED")
+            argv = ["rollback", "--target", "dev", "--request-id", rid, "--detail",
+                    "--verify-id", ids[0], "--verify-id", ids[1]]
+            full = await log_cli.execute(argv)
+            self.assertEqual(full["operation"]["evidence"]["transaction"], undo["transaction"])
+            self.assertEqual([v["evidence"]["events_retained"] for v in full["verifications"]], [False, True])
+            self.assertNotIn('"actual"', json.dumps(full["verification"]["evidence"]))
+            with patch.object(logs, "_last", side_effect=AssertionError("ID scan")):
+                self.assertEqual((await self.rb.log(rid))["rollback"]["recheck"], "NOT_LINKED")
+        original = logs._load
+        for field in ("reference", "facts"):
+            def changed(folder, key, **kwargs):
+                row = original(folder, key, **kwargs)
+                if key == ids[1]:
+                    if field == "facts":
+                        row["facts"][1]["epoch"] += 1
+                    else:
+                        row["reference"]["receipt_id"] = "wrong"
+                return row
+            with patch.object(logs, "_load", changed):
+                self.assertEqual((await self.rb.log(rid, verify_id=ids))["code"], "EVIDENCE_MISMATCH")
 
     async def test_expired_is_distinct_from_install(self):
         self.control.journal.path = self.svc.folder / "events.jsonl"
@@ -110,7 +149,7 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(logs, "_load", altered):
                 result = await self.rb.log(r["request_id"])
                 self.assertEqual(result["rollback"]["restoration"], "UNCONFIRMED", result)
-                self.assertIn("恢复未确认", render_log(result))
+                self.assertEqual(result["operation"]["state"], "UNCONFIRMED")
 
     async def test_wrong_subject_and_offline_abort(self):
         r, pub = await self.observed()
@@ -160,6 +199,33 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
         (self.svc.folder / "optimization.jsonl").symlink_to(other)
         self.assertEqual((await self.opt.record(**args))["code"], "LOG_UNAVAILABLE")
         self.assertEqual(other.read_text(), "untouched")
+
+    async def test_bracket_retains_drift_tail_and_failures_across_views(self):
+        proof, pub = await self.observed()
+        before = dict(qps=90, ttft_ms=50, tpot_ms=10, p95_ms=100, zero=0)
+        controls = dict(before=before, after=dict(before, qps=110))
+        args = dict(operation_id=pub["request_id"], case=self.case, trial=dict(before, qps=120, p95_ms=110),
+                    bracket=controls, verify_id=proof["request_id"], decision="rollback",
+                    trial_source=dict(samples=50, failures=1))
+        for extra in (dict(compact=True, detail=True), dict(trial_source=dict(samples=True)),
+                      dict(bracket=dict(before=before)), dict(baseline=before)):
+            self.assertNotEqual((await self.opt.record(**dict(args, **extra)))["code"], "LOG_RECORDED")
+        self.assertFalse((self.svc.folder / "optimization.jsonl").exists())
+        out = await self.opt.record(**args, compact=True)
+        self.assertEqual(out["code"], "LOG_RECORDED", out)
+        self.assertNotIn("restoration", out)
+        self.assertEqual(out["artifacts"]["trial"]["failures"], 1)
+        self.assertEqual(out["metrics"]["delta_pct"]["qps"], 20)
+        self.assertEqual(out["metrics"]["delta_pct"]["p95_ms"], 10)
+        self.assertIsNone(out["metrics"]["delta_pct"]["zero"])
+        self.assertAlmostEqual(out["metrics"]["bracket"]["drift_pct"]["qps"], 2000/90)
+        read = await self.opt.read(out["log_id"], detail=True)
+        self.assertEqual(read["metrics"], out["metrics"])
+        self.assertEqual(read["evidence"]["verification"]["evidence_id"], proof["evidence_id"])
+        with patch.object(logs, "_load", return_value=None):
+            stale = await self.opt.read(detail=True)
+            self.assertEqual(stale["evidence"]["code"], "UNKNOWN_REQUEST")
+            self.assertEqual(stale["metrics"], out["metrics"])
 
     async def test_parallel_append_integrity_and_partial_tail(self):
         pub = await self.publish()

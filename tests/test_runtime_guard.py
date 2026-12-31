@@ -20,6 +20,8 @@ def runtime_guard_sample_tokens(sample_tokens_fn):
     @functools.wraps(sample_tokens_fn)
     def wrapper(self, grammar_output):
         self.guard_calls += 1
+        if getattr(self, "skip", False):
+            return 0
         return sample_tokens_fn(self, grammar_output) * 2
     return wrapper
 """
@@ -31,8 +33,12 @@ class Parent:
 class NPUModelRunner(Parent):
     guard_calls = 0
 
+    def _finalize_dump_data(self):
+        return None
+
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
+        self._finalize_dump_data()
         return super().sample_tokens(grammar_output) + 1
 """
 AFTER = BEFORE.replace(" + 1", " + 7")
@@ -68,6 +74,40 @@ class GuardedMethod(unittest.TestCase):
         self.assertEqual(self.obj.guard_calls, 2)
         with self.assertRaisesRegex(RuntimeError, "receiver"):
             changed(type(self.obj)().sample_tokens, 4)
+
+    @unittest.skipUnless(hasattr(sys, "monitoring"), "requires local CPython events")
+    def test_named_probe_observes_guarded_body_and_changed_predicate_only(self):
+        from vllm_ascend_hotreload.live.definitions import Definitions
+        from vllm_ascend_hotreload.live.restored import Restored
+        from vllm_ascend_hotreload.live.sites import Target
+        edit = analyze(LOCATION, BEFORE, BEFORE.replace(
+            "        self._finalize_dump_data()",
+            "        if self.debugger is not None:\n            self._finalize_dump_data()"))
+        site = "runner.sample_tokens"
+        plan = types.SimpleNamespace(site="main", capture_owners=(), recapture=False, variant="v1",
+                                     targets=(site,), kind="python")
+        factory = method_factory(edit.identity(), edit.source)
+        patch = Definitions(plan, {site: Target(self.obj, "sample_tokens", False)}, {site: factory}, plain=True)
+        patch.install_plain()
+        self.addCleanup(patch.restore)
+        self.obj.debugger = None
+        probe = Restored(patch, plan, reverting=False)
+        try:
+            probe.start(patch, observe_body=True)
+            probe.window.select(probe, dict(execution="coverage", parameters=["arg.grammar_output"]), {site})
+            self.obj.skip = True
+            self.assertEqual(self.obj.sample_tokens(8), 0)
+            self.obj.skip = False
+            self.assertEqual(self.obj.sample_tokens(4), 16)
+        finally:
+            probe.close()
+        self.assertTrue(patch._owned())
+        report = probe.window.details(probe.expected, probe.snapshot())[site]
+        self.assertEqual(self.obj.guard_calls, 2)
+        self.assertEqual(report["coverage"]["hit_points"], 1, report)
+        self.assertTrue(report["coverage"]["points"][0]["path"].endswith(".test"), report)
+        self.assertEqual(report["coverage"]["points"][0]["count"], 1, report)
+        self.assertEqual(report["arguments"]["grammar_output"]["count"], 1)
 
     def test_reject_impostor_wrapper_and_bare_function(self):
         def intermediary(fn):

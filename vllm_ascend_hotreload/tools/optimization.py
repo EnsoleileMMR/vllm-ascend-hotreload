@@ -62,7 +62,7 @@ def _check_file(fd):
             "private optimization log required", "UNSAFE_LOG")
 
 
-def _read(folder, log_id):
+def _read(folder, log_id, *, detail=False):
     import fcntl
     require(log_id is None or valid_id(log_id), "invalid log ID")
     fd = os.open(folder / "optimization.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -85,15 +85,34 @@ def _read(folder, log_id):
             require(row.pop("checksum", None) == digest(row) and row["session"] == folder.name,
                     "log checksum or session mismatch", "INVALID_LOG")
             if log_id is None or row["log_id"] == log_id:
-                return dict(row, code="LOG")
-    return dict(code="NO_LOG")
+                break
+        else:
+            return dict(code="NO_LOG")
+    if detail:
+        from .logs import project
+        from ..contracts.messages import Invalid
+        try:
+            row["evidence"] = project(folder, None, row["operation"]["request_id"],
+                                      row["verification"].get("request_id"), detail=True)
+        except (Invalid, OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            # The experiment record remains readable even after receipt expiry.
+            row["evidence"] = dict(code=getattr(exc, "code", "LOG_UNAVAILABLE"))
+    return dict(row, code="LOG")
 
 
-def _record(folder, *, operation_id, case, trial, baseline=None, verify_id=None,
+def _delta(values, reference):
+    changes = {k: (values[k]-v)*100/abs(v) if v else None for k, v in reference.items()}
+    require(all(x is None or math.isfinite(x) for x in changes.values()),
+            "percentage change is outside the supported range")
+    return changes
+
+
+def _record(folder, *, operation_id, case, trial, baseline=None, verify_id=None, bracket=None, detail=False,
             change=None, decision=None, note=None, baseline_source=None, trial_source=None):
     from .logs import project
     require(valid_id(operation_id), "operation_id must be an existing V3 request ID")
-    facts = project(folder, None, operation_id, verify_id)
+    require(verify_id is None or valid_id(verify_id), "supply a single collect request ID")
+    facts = project(folder, None, operation_id, verify_id, detail=detail)
     require("operation" in facts, "link an apply, commit, abort, rollback or restore request")
     require(type(case) is dict and type(case.get("tool")) is str and case["tool"].strip()
             and any(type(case.get(k)) is str and case[k].strip()
@@ -105,11 +124,26 @@ def _record(folder, *, operation_id, case, trial, baseline=None, verify_id=None,
             require(type(case[k]) is int and case[k] >= (0 if k == "warmup" else 1), "invalid " + k)
     case_id = digest(case)
     metrics = {"trial": _metrics(trial)}
+    if bracket is not None:
+        require(type(bracket) is dict and bracket.keys() == {"before", "after"},
+                "bracket needs before and after measurements")
+        left, right = _metrics(bracket["before"]), _metrics(bracket["after"])
+        require(left.keys() == trial.keys() == right.keys(), "different bracket metrics", "METRIC_MISMATCH")
+        center = {k: left[k]/2 + right[k]/2 for k in left}
+        if baseline is not None:
+            require(_metrics(baseline) == center, "baseline differs from bracket mean", "METRIC_MISMATCH")
+        baseline = center
+        metrics["bracket"] = dict(before=left, after=right, drift_pct=_delta(right, left))
     refs = {}
     for label, item in (("baseline", baseline_source), ("trial", trial_source)):
         if item is None:
             continue
         _metadata(item, SOURCE_KEYS)
+        for key in ("samples", "failures"):
+            if key in item:
+                require(type(item[key]) is int and item[key] >= 0, "invalid " + key)
+        if "samples" in item and "failures" in item:
+            require(item["failures"] <= item["samples"], "failures exceed samples")
         require(item.get("case_digest", case_id) == case_id, "different test cases", "CASE_MISMATCH")
         if "sha256" in item:
             require(isinstance(item["sha256"], str) and re.fullmatch("[a-f0-9]{64}", item["sha256"]),
@@ -123,9 +157,7 @@ def _record(folder, *, operation_id, case, trial, baseline=None, verify_id=None,
     if baseline is not None:
         metrics["baseline"] = _metrics(baseline)
         require(baseline.keys() == trial.keys(), "metric names or units differ", "METRIC_MISMATCH")
-        metrics["delta_pct"] = {k: (trial[k]-v)*100/abs(v) if v else None for k, v in baseline.items()}
-        require(all(x is None or math.isfinite(x) for x in metrics["delta_pct"].values()),
-                "percentage change is outside the supported range")
+        metrics["delta_pct"] = _delta(trial, baseline)
     for s in (change, decision, note):
         require(s is None or type(s) is str and len(s) <= 512, "use short text fields")
     entry = dict(schema="hr.log/1", kind="optimization", session=folder.name, log_id=uuid4().hex,
@@ -139,6 +171,8 @@ def _record(folder, *, operation_id, case, trial, baseline=None, verify_id=None,
     if "rollback" in facts:
         entry["restoration"] = facts["rollback"]["restoration"]
     _line(folder, entry)
+    if detail:
+        entry["evidence"] = facts
     return dict(entry, code="LOG_RECORDED")
 
 
@@ -151,6 +185,6 @@ class OptimizationLog:
         from .logs import local
         return await local(self.target, self.session, _record, **fields)
 
-    async def read(self, log_id=None):
+    async def read(self, log_id=None, *, compact=False, detail=False):
         from .logs import local
-        return await local(self.target, self.session, _read, log_id)
+        return await local(self.target, self.session, _read, log_id, compact=compact, detail=detail)

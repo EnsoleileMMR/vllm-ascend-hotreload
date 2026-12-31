@@ -174,6 +174,8 @@ def _map(patch, fn, bound):
         for path in paths:
             node = _node_at(new, path)
             item = _operand(node, instructions) if path in regions.moves else _offset(node, instructions)
+            if not item and path.endswith(".test"):
+                item = _operand(node, instructions)
             if not item:
                 regions.skip(path, "AMBIGUOUS_POSITION")
                 continue
@@ -232,15 +234,15 @@ def _record(row, value):
     row["count"] += 1
 
 
-def _functions(patch, names):
+def _functions(patch, names, body=None):
     from .restored import helper_binding, python_helpers
     for member in getattr(patch, "members", (patch,)):
         if member.site in names:
             method = member.target.method
             if inspect.ismethod(method):
-                yield member.site, method.__func__, id(method.__self__)
+                yield member.site, body(method) if body else method.__func__, id(method.__self__)
             elif type(method) is FunctionType:
-                yield member.site, method, None
+                yield member.site, body(method) if body else method, None
     joint = getattr(patch, "joint", None)
     for symbol, module, key, _ in python_helpers(joint):
         if symbol in names:
@@ -254,7 +256,7 @@ class Selection:
         self.by_offset, self.codes = {}, {}
 
     def add(self, probe, names, args, coverage, monitor):
-        for name, fn, receiver in _functions(probe.patch, names):
+        for name, fn, receiver in _functions(probe.patch, names, getattr(probe, "body", None) if monitor else None):
             code = fn.__code__
             key = id(code)
             if name in self.rows or (key, receiver) in self.targets:
