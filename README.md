@@ -2,7 +2,7 @@
 
 **让 Agent 和开发者在已加载模型的推理服务中验证源码改动。** HR 是独立插件。对可在线更新的改动，它复用运行中的 Worker 和模型权重，按需替换 Python 入口、更新 Triton 或 Ascend C 算子、重捕计算图，试验结束后默认恢复基线。
 
-**第 43 轮试用分支** · 适用于隔离的 Linux 研发环境。建议先用 Strict 跑通一次，再决定是否需要 Agent 自主选择更新范围。
+**v0.2 试用分支 `dev/v0.2-test`** · 适用于隔离的 Linux 研发环境。建议先用 Strict 跑通一次，再决定是否需要 Agent 自主选择更新范围。
 
 [快速开始](#最短路径) · [Strict 与 Agent](#严格模式与自主模式) · [图模式](#full_decode_only-试用) · [支持矩阵](#能力总览) · [真机结果与限制](#第-43-轮真机结果) · [代码入口](#代码入口)
 
@@ -56,7 +56,7 @@ HR 负责版本切换、旧路径失效、必要的安全检查、恢复和运�
 先确认原生 vLLM、vLLM-Ascend 与模型可正常运行。已有本分支源码可跳过前两行。将 `MODEL ...` 换成原来的模型及启动参数。
 
 ```bash
-git clone --branch codex/rsi-graph-trial-r43 --single-branch https://github.com/EnsoleileMMR/vllm-ascend-hotreload.git
+git clone --branch dev/v0.2-test --single-branch https://github.com/EnsoleileMMR/vllm-ascend-hotreload.git
 cd vllm-ascend-hotreload
 python -m pip install -e . --no-deps --no-build-isolation
 hr serve -- vllm serve MODEL ...
