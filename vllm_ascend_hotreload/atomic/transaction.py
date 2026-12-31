@@ -164,9 +164,13 @@ class Candidate:
                 return
             self.timer = None
             try:
-                await self.restore("expired", "LEASE_EXPIRED")
+                terminal = await self.restore("expired", "LEASE_EXPIRED")
             except (Exception, asyncio.CancelledError) as exc:
                 isolate(c, exc)
+                terminal = dict(code="QUARANTINED", gate_open=False, isolated=True)
+        # This exceptional path has no client reply ledger. Record after leaving the lock.
+        from .expiry_log import record
+        await record(self, terminal)
 
     async def phase(self, action):
         t = perf_counter_ns()

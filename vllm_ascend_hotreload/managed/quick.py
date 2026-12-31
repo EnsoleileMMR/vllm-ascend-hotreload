@@ -919,6 +919,9 @@ async def execute(args):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["log"]:
+        from ..tools.log_cli import main as log
+        return log(argv[1:])
     from vllm_ascend_hotreload.tools import cli as tools_cli
     if tools_cli.selected(argv):
         return tools_cli.main(argv)

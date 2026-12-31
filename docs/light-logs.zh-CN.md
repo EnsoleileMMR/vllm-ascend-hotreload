@@ -1,0 +1,82 @@
+# V3 的三类日志
+
+操作完成后，保存 V3 返回的 `session`、`request_id`。在服务的管理目录所在机器上，用同一用户及相同的 `ASCEND_HOTRELOAD_HOME` 读取。日志不依赖运行中的模型。重启产生多个会话时用 `--session` 指明原会话。**下列命令使用请求 ID**，事务的 `tx_id`、证据的 `evidence_id`、决议的 `receipt_id` 用途不同。
+
+| 想回答的问题 | 使用方式 | 数据来源 |
+|---|---|---|
+| 候选装上了吗，发布放行了吗，这次执行命中了什么 | `hr log verifier` | apply、commit、baseline、collect 回执和对应控制端决议 |
+| 回到了哪个版本，两个 Rank 和受管状态是否恢复 | `hr log rollback` | abort、显式回滚、检查点恢复、异常恢复或超时终态 |
+| 什么场景得出的收益，原始数据在哪，最后怎样处理 | `hr log optimization` | Agent 显式提供的用例、基线和候选测量，关联上述回执 |
+
+## 推荐用法
+
+```bash
+# 以下变量来自同一个服务的 V3 回执。TARGET 是 hr serve --name 指定的名字。
+hr log verifier --target "$TARGET" --session "$SESSION" --request-id "$APPLY"
+hr log verifier --target "$TARGET" --session "$SESSION" --request-id "$COMMIT" --verify-id "$COLLECT"
+hr log rollback --target "$TARGET" --session "$SESSION" --request-id "$ROLLBACK" --verify-id "$RECHECK"
+hr log optimization --target "$TARGET" --session "$SESSION" --file case.json
+hr log optimization --target "$TARGET" --session "$SESSION" --last
+```
+
+- `--verify-id` 可省略。单独查看一次观测时直接使用 `--request-id "$COLLECT"`。未取证的发布可显示 `UNVERIFIED`。回滚的结构恢复与回滚后的推理观测分开显示。
+- `hr log verifier --last` 返回最近写入的观测或基线回执。`hr log rollback --last` 返回最近的恢复操作记录。两者按文件修改时间查找，可能扫描历史目录。推荐保留 ID 直接读。候选自然超时后，把原 apply 请求 ID 交给 `hr log rollback`，原安装回执仍可回查。
+- `hr log optimization --file -` 从标准输入读一条 JSON。每次显式写入产生新的 `log_id`，可用 `--id` 回读。按 ID 查询会顺序扫描，`--last` 只读文件尾部。不要在写入结果不确定时盲目重发。
+- `code=LOG` 表示已读取，`LOG_RECORDED` 表示已记一轮。两者均不评价算法收益。查询只返回历史事实，`live_now=NOT_QUERIED`。需要实时状态时另用 V3 status。
+
+### case.json 示例
+
+替换两个请求 ID 和实测数据。下列数字仅用于说明格式。
+
+```json
+{
+  "operation_id": "commit_request_id",
+  "verify_id": "collect_request_id",
+  "case": {
+    "name": "decode-128-32-c1", "tool": "AISBench", "model": "Qwen4-35B-A3B-FP8",
+    "tp": 2, "mode": "FULL_DECODE_ONLY", "input_tokens": 128, "output_tokens": 32,
+    "requests": 30, "concurrency": 1, "warmup": 5, "seed": 17, "temperature": 0,
+    "aggregation": "median", "instrumented": false
+  },
+  "change": "hc BLOCK_SIZE 1024 -> 512",
+  "baseline": {"tpot_ms": 10.0, "qps": 2.0},
+  "trial": {"tpot_ms": 9.8, "qps": 2.04},
+  "baseline_source": {"ref": "run-A/metrics.json", "samples": 30},
+  "trial_source": {"ref": "run-B/metrics.json", "samples": 30},
+  "decision": "样本少，保留数据，回滚后再决定"
+}
+```
+
+只需提供 `operation_id`、`case`、`trial`。用例至少包含 `tool` 和一个工作负载标识（`name`、`workload`、`recipe`、`dataset` 或 `input_digest`）。各字段使用短字符串、布尔值或有限数。用指标名标明单位，基线与候选的键集合须相同。百分比按 `100*(trial-baseline)/abs(baseline)` 计算，基线为零返回 `null`，省略基线则不输出变化率。正负号表示数值变化方向。
+
+记录的 `case_id` 是用例内容摘要。可在来源里提供 `case_digest`、`version`、`instance`、`sha256`、`failures`、`samples` 和 `ref`。若显式给出用例摘要或候选版本、实例，工具会校验对应关系。性能数据标记为 `CALLER_SUPPLIED`，调用者负责负载可比、样本真实性和文件留存。工具不打开来源指向的文件，不启动评测。日志中的推理观测可能使用了独立的小输入，不能用其 Token 一致性替代整个性能集的精度结论。
+
+### Python SDK
+
+```python
+from vllm_ascend_hotreload.tools import Verifier, Rollback, OptimizationLog
+
+async def save_round(target, commit, collect, rollback, case, before, after):
+    s = commit["session"]
+    verify = Verifier(target, protocol=3, session=s)
+    recover = Rollback(target, protocol=3, session=s)
+    log = OptimizationLog(target, session=s)
+    proof = await verify.log(commit["request_id"], verify_id=collect["request_id"])
+    undo = await recover.log(rollback["request_id"])
+    record = await log.record(
+        operation_id=commit["request_id"], verify_id=collect["request_id"],
+        case=case, baseline=before, trial=after, decision="恢复原版")
+    return proof, undo, record
+```
+
+三个调用可独立使用。若只需写一轮结果，直接调用 `record` 即可。它复用回执校验逻辑，无需预先调用两种查询。常驻 Agent 可用 SDK 避免重复启动 Python。在提交、放弃或恢复接单后处理日志，避免占用候选租约。计时看 `elapsed_ns`，包含本地调度和读写，不包含 CLI 冷启动或终端打印。
+
+## 证据与边界
+
+- `operation.state=INSTALLED` 只描述当时的隔离候选。`RELEASED` 需要控制端决议、版本和事务身份、各 Rank 切换、清理与放行记录一致。直接放弃候选等路径使用 `RECOVERY_RECEIPT`。遇到缺证或矛盾保留 `UNCONFIRMED`，不能据此重试写操作。
+- `verification.scope.complete` 衡量所选范围的证据完整性。仍须核对各 `answers` 中的 `HIT`、`NOT_HIT`、`MATCH`、`OUTPUT_MISMATCH` 等。主机 Triton 发射不证明设备完成。图模式看按 Rank、图规格和代次关联的 `graph.joins`。捕图与直接发射分列。
+- `link=CANDIDATE` 要求同一实例、版本、计划和事务。提交时还核对观测 ID 是否在该次事务中。`SAME_REVISION` 说明相同已发布修订，时间依据是回执写入顺序，不能证明两者之间没有其它请求。文件时间不是硬件计时。
+- `rollback.restoration=CONFIRMED` 描述受管绑定、图和数据恢复。无受保护数据时该项是 `NOT_APPLICABLE`。结构恢复没有执行图回放或推理，另附的 `verification` 才能回答实际执行问题。工作区源码可能仍有编辑。
+- `UNKNOWN_REQUEST`、`AMBIGUOUS_SESSION`、`WRONG_OPERATION`、`EVIDENCE_MISMATCH` 或 `NO_TERMINAL_RECEIPT` 表示指定数据不可用或无法关联。超时终态在释放管理锁后写入，可能尚未落盘。日志缺失时不要推断恢复成功。
+- 两类回执视图按需读取，不新增逐请求日志或 Worker RPC。只有无调用者的租约到期恢复另存一份终态，失败不改变恢复结果。显式优化记录以用户私有权限追加到会话目录的 `optimization.jsonl`，每条最多 64 KiB，文件锁、校验和与落盘同步用于控制并发及识别损坏。部分尾行会阻止后续追加。校验和不抵御同一用户主动篡改。保留原会话目录以便追溯。
+- 日志视图省略原始输入、完整 Token 向量与 Tensor。请勿在自填备注、工件引用或用例名中写入敏感信息。仅覆盖托管 V3 回执，旧命令及其默认协议保持原样。

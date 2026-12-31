@@ -141,6 +141,16 @@ class Executor(Client):
 class Verifier(VerificationCommands, Client):
     """Named-service transport for explicit observations."""
 
+    async def log(self, request_id=None, *, verify_id=None):
+        """Read a V3 observation, or link a collect request to its apply/commit receipt."""
+        from .logs import local, project
+        return await local(self.target, self.session, project, "verifier", request_id, verify_id)
+
 
 class Rollback(RecoveryCommands, Client):
     """Named-service transport for recovery and stable checkpoints."""
+
+    async def log(self, request_id=None, *, verify_id=None):
+        """Read the historical structural recovery and an optional matching observation."""
+        from .logs import local, project
+        return await local(self.target, self.session, project, "rollback", request_id, verify_id)
