@@ -6,6 +6,27 @@
 
 GitHub 可直接阅读下方表格。下载本目录后在浏览器打开 `HR-aligned.html`，可按页切换并查看关联记录。
 
+## 三个子 Agent 的独立报告和数据
+
+| 组别与独立报告 | 逐条实验记录 | 资源采样 | 4K 基线 → 最终 | 16K 基线 → 最终 |
+|---|---|---|---:|---:|
+| [Native](groups/Native/) | [19 条](groups/Native/experiments.jsonl) | [3,597 点](groups/Native/resources.csv) | 1006.95 → 1108.78 | 560.58 → 635.54 |
+| [Strict](groups/Strict/) | [30 条](groups/Strict/experiments.jsonl) | [3,576 点](groups/Strict/resources.csv) | 976.34 → 1072.38 | 549.42 → 574.36 |
+| [Agent](groups/Agent/) | [23 条](groups/Agent/experiments.jsonl) | [3,596 点](groups/Agent/resources.csv) | 977.55 → 1047.40 | 550.91 → 615.73 |
+
+[下载最终测量明细](final.csv)。表内单位为输出 token/s。三波测量分别对应 e6-3waves、final3、three。每项基线已按组别、并发和请求数与初始测量表核对。三组报告均记录固定精度用例通过，不能外推至全部长输入。
+
+### 工具帮到了哪里，哪里仍需改进
+
+- **Native** 每个有效候选都要重启。E2 和 E3 在两种负载上均退化，两个候选合计用了约 837 秒才得到结论。这是快速淘汰候选的时间成本。
+- **Strict** 对 MoE 路由计数和共享专家并行等改动完成了受管热更新。Q4 因结构变化、A2 因无法确认 Worker 范围转为重启。N1 规划未通过，没有吞吐结论。HC1 出现数值差异，应与规划阻塞分开看。
+- **Agent** 通过 Worker Action 完成 META、DEDUP、NG 等更新。NG 数值检查通过但两种负载收益不一致，最终撤回。COMBO 涉及权重布局、索引和块表，采用重启。后续一次采样请求返回 UNAVAILABLE，恢复服务后重试成功。
+- **后续验证重点** 固定同一组补丁、硬件和前置版本，区分规划、安装、命中、精度、测评与恢复的耗时。当前双负载测评中位耗时约 158–164 秒，单看安装回执无法估计完整实验成本。
+
+### 数据字段和边界
+
+逐条 JSONL 保留各子 Agent 自报字段，含采集、失败、复测和恢复。各组时间字段定义有差异，跨组比较优先使用 [统一口径表](attempts.csv)。资源 CSV 仅截取 UTC 06:04 至 07:04 的正式窗口，起点计为零秒。hbm_mib 和 util_pct 来自设备采样，rss_bytes 来自容器 cgroup 的 total_rss，空值表示未采得。采样包含服务自身及候选开销，无法单独归因于插件。
+
 ## 实际执行口径
 
 - Qwen4-35B-A3B-FP8，vLLM-Ascend，单机混部，每组独立单卡、TP1、DP1，FULL_DECODE_ONLY。三组同步优化 60 分钟，分别通过原生重启、HR Strict 和 HR Agent 验证修改。
