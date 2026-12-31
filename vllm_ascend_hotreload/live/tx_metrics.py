@@ -145,12 +145,14 @@ def compilation(run):
             summary = getattr(timer, "atomic", None)
             if summary is not None:
                 for event in timer.calls:
-                    if type(event.get("ns")) is not int or event["ns"] < 0:
+                    if (not isinstance(event, dict) or type(event.get("ns")) is not int
+                            or event["ns"] < 0 or type(event.get("hit")) is not bool):
                         timer.enabled = False
                         continue
                     summary["hits" if event["hit"] else "misses"] += 1
                     summary["hit_ns" if event["hit"] else "miss_ns"] += event["ns"]
-                if data.get("atomic") and data.get("tx") == summary["tx"]:
+                if (action in ("rebuild", "commit", "abort")
+                        and data.get("atomic") and data.get("tx") == summary["tx"]):
                     spans["atomic_compiler"] = dict(summary, available=timer.enabled)
             timer.calls = []
             return result

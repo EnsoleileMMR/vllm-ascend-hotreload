@@ -227,15 +227,41 @@ class History(TestCase):
         self.assertEqual(readonly.recorded(c, dict(evidence_id="bad"))["reason"], "UNKNOWN_OR_EXPIRED")
 
     def test_rollback_scope_excludes_unrelated_registrations(self):
-        active = dict(stats=dict(joint=dict(launches={"k": 0}, helpers={"fn": 1},
-                                           expected_parameters={"k": {"BLOCK": 256}})))
-        built = [dict(active=active, rank=i, cold_parameters={"k": {"BLOCK": 1024}}) for i in range(2)]
-        impact = recovery.impact(dict(targets=["x"]), [{}, {}], built)
+        active = dict(digest="new", stats=dict(joint=dict(launches={"k": 0}, helpers={"fn": 1},
+                                                         expected_parameters={"k": {"BLOCK": 256}})))
+        built = [dict(active=active, rank=i, pid=21+i, lineage=["new"],
+                      recovery_parameters={"k": {"BLOCK": 1024}}) for i in range(2)]
+        info = dict(published="new", parent_id="base", spec=dict(targets=["x"]),
+                    participants=[dict(pid=21+i, rank=i, binding="base") for i in range(2)])
+        impact = recovery.impact(info, built)
         self.assertEqual(impact["affected_objects"], ["fn", "k", "x"])
         self.assertEqual(impact["parameter_changes"][0]["parent"], 1024)
         self.assertEqual(impact["parameter_source"], "DECLARATION")
-        built[1]["active"] = None
-        self.assertFalse(recovery.impact(dict(targets=["x"]), [{}, {}], built)["scope_complete"])
+        for mismatch in [dict(active=None), dict(pid=21), dict(lineage=["old", "new"]),
+                         dict(recovery_parameters={}), dict(recovery_parameters=None),
+                         dict(recovery_parameters={"k": {"BLOCK": 512}})]:
+            rows = [built[0], dict(built[1], **mismatch)]
+            self.assertFalse(recovery.impact(info, rows)["scope_complete"])
+        check = dict(info, **impact, revision=3, publication_id="p", point_id="r")
+        current = dict(tx_id="p", plan=dict(spec=info["spec"]))
+        answer = dict(transaction=dict(code="ROLLED_BACK", prior_version="new", version="base",
+                                       expected_revision=3, before=info["participants"]))
+        self.assertTrue(recovery.released(check, current, answer)["scope_complete"])
+        for mutation in [dict(parent_id="unrelated"), dict(published="old"), dict(revision=4),
+                         dict(publication_id="x"), dict(ranks=[0]), dict(spec={})]:
+            self.assertFalse(recovery.released(dict(check, **mutation), current, answer)["scope_complete"])
+        del check["parameter_changes"]
+        self.assertFalse(recovery.released(check, current, answer)["scope_complete"])
+
+    def test_preflight_reads_live_parent_not_original_or_workspace(self):
+        joint = NS(launches=["k"], recipe={"original_parameters": {"k": {"BLOCK": 1024}},
+                                           "parameters": {"k": {"BLOCK": 128}}},
+                   prior=NS(recipe={"parameters": {"k": {"BLOCK": 256}}}))
+        owner = NS(active=NS(joint=joint), layers=[object()])
+        self.assertEqual(recovery.sources(owner)["recovery_parameters"]["k"]["BLOCK"], 256)
+        joint.prior = None
+        owner.layers = []
+        self.assertEqual(recovery.sources(owner)["recovery_parameters"]["k"]["BLOCK"], 1024)
 
 
 class Diagnostics(TestCase):
@@ -303,3 +329,25 @@ class Diagnostics(TestCase):
             self.assertIsNone(diagnostics.compilation(rows, "id", "commit")["ns"])
         self.assertIsNone(who._compile_timer)
         self.assertIsNone(diagnostics.compilation([a], "other", "commit")["ns"])
+
+    def test_bad_optional_timer_data_cannot_fail_publication(self):
+        cost = {}
+        diagnostics.add_compilation(cost, [dict(local_spans=None)], "t", "commit")
+        self.assertIsNone(cost["triton_compile_ns"])
+        self.assertEqual(cost["triton_compilation"]["result"], "NOT_RECORDED")
+
+        @tx_metrics.compilation
+        def worker(owner, action, data):
+            return dict(ok=True)
+
+        timer = NS(calls=[], enabled=True, close=lambda: None)
+        with patch.object(tx_metrics, "_enabled", return_value=True), patch.object(
+                tx_metrics, "CompileWindow", return_value=timer):
+            who, options = NS(), dict(atomic=True, tx="t")
+            first = worker(who, "prepare", options)
+            self.assertNotIn("atomic_compiler", first["local_spans"])
+            timer.calls.append(dict(ns=7))
+            done = worker(who, "commit", options)
+            self.assertTrue(done["ok"])
+            self.assertIsNone(diagnostics.compilation([done], "t", "commit")["ns"])
+            self.assertIsNone(who._compile_timer)

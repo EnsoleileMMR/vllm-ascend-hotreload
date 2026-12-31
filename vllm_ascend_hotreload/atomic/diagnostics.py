@@ -75,6 +75,15 @@ def details(exc):
                 changed_paths=paths[:8], changed_path_count=len(paths))
 
 
+def add_compilation(cost, rows, tx_id, through):
+    """An optional listener cannot decide a write or abort a recovery."""
+    try:
+        view = compilation(rows, tx_id, through)
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        view = dict(result="NOT_RECORDED", reason="INVALID_LISTENER_DATA", ns=None)
+    cost.update(triton_compile_ns=view["ns"], triton_compilation=view)
+
+
 def compilation(rows, tx_id, through):
     """Parallel ranks overlap. Only a recorded cache miss has a compilation time."""
     spans = []

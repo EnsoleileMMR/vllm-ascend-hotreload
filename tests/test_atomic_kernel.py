@@ -114,6 +114,22 @@ class AtomicKernel(unittest.TestCase):
         self.updated(text.replace("64", "128"), enroll=owner)
         name = joint.NAME+".first"
         self.assertIn(name, base.available(owner))
+        # Installation leaves only the main branch's weak V0 registry. The
+        # proof must be reconstructed in a requested observation window.
+        self.assertFalse(hasattr(self.patch, "_cold_bindings"))
+        self.owner._base_launchers = owner._base_launchers
+        self.owner.status = lambda: {}
+        self.assertNotIn("cold_bindings", tool_window.inspect(self.owner, {})["active_slots"][0])
+        request = dict(atomic=True, checks=["kernel"], selection=dict(parameters=["BLOCK"]), objects=[name])
+        slot, = tool_window.inspect(self.owner, request)["active_slots"]
+        self.assertEqual(slot["cold_bindings"], {name: owner._base_launchers[name][2]})
+        with patch.object(self.patch, "anchored", True, create=True):
+            self.assertEqual(base.cold_links(self.owner, self.patch, [name]), {})
+        with patch.object(self.owner, "before", object(), create=True):
+            self.assertEqual(base.cold_links(self.owner, self.patch, [name]), {})
+        with patch.object(self.module, "first", joint.Kernel(original.fn)):
+            self.assertEqual(base.cold_links(self.owner, self.patch, [name]), {})
+        self.assertEqual(base.cold_links(self.owner, self.patch, ["unrelated"]), {})
         gaps = {}
         self.assertFalse(base.entries(owner, [name], gaps))
         self.assertEqual(gaps[name], "STALE_TARGET")

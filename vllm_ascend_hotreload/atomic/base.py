@@ -19,9 +19,6 @@ def enroll(owner, patch):
     if not joint or not joint.launches or owner.role != "worker" or owner.active or owner.layers:
         return
     registry = dict(getattr(owner, "_base_launchers", {}))
-    # The first transition already owns these exact cold bindings. Store only
-    # their digests on this patch. A later, unrelated patch has no such credit.
-    patch._cold_bindings = {}
     bypass = {row.symbol for row in joint.executors.sites.values()}
     for symbol in joint.launches:
         module, _, name = symbol.rpartition(".")
@@ -40,10 +37,49 @@ def enroll(owner, patch):
             original = joint.recipe.get("original_parameters", {}).get(symbol, {})
             params = {k: v for k, v in original.items() if type(v) is int}
             registry[symbol] = ref(live), ref(kernel), digest(launcher_identity(kernel)), params
-            patch._cold_bindings[symbol] = registry[symbol][2]
         except (AttributeError, TypeError, ValueError, RuntimeError):
             registry[symbol] = "UNOBSERVABLE"
     owner._base_launchers = dict(list(registry.items())[-512:])
+
+
+def cold_links(owner, patch, selected):
+    """Read the existing V0 registry and undo slots only during named inspection.
+
+    No extra work at install. An old registration alone is not an edge between
+    versions. Prove the actual previous and current receivers for this patch.
+    """
+    joint = getattr(patch, "joint", None)
+    if (not joint or patch is not owner.active or getattr(owner, "before", None) is not None or owner.layers
+            or joint.prior is not None or getattr(patch, "anchored", False)):
+        return {}
+    registry = getattr(owner, "_base_launchers", {})
+    links = {}
+    for symbol in joint.launches:
+        if selected and symbol not in selected:
+            continue
+        entry = registry.get(symbol)
+        if not isinstance(entry, tuple) or not entry[1]:
+            continue
+        module, _, name = symbol.rpartition(".")
+        live, original, identity = entry[0](), entry[1](), entry[2]
+        if (not live or original is None or not identity or joint.live.get(module) is not live
+                or sys.modules.get(module) is not live):
+            continue
+        current = vars(live).get(name)
+        key = (id(live), name)
+        slot = joint.slots.entries.get(key)
+        if slot is not None:
+            if (key not in joint.slots.written or slot[0] is not live or slot[1] != name
+                    or slot[2] is not original or slot[3] is not current):
+                continue
+        elif current is not original:
+            continue
+        try:
+            if digest(launcher_identity(original)) == identity:
+                links[symbol] = identity
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            continue
+    return links
 
 
 def call_linker():

@@ -142,7 +142,7 @@ async def decide(ctl, path, state, op, data):
         book.parent, book.current = book.current, pending
         book.undone = None
     elif reply["code"] == "ROLLED_BACK":
-        impact = reply["transaction"].get("impact", {})
+        impact = recovery.released(check, book.current, reply)
         reply.update(impact=impact, restored_objects=impact.get("affected_objects", []))
         try:
             reply["workspace"] = planning.rolled_back(book, ack["revision"])

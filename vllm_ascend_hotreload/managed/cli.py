@@ -183,15 +183,15 @@ def parse(argv):
     return args
 
 
-def read_spec(path, *, limit=16384):
+def read_spec(path):
     """Both clients accept a bounded JSON request from a file or stdin."""
     if path == Path("-"):
-        content = sys.stdin.buffer.read(limit + 1)
+        content = sys.stdin.buffer.read(16385)
     else:
         with path.open("rb") as f:
-            content = f.read(limit + 1)
-    if len(content) > limit:
-        raise ValueError(f"spec exceeds {limit // 1024} KiB")
+            content = f.read(16385)
+    if len(content) > 16384:
+        raise ValueError("spec exceeds 16 KiB")
     return decode(content)
 
 

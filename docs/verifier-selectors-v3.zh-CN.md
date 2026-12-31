@@ -215,6 +215,21 @@ h verify --recorded --evidence-id "$E2" --compare-to "$E1" --object "$K" \
 
 编译时间复用服务端显式启用的 `ASCEND_HOTRELOAD_TIMINGS=1` 监听窗口，包含窗口内首次推理触发的编译。`through` 标明统计截止阶段。每卡累计缓存未命中事件耗时，所有 Rank 都有实测记录才将各卡累计值的最大值放入 `triton_compile_ns`。缓存命中另列，只命中缓存、无事件、监听不可用或 Rank 不全时总值为 `null`。编译、重捕、推理和暂停可能重叠，不能相加推导总时间。
 
-## 8　测试边界
+## 8　何时产生额外工作
+
+V3 保留八类选择器。可以直接执行 `diff → resolve → apply → commit`。未选验证时，`verification.state=UNVERIFIED`。恢复点仍只有直接父版，验证报告不进入恢复凭据。
+
+|入口|处理位置和成本|
+|---|---|
+|普通安装及提交|继续使用既有 V0 弱引用登记和 Worker 状态。不为配对写入补丁字段，不逐阶段遍历 Rank 汇总编译时间，不在建图或发布时计算回滚影响范围|
+|显式查询绑定、Triton 参数或发射|Verifier 在本次窗口读取受管模块、原入口弱引用和当前补丁的撤销槽。只查绑定不发起推理。终端调用位置只在请求相应探针时采集，无法确认同一入口时保留缺口|
+|`recorded`、`last`、`--from-request`|分别查询已保存的报告、最近一次报告或历史回执，不调用 Worker，不关闸。紧凑记录仅供审计|
+|回滚预检及执行|Rollback 复用关闸前已有的预检 RPC，按需带回直接父版参数声明。已有发布版本取自身声明，只有原版对应的声明才来自安装配方的原值。只在收到释放确认后列出恢复对象。缺证或 Rank 互相矛盾时 `scope_complete=false`，空列表不能解释为没有受影响对象|
+|放弃候选与恢复图|放弃候选不消耗父版回退权。用已校验的最终 Worker 回复记录图库存，不改版本指纹，不从图数量推测回放。预检和确认恢复对象属于显式回滚，不能将撤销回执当作预检报告|
+|错误与计时|V3 验证输入单独检查字节预算，普通 spec 的上限不变。冷启动阻塞摘要只在拒绝时生成。默认关闭编译计时，保留 `triton_compile_ns=null`。开启计时后仅利用已有监听器，在相关回复中附加有界统计，不增加 RPC 或设备同步|
+
+回滚范围属于诊断信息。回滚点身份、受管数据恢复、各 Rank 物理状态、清理、持久化决议与接单放行仍由原有事务检查保证。诊断信息不能用于签发、重放或替换恢复凭据。
+
+## 9　测试边界
 
 源码包含 `tests/test_requested_v3.py`、`tests/test_select_*.py` 及原 V3 回归。Linux 上推荐 CPython 3.12 或 3.13，准备项目测试依赖及 CPU 版 torch。在源码根目录执行 `python -m unittest tests.test_requested_v3 tests.test_select_readonly tests.test_select_answers` 可快速复核对比与回执语义。功能验证不包含 AISBench、长稳或内存专项，未涉及 Skill 和开发期 FULL。

@@ -62,17 +62,14 @@ def _recovery(saved, fields):
             complete = all(all(r.get(k) is not None for k in names) for r in rows)
             view[key] = dict(result="OBSERVED" if complete else "INCOMPLETE", participants=rows)
             if key == "graph":
-                from .recovery import graph_scope
-                before = decision.get("before")
-                if before and len(before) == len(participants) and all(
-                        "generation" in r and "graph_entries" in r for r in before + participants):
-                    view[key].update(graph_scope(before, participants))
-                elif not decision:
-                    view[key].update(integrity.get("graph_scope", {}))
+                view[key].update(_get(integrity.get("graph_scope", {}), "mode", "by_rank", "scope"))
                 view[key]["replay"] = "NOT_OBSERVED"
-            elif key == "binding" and saved["code"] in ("ROLLED_BACK", "ABORTED"):
-                impact = decision.get("impact", saved.get("impact", {}))
-                view[key].update(impact=impact, restored_objects=impact.get("affected_objects", []))
+            elif key == "binding" and saved["code"] == "ROLLED_BACK":
+                impact = saved.get("impact", {})
+                view[key]["impact"] = impact
+                if (impact.get("scope_complete") is True and impact.get("affected_objects")
+                        and saved.get("restored_objects") == impact["affected_objects"]):
+                    view[key]["restored_objects"] = impact["affected_objects"]
     return view
 
 

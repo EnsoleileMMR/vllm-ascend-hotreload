@@ -147,8 +147,10 @@ def _payload(slot, role, resources=False):
     return params
 
 
-async def inventory(c, slot=None, *, resources=False, base=None):
+async def inventory(c, slot=None, *, resources=False, base=None, binding=None):
     extra = {"atomic": True, "base_observation": base} if base else {}
+    if binding is not None and not base:
+        extra = dict(atomic=True, selection={"binding": True}, objects=binding)
     return {role: await call(c, "status", dict(_payload(slot, role, resources), **extra))
             for role, call in _roles(c, slot).items()}
 
@@ -184,7 +186,11 @@ async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, ch
     resources = "resources" in checks
     selection = (window_options or {}).get("base_observation")
     if not probe:
-        before = await inventory(c, slot, resources=resources and not batch, base=selection)
+        # A binding-only query can use the same read-only V0 edge as a dispatch
+        # window, without opening a probe or adding a second inventory RPC.
+        binding = data.get("objects", []) if (window_options or {}).get(
+            "selection", {}).get("binding") else None
+        before = await inventory(c, slot, resources=resources and not batch, base=selection, binding=binding)
         spans["inventory_ns"] = perf_counter_ns() - started
     try:
         if probe:
@@ -240,7 +246,7 @@ async def _observe(c, slot, data, doc, batch, window, credit, *, driver=None, ch
                         raise tx.Uncertain("invalid probe window or cleanup")
     if not probe:
         started = perf_counter_ns()
-        after = await inventory(c, slot, resources=resources, base=selection) if batch else before
+        after = await inventory(c, slot, resources=resources, base=selection, binding=binding) if batch else before
         spans["inventory_ns"] += perf_counter_ns() - started
     check(c, after, doc, slot)
     if identity(before) != identity(after):

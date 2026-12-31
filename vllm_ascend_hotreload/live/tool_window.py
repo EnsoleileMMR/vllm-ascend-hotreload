@@ -70,10 +70,13 @@ def inspect(owner, data):
         from ..atomic.base import available
         row["base_available"] = sorted(set(data["objects"]).intersection(available(owner)))
     slots = [describe(p, plan) for p, plan in rows]
-    if data.get("atomic") and data.get("selection"):
+    if data.get("atomic") and data.get("selection") and (
+            "binding" in data["selection"] or "kernel" in data.get("checks", ())):
+        from ..atomic.base import cold_links
         for slot, (patch, _) in zip(slots, rows):
-            if getattr(patch, "_cold_bindings", None):
-                slot["cold_bindings"] = patch._cold_bindings
+            links = cold_links(owner, patch, data.get("objects"))
+            if links:
+                slot["cold_bindings"] = links
     return dict(row, active_slots=slots)
 
 

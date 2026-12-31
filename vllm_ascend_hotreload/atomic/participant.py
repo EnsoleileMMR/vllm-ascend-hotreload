@@ -145,9 +145,6 @@ def transition(owner, action, data):
         owner.stage = "built"
         row = owner.status()
         row.update(elapsed)
-        joint = getattr(owner.pending, "joint", None)
-        if joint and owner.before is None:
-            row["cold_parameters"] = joint.recipe.get("original_parameters", {})
         if event is not None:
             row["capture_event"] = dict(event, graph_id=digest(row["graph"]["entries"]),
                                         generation=row["graph"]["rebuilds"])

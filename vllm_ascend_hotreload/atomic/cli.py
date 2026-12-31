@@ -1,11 +1,13 @@
 """Explicit protocol 3 grammar. No policy, retries, or automatic selection of checks."""
 import asyncio
 import json
+import sys
 import time
 from pathlib import Path
 
 from ..managed.cli import _JsonParser, read_spec
 from ..managed.discovery import _candidates
+from ..managed.ipc import decode
 from ..managed.planner import Rejected
 from vllm_ascend_hotreload.tools.client import Client
 from .protocol import Invalid, require, result, exit_code, inputs
@@ -20,6 +22,20 @@ def _flags(p, fields):
                    "ints": {"action": "append", "type": int},
                    "path": {"type": Path}, "": {}}[typ]
         p.add_argument("--" + name.replace("_", "-"), **options)
+
+
+def _input(path):
+    """Only V3 verification waves accept formatted JSON above the spec limit."""
+    limit = 128 * 1024
+    if path == Path("-"):
+        content = sys.stdin.buffer.read(limit + 1)
+    else:
+        with path.open("rb") as f:
+            content = f.read(limit + 1)
+    require(len(content) <= limit, "verification input file exceeds 128 KiB")
+    value = decode(content)
+    inputs(value)
+    return value
 
 
 def parse(argv):
@@ -95,9 +111,7 @@ def parse(argv):
     if "spec" in row:
         row["spec"] = read_spec(row["spec"])
     if "input" in row:
-        # Bound raw JSON independently. Measure the canonical wire payload.
-        row["input"] = read_spec(row["input"], limit=128 * 1024)
-        inputs(row["input"])
+        row["input"] = _input(row["input"])
     keys = {"tx": "tx_id", "plan": "plan_id", "diff": "diff_id", "full": "detail", "input": "inputs",
             "id": "checkpoint_id", "from_checkpoint": "checkpoint_id"}
     return selection.pack(op, {keys.get(k, k): v for k, v in row.items()})
