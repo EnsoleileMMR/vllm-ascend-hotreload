@@ -24,6 +24,22 @@ hr log optimization --target "$TARGET" --session "$SESSION" --last
 - `hr log optimization --file -` 从标准输入读一条 JSON。每次显式写入产生新的 `log_id`，可用 `--id` 回读。按 ID 查询会顺序扫描，`--last` 只读文件尾部。不要在写入结果不确定时盲目重发。
 - `code=LOG` 表示已读取，`LOG_RECORDED` 表示已记一轮。两者均不评价算法收益。查询只返回历史事实，`live_now=NOT_QUERIED`。需要实时状态时另用 V3 status。
 
+### 在 Agent Loop 中给人看
+
+三个命令默认保持原 JSON。任选一个显示选项，`--brief` 打印一行，`--human` 展开证据、限制及回查 ID。省略两者即可查看同一记录的完整字段。可选的 `--round-id G6` 是调用者提供的显示标签，不写盘、不参与关联。方括号中的短 ID 优先取原发布事务，回滚无法关联原发布时取本次操作事务。回查用完整的请求 ID 或优化日志 ID。
+
+```bash
+hr log verifier --target "$TARGET" --session "$SESSION" --request-id "$COMMIT" --verify-id "$COLLECT" --brief --round-id G6
+hr log rollback --target "$TARGET" --session "$SESSION" --request-id "$ROLLBACK" --verify-id "$RECHECK" --human --round-id G6
+hr log optimization --target "$TARGET" --session "$SESSION" --file case.json --brief --round-id G6
+# 已写过的优化记录用 --id 或 --last 回读，避免重新追加
+hr log optimization --target "$TARGET" --session "$SESSION" --last --human
+```
+
+- 发布与回滚状态来自回执核对结果。查看执行证据时，使用 `--verify-id` 显式关联候选取证或恢复后同版本的取证。主机发射只证明下发，捕图与回放关联取自 `graph.provenance`。重建图覆盖数按 Rank 与图规格计数。Token 比对仅涵盖本次观测。
+- 优化摘要展示调用者提供的负载、样本和指标。正负号表示相对基线的数值变化，不自动判断收益是否稳定。Agent 的文字决策不能证明回滚已经执行。附带的耗时与指标保留在原始 JSON 中。
+- 显示不补测、不修改验证结果，不更改退出码。命令成功表示日志读写成功，仍可能看到未命中、证据缺口或输出不一致。文本有长度限制，自动化判断请用原 JSON。
+
 ### case.json 示例
 
 替换两个请求 ID 和实测数据。下列数字仅用于说明格式。
@@ -70,6 +86,18 @@ async def save_round(target, commit, collect, rollback, case, before, after):
 ```
 
 三个调用可独立使用。若只需写一轮结果，直接调用 `record` 即可。它复用回执校验逻辑，无需预先调用两种查询。常驻 Agent 可用 SDK 避免重复启动 Python。在提交、放弃或恢复接单后处理日志，避免占用候选租约。计时看 `elapsed_ns`，包含本地调度和读写，不包含 CLI 冷启动或终端打印。
+
+```python
+from vllm_ascend_hotreload.tools import render_log
+
+# 使用已有结果，不重新查询或写入
+for result in (proof, record, undo):
+    print(render_log(result, style="brief", round_id="G6"))
+print(render_log(proof))  # 默认 human
+print(render_log(collect, style="brief"))  # 也可直接渲染 collect / baseline 的原始结果
+```
+
+`render_log` 是同步纯格式化函数，只返回字符串。直接渲染观测结果不会推断是否已发布。要核对控制端决议、各 Rank 和放行状态，请传 `Verifier.log()` 或 `Rollback.log()` 返回的投影，不能只传 commit 或 rollback 的原始应答。
 
 ## 证据与边界
 

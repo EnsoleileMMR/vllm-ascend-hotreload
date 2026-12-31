@@ -6,7 +6,7 @@ from unittest.mock import patch
 import unittest
 
 from . import test_atomic_v3 as fixture
-from vllm_ascend_hotreload.tools import Verifier, Rollback, OptimizationLog
+from vllm_ascend_hotreload.tools import Verifier, Rollback, OptimizationLog, render_log
 from vllm_ascend_hotreload.tools import logs, log_cli
 from vllm_ascend_hotreload.verifier.v3.log import observation
 
@@ -53,6 +53,8 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(log["link"], "CANDIDATE")
             self.assertEqual(log["verification"]["evidence_id"], r["evidence_id"])
             self.assertTrue(log["verification"]["wave"]["wave_ns"])
+            self.assertIn("已发布", render_log(log))
+            self.assertIn("Python 入口", render_log(r, style="brief"))
             self.assertNotIn("prompts", json.dumps(log))
             self.assertEqual((await self.ver.log())["request_id"], r["request_id"])
             self.assertTrue(self.gate.open)
@@ -61,9 +63,11 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
         pub = await self.publish()
         item = await self.ver.log(pub["request_id"])
         self.assertEqual(item["operation"]["verification"]["state"], "UNVERIFIED")
+        self.assertIn("未验证实际执行", render_log(item))
         rb = await self.call("rollback.execute", "ROLLED_BACK")
         out = await self.rb.log(rb["request_id"])
         self.assertEqual(out["rollback"]["restoration"], "CONFIRMED", out)
+        self.assertIn("已回滚", render_log(out))
         self.assertEqual(out["rollback"]["graph_replay"], "NOT_OBSERVED")
         self.assertEqual(out["operation"]["rollback"]["depth"], 0)
         self.assertEqual(len(out["rollback"]["ranks"]), 2)
@@ -106,6 +110,7 @@ class LogTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(logs, "_load", altered):
                 result = await self.rb.log(r["request_id"])
                 self.assertEqual(result["rollback"]["restoration"], "UNCONFIRMED", result)
+                self.assertIn("恢复未确认", render_log(result))
 
     async def test_wrong_subject_and_offline_abort(self):
         r, pub = await self.observed()
