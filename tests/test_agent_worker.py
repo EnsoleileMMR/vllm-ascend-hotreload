@@ -88,6 +88,7 @@ def test_agent_fence_state_and_receipts(session):
             outer = Controller.__new__(Controller)
             outer.folder = session
             outer.policy = "strict"
+            outer.fixtures_only = False
             outer.agent_generation = outer.transactions_started = 0
             outer.companion = outer.uncertain = None
             outer.plans = {"old": 1}
@@ -131,7 +132,7 @@ def test_agent_fence_state_and_receipts(session):
             assert (await outer.handle({**change, "request_id": "stale"}))["code"] == "STALE_REVISION"
             for rank in self.client.workers:
                 vals = list(rank.model_runner.cudagraph_manager.graphs.values())
-                assert vals and all(v[0].item() == (6 if rank.rank == 0 else 1) for v in vals)
+                assert vals and all(v.replay()[0].item() == (6 if rank.rank == 0 else 1) for v in vals)
             undo = message("restore", """def run(worker, tools):
     if tools.state.pop('prior', None) is not None:
         del tools.runner.model.forward
@@ -256,6 +257,9 @@ def test_worker_hook_commit_undo_or_abort(session, monkeypatch, abort):
     if abort:
         part.transition("abort", data)
     else:
+        with pytest.raises(RuntimeError, match="verification probes must be removed"):
+            part.transition("commit", data)
+        part.transition("seal", data)
         part.transition("commit", data)
         next((session / "hooks").iterdir()).unlink()
         for action in ("prepare", "install", "rebuild", "commit"):

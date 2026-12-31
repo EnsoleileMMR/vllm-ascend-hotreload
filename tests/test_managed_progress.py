@@ -44,6 +44,7 @@ class EngineActivity(unittest.IsolatedAsyncioTestCase):
         progress.mark(c, "rebuild", phase="candidate")
         owner.companion = None
         owner.transactions_started = 1
+        owner.fixtures_only = False
         owner.folder = NS(name="session")
         owner.lock = asyncio.Lock()
         owner.uncertain = "a"

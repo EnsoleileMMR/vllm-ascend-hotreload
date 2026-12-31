@@ -16,7 +16,7 @@ from types import CellType, CodeType, FunctionType, ModuleType
 from uuid import uuid4
 
 from ..managed.source import _compile_body, _installed_node, _tree_hash
-from .bindings import _MISSING, Slots as _Slots, read as _read, references
+from .bindings import _MISSING, Slots as _Slots, declaration_owner as _owner, read as _read, references
 
 
 def _same_constant(value, expected):
@@ -30,14 +30,6 @@ def _module(name):
     if not isinstance(mod, ModuleType):
         raise ValueError("dependency not loaded: " + name)
     return mod
-
-
-def _owner(module, name):
-    parent, _, key = name.rpartition(".")
-    owner = vars(module).get(parent) if parent else module
-    if parent and not isinstance(owner, type):
-        raise ValueError("missing class " + parent)
-    return owner, key
 
 
 def _jit_body(kernel):
@@ -259,7 +251,8 @@ def _trim_scope(scope, change):
 
 class Joint:
     def __init__(self, recipe, graph_roots, *, sources, standby=None, revision=None, prior=None, sites=None, roots=(),
-                 drivers=(), compiled=False):
+                 drivers=(), compiled=False, plain=False):
+        self.plain = plain
         from .programs import preparing
         self.programs = preparing()
         self.live = inspect_modules(recipe, prior)
@@ -288,6 +281,8 @@ class Joint:
         self.host_images = {}
         self.entries = {}
         self.binaries = Counter()
+        from ..verifier.adapters.triton import Launches
+        self.observations = Launches()
         self.parameters = {}
         self.parameter_misses = 0
         self.unidentified = self.retired_calls = 0
@@ -295,7 +290,7 @@ class Joint:
         self.revision = revision
         self.leaves = {}
         self.reused = []
-        self.recording_specs = [] if graph_roots else None
+        self.recording_specs = [] if graph_roots and not plain else None
         self._build()
         self.retired = set()
         if recipe.get("retired_modules"):
@@ -386,7 +381,7 @@ class Joint:
             if replaced.setdefault(id(old), (old, fresh, symbol))[1] is not fresh:
                 raise ValueError("ambiguous successor for shared binding: " + symbol)
 
-        self.restored, self.startup_guards = {}, {}
+        self.restored, self.startup_guards, self.undo_guards = {}, {}, set()
         if self.recipe.get("restored_bindings"):
             from .restore_bindings import stage
             self.restored = stage(self, scopes, link)
@@ -602,11 +597,15 @@ class Joint:
         # Every withdrawn implementation can become live on undo, including
         # the parent's temporary kernel when a successor restores a fallback.
         from .restore_bindings import remember
-        remember(self, value, kind)
+        remember(self, value, kind, inverse=True)
         if kind == "triton":
             self._observe(Joint._watch_kernel, value, symbol, True)
 
     def _observe(self, watch, *args):
+        if self.plain:
+            if watch is Joint._watch_helper:
+                self.helpers[args[1]] = self.captures[args[1]] = 0
+            return
         # Keep the recipe for an interrupted undo, never the probe closures.
         if self.recording_specs is not None:
             self.recording_specs.append((watch, args))
@@ -722,6 +721,7 @@ class Joint:
         def record(program):
             active = capture and capture()
             self._record_program(row.symbol, program, active)
+            self.observations.record(row.symbol, row.fresh, (), {}, program, bool(active), caller=label)
             self.helpers[label] += 1
             if active:
                 self.captures[label] += 1
@@ -771,7 +771,9 @@ class Joint:
                 elif retired:
                     self.retired_calls += 1
                 else:
-                    self._record_program(symbol, compiled, capture and capture(), frame, kernel)
+                    recording = bool(capture and capture())
+                    self._record_program(symbol, compiled, recording, frame, kernel)
+                    self.observations.record(symbol, kernel, args, kwargs, compiled, recording)
                     if parameters:
                         self._record_parameters(symbol, parameters, positional, args, kwargs)
             return compiled
@@ -984,7 +986,9 @@ class Joint:
                 "parameters": self.parameters.copy(), "parameter_misses": self.parameter_misses,
                 "captures": dict(self.captures), "binaries": dict(self.binaries),
                 "in_graph": self.in_graph, "recordings": self.recordings,
-                "unidentified": self.unidentified, "retired_calls": self.retired_calls,
+                "unidentified": self.unidentified + int(self.observations.overflow), "retired_calls": self.retired_calls,
+                "observations": self.observations.export(),
+                "expected_parameters": self.recipe.get("parameters", {}),
                 "rebound_references": self.rebound, "live_bindings": len(self.slots.written),
                 "invalidated_caches": (sum(key == "_compiled_cache" for _, key in self.slots.written)
                                        + sum(row.rebuilt for row in self.executors.tables)),

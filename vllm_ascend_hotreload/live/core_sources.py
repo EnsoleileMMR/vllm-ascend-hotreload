@@ -39,11 +39,12 @@ class SchedulerOwner(Participant):
 
         targets = tuple(spec["targets"])
         grant = packages.approved.resolve("python", spec["site"], spec["variant"])
-        live = resolve_signed(grant, self, targets, owner_lookup=lookup)
+        effects = []
+        live = resolve_signed(grant, self, targets, owner_lookup=lookup, effects=effects)
         if resolved is not None:
             resolved.update(live)
         plan = classify("python", spec["site"], spec["variant"], in_model=False, graphs=False)
-        return plan.definitions(targets, live, engine=True)
+        return plan.definitions(targets, live, engine=True, effects=effects)
 
 
 def run(core, state, payload, drained):
@@ -63,10 +64,15 @@ def run(core, state, payload, drained):
                 raise RuntimeError("a previous scheduler update is incomplete")
             value = owner._classify(data).to_dict()
         elif phase == "status":
-            value = owner.status()
+            if data.get("tool_inventory"):
+                from .tool_window import inspect
+                value = inspect(owner, data)
+            else:
+                value = owner.status()
         else:
             fn = getattr(state.original_schedule, "__func__", None)
-            touched = any(p and fn in p.changes for p in (owner.active, owner.pending, owner.before))
+            touched = any(p and fn in p.changes for p in
+                          (owner.active, owner.pending, owner.before, getattr(owner.parent_probe, "patch", None)))
             value = owner.transition(phase, data)
         return {**result, "ok": True, **value}
     except Exception as exc:
@@ -74,5 +80,6 @@ def run(core, state, payload, drained):
     finally:
         # Keep the scheduler's existing ownership check in sync with our own
         # reversible __code__ write. It still detects any unrelated mutation.
-        if touched and phase in ("install", "seal", "abort"):
+        if touched and phase in ("install", "seal", "collect", "abort", "recover_close", "active-open", "active-close",
+                                 "tool-open", "tool-close"):
             state.original_code = fn.__code__

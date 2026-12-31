@@ -33,8 +33,8 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         build = participant._candidate
         hold_next = iter((True, True))
 
-        def candidate(*args):
-            result = build(*args)
+        def candidate(*args, **kwargs):
+            result = build(*args, **kwargs)
             if held is None:
                 programs.preparing().bind(None, package()[0], b"program")
             else:

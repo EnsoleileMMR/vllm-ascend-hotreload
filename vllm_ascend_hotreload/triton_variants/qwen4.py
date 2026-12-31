@@ -122,6 +122,7 @@ def combine(variant):
             x, block, weights, out, xs, bs, ws, ys, valid, width, channels, weighted, tile, **flags,
         )
 
+    launch.jit, launch.expected = _combine_tiled, {"TILE": tile}
     ptrs = "residual_ptr block_output_ptr injection_ptr output_ptr "
     strides = "stride_residual_row stride_block_row stride_injection_row stride_output_row "
     spec = "GROUP_DIM HC_COUNT HAS_INJECTION "
@@ -164,6 +165,7 @@ def gate(variant):
         sizes = (rows, triton.cdiv(width, tile))
         return _gate_tiled[sizes](x, gates, out, xs, gs, ys, width, channels, tile)
 
+    launch.jit, launch.expected = _gate_tiled, {"TILE": tile}
     ptrs = "x_ptr gate_ptr output_ptr "
     spec = "stride_x_row stride_gate_row stride_output_row GROUP_DIM HC_COUNT "
     targets = [

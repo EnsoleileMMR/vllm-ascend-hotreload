@@ -9,7 +9,7 @@ from unittest.mock import patch
 import torch
 
 from tests import test_restart_transactions as fixture
-from tests.test_live_transaction import Batch
+from tests.test_live_transaction import Batch, Program
 from vllm_ascend_hotreload.live.graph import Graphs
 from vllm_ascend_hotreload.managed.restart_reference import verified
 
@@ -77,7 +77,7 @@ class ReceiverTransactions(unittest.IsolatedAsyncioTestCase):
                 m._candidates = {}
                 for d in descs:
                     m._capture_stream(d)
-                    m.graphs[d] = runner.model.forward()
+                    m.graphs[d] = Program(runner.model.forward())
 
             def step(index, m=m, runner=runner):
                 table = m._decode_descs[1, 0, 1]
@@ -253,9 +253,9 @@ class ReceiverTransactions(unittest.IsolatedAsyncioTestCase):
     def add_draft(rank):
         runner = rank.model_runner
         main = runner.cudagraph_manager
-        draft = NS(graphs=dict(main.graphs), needs_capture=lambda: True, _graphs_captured=True,
+        draft = NS(graphs={d: Program(p.output) for d, p in main.graphs.items()}, needs_capture=lambda: True, _graphs_captured=True,
                    _capture_stream=lambda desc: None)
-        draft.run_fullgraph = lambda desc: draft.graphs[desc]
+        draft.run_fullgraph = lambda desc: draft.graphs[desc].replay()
         runner.speculator = NS(model=type(runner.model)(), cudagraph_manager=draft)
         runner.speculator.model.layers[0] = runner.model.layers[0]
         graph = rank.participant.graphs = Graphs(runner)
@@ -270,7 +270,7 @@ class ReceiverTransactions(unittest.IsolatedAsyncioTestCase):
             for m, model in ((main, runner.model), (draft, runner.speculator.model)):
                 for d in m.graphs:
                     m._capture_stream(d)
-                    m.graphs[d] = model.forward()
+                    m.graphs[d] = Program(model.forward())
             graph._finish_capture()
 
         rank.step = step
@@ -380,7 +380,7 @@ class ReceiverTransactions(unittest.IsolatedAsyncioTestCase):
                     manager._capture_stream(desc)
                     stream = True
                     try:
-                        manager.graphs[desc] = forward()
+                        manager.graphs[desc] = Program(forward())
                     finally:
                         stream = False
 

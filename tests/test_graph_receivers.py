@@ -12,7 +12,8 @@ from vllm_ascend_hotreload.live.graph_runtime import capture_ok
 
 
 class Program:
-    pass
+    def replay(self):
+        return None
 
 
 class Mode(Enum):
@@ -32,6 +33,10 @@ def candidate(*owners):
     revision.capture_owners = ()
     revision.installed = False
     revision.sealed = True
+    revision.monitor_errors = revision.retired_calls = 0
+    revision.entry_window = None
+    revision.monitored = False
+    revision.observed = set()
     revision.changes, revision.device_checks = {}, {}
     return revision
 

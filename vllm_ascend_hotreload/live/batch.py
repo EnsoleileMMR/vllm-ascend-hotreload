@@ -31,7 +31,15 @@ async def describe(c, spec):
             "recapture": any(x["recapture"] for x in plans)}
 
 
-async def change(c, spec, undo, out):
+def _confirm_step(step):
+    if step.get("verification", {}).get("mode") == "LIGHT":
+        from ..verifier.application import confirm
+        from .transaction import Uncertain
+        if not confirm(step):
+            raise Uncertain("incomplete LIGHT evidence in a grouped publication")
+
+
+async def change(c, spec, undo, out, *, immediate=None):
     from .transaction import Refused, Uncertain, _transition, sched
     changes = list(spec["changes"])
     if undo:
@@ -42,9 +50,20 @@ async def change(c, spec, undo, out):
     try:
         for index, entry in enumerate(changes):
             step = {"request_id": rid, "timings": {}, "index": index, "kind": entry["kind"]}
+            if not undo:
+                # Use the pre-resolved scope for that receiver. LIGHT compares
+                # the prepared plan again before any slot is installed.
+                step["plan"] = out["plan"]["actions"][index]
+            elif out.get("target_request_id"):
+                step["target_request_id"] = out["target_request_id"]
+                step["published_step"] = len(changes) - index - 1
             out["steps"].append(step)
             c.journal.record("step_start", rid, index=index, undo=undo, kind=entry["kind"])
-            await _transition(c, entry, undo, None, step, await sched(c))
+            original = immediate["steps"][-1-index] if immediate else None
+            if original and original.get("verification", {}).get("mode") != "LIGHT":
+                original = None
+            await _transition(c, entry, undo, None, step, await sched(c), immediate=original)
+            _confirm_step(step)
             completed.append(entry)
             c.journal.record("step_verified", rid, index=index, undo=undo)
     except Refused as exc:
@@ -54,10 +73,13 @@ async def change(c, spec, undo, out):
             raise Uncertain("a committed revision could not be restored in full") from exc
         out["compensation"] = []
         c.journal.record("batch_abort", rid, completed=len(completed))
-        for entry in reversed(completed):
+        for index, entry in reversed(list(enumerate(completed))):
             reverted = {"request_id": rid, "timings": {}}
             try:
-                await _transition(c, entry, True, None, reverted, await sched(c))
+                applied = out["steps"][index]
+                previous = applied if applied.get("verification", {}).get("mode") == "LIGHT" else None
+                await _transition(c, entry, True, None, reverted, await sched(c), immediate=previous)
+                _confirm_step(reverted)
             except Refused as failure:
                 raise Uncertain("failed to compensate a staged change") from failure
             out["compensation"].append(reverted)

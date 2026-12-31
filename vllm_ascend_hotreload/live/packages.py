@@ -86,6 +86,13 @@ class RevisionSources:
         self.filename = "<ascend-hr-" + sha256(text.encode()).hexdigest() + ".py>"
         self.pin = _pin(self.filename, text)
 
+    def node(self, module, key):
+        """Read just this declaration at its installed line offset in the pinned revision."""
+        start = self.offsets[module, key]
+        stop = min((n for n in self.offsets.values() if n > start), default=None)
+        text = "".join(self.pin.entry[2][start:stop])
+        return self.parse(module, key, text).body[0]
+
     def parse(self, module, key, text):
         tree = ast.parse(text)
         if len(tree.body) != 1:
@@ -103,7 +110,7 @@ def _module(candidate):
     return mod
 
 
-def build_family(plan, sites, *, standby=None, prior=None, roots=()):
+def build_family(plan, sites, *, standby=None, prior=None, roots=(), diff_coverage=False, plain=False):
     from dataclasses import replace
     from ..managed.source import find_targets
     from .family import FamilyBinding, local_targets, validate_family
@@ -112,6 +119,10 @@ def build_family(plan, sites, *, standby=None, prior=None, roots=()):
     mod = _module(grant)
     methods = getattr(mod, "__rsi_methods__", None)
     definitions = plan.site.startswith("definitions.")
+    if definitions:
+        # Signed definition modules provide factories, never an installed
+        # module-level replace(). Release its globals cycle and source pin.
+        vars(mod).pop("replace", None)
     if definitions and (methods is None or getattr(mod, "__rsi_snapshot__", None) != plan.site.split(".")[1]):
         raise ValueError("missing or incorrect signed snapshot")
     if methods is None:
@@ -150,7 +161,8 @@ def build_family(plan, sites, *, standby=None, prior=None, roots=()):
     if definitions:
         from .definitions import Definitions
         recipe = None if engine else getattr(mod, "__rsi_bundle__", None)
-        return Definitions(replace(plan, targets=local), sites, factories, recipe, standby=standby, prior=prior, roots=roots)
+        return Definitions(replace(plan, targets=local), sites, factories, recipe, standby=standby,
+                           prior=prior, roots=roots, diff_coverage=diff_coverage, plain=plain)
     members = [Binding(sites[key], key, plan.variant, digest=grant.digest,
                        replace=factories[key](sites[key].method))
                for key in plan.targets]

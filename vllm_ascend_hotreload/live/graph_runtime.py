@@ -712,6 +712,20 @@ class GraphInventory:
     def active(self):
         return {row["owner"] for row in self.rows.values()}
 
+    def entries(self):
+        """Bind replay to the actual program in each manager, without pinning old graphs."""
+        result = {}
+        for name, manager in self.owners.items():
+            for desc, program in getattr(manager, "graphs", {}).items():
+                if hasattr(desc, "num_tokens"):
+                    result[self.key(name, "full", desc)] = id(program)
+            wrapper = self.wrappers[name]
+            if wrapper is not None:
+                for entry in wrapper.entries.values():
+                    if entry.capture is not None:
+                        result[self.key(name, "segmented", entry)] = id(entry.capture)
+        return result
+
     def receiver_roles(self, receivers):
         """Classify only exclusive receivers. A shared or unknown one still owes both trees."""
         active = self.active()
@@ -787,6 +801,41 @@ class GraphInventory:
                 yield role, kind, self.owners[role], "_capture_stream" if recording else "run_fullgraph"
             else:
                 yield role, kind, self.wrappers[role], "_capture" if recording else "_replay"
+
+
+def _standalone_npu_pool(runner, manager, segmented):
+    """Ascend V2 without the GPU fault-tolerance package (openEuler 0.34).
+
+    Use the same global pool slot as Platform.get_global_graph_pool. Do not
+    attempt to recycle ACL graph state for other backends or partial graphs.
+    """
+    import torch
+    from vllm.platforms import current_platform
+
+    cls = type(current_platform)
+    handle = getattr(torch.npu, "graph_pool_handle", None)
+    previous = getattr(cls, "_global_graph_pool", None)
+    if (segmented or type(manager).__module__ != "vllm_ascend.worker.v2.aclgraph_utils"
+            or type(manager).__name__ != "ModelAclGraphManager"
+            or getattr(runner, "cudagraph_manager", None) is not manager
+            or getattr(manager, "model_runner", None) is not runner
+            or getattr(manager, "breakable_cg_runner", None) is not None
+            or not callable(handle) or previous is None or getattr(manager, "pool", None) is not previous
+            or any(obj is not manager and getattr(obj, "graphs", None) for _, obj in owners(runner))):
+        raise ValueError("unsupported standalone Ascend V2 graph pool ownership")
+
+    def renew(owner):
+        if (owner is not runner or owner.cudagraph_manager is not manager or manager.graphs
+                or manager._graphs_captured or manager.pool is not previous or cls._global_graph_pool is not previous):
+            raise RuntimeError("graph ownership changed before pool renewal")
+        fresh = handle()
+        if fresh is None or fresh == previous:
+            raise RuntimeError("graph pool handle was not renewed")
+        cls._global_graph_pool = manager.pool = fresh
+        if current_platform.get_global_graph_pool() is not fresh:
+            raise RuntimeError("platform did not retain the new graph pool")
+
+    return renew
 
 
 def _capture_programs(programs, label, capture):

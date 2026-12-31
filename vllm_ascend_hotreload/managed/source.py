@@ -32,27 +32,26 @@ def _tree_hash(node):
     return _hash(ast.dump(node, include_attributes=False).encode())
 
 
+def _collect_functions(body, functions, owner=""):
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            _collect_functions(node.body, functions, owner + node.name + ".")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            key = owner + node.name
+            functions[key] = None if key in functions else copy.deepcopy(node)
+            # Preserve the entire signature, decorators, annotations, imports,
+            # class members and module-level code in the structural check.
+            if functions[key] is not None:
+                node.body = [ast.Pass()]
+
+
 def _read_functions(text):
     try:
         tree = ast.parse(text, filename="<working-tree>")
     except (SyntaxError, ValueError, RecursionError) as exc:
         raise Rejected("INVALID_SOURCE", f"cannot parse candidate at line {getattr(exc, 'lineno', '?')}") from exc
     functions = {}
-
-    def walk(body, owner=""):
-        for node in body:
-            if isinstance(node, ast.ClassDef):
-                walk(node.body, owner + node.name + ".")
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                key = owner + node.name
-                # Only rebind body below. No descendants of this node are mutated.
-                functions[key] = None if key in functions else copy.copy(node)
-                # Preserve the entire signature, decorators, annotations, imports,
-                # class members and module-level code in the structural check.
-                if functions[key] is not None:
-                    node.body = [ast.Pass()]
-
-    walk(tree.body)
+    _collect_functions(tree.body, functions)
     return functions, _tree_hash(tree)
 
 
@@ -249,7 +248,7 @@ def analyze(path, before, after):
     return edits[0] if edits else None
 
 
-def analyze_all(path, before, after, *, complete=False):
+def analyze_all(path, before, after, *, complete=False, restore=frozenset()):
     """Validate the whole file before choosing any eligible method bodies."""
     suffix = Path(path).suffix
     if suffix in (".so", ".cpp", ".h", ".cc", ".cu", ".asc", ".hpp", ".c"):
@@ -266,7 +265,7 @@ def analyze_all(path, before, after, *, complete=False):
         if _tree_hash(ast.parse(before)) != _tree_hash(ast.parse(after)):
             raise Rejected("AMBIGUOUS_SOURCE", "multiple definitions of the same symbol")
         return []
-    changed = [k for k in old if _tree_hash(old[k]) != _tree_hash(new[k])]
+    changed = [k for k in old if (path, k) in restore or _tree_hash(old[k]) != _tree_hash(new[k])]
     # Only the selected-site batch has an eight-entry wire format.
     # A complete revision signs its entire receiver set in one package.
     if not complete and len(changed) > 8:
@@ -294,6 +293,10 @@ def _definition_edit(path, module, old, new, key, *, complete=False):
         if "." not in key and not complete:
             raise Rejected("UNMAPPED_SOURCE", "use --restart-equivalent to discover module functions")
         _validate_method(node, module, key, runtime_entry=True)
+        if not complete:
+            from .restart import _state_writes
+            if _state_writes(old[key]) != _state_writes(node):
+                raise Rejected("PERSISTENT_WRITE", "cannot reverse persistent writes in " + key)
         if _uses_class(node) != _uses_class(old[key]):
             raise Rejected("UNSUPPORTED_METHOD", "cannot add or remove the class closure of a live method")
     source = ast.unparse(node)
@@ -758,10 +761,10 @@ class Workspace:
             raise Rejected("UNSUPPORTED_METHOD", "source file too large")
         return path, before, after
 
-    def publish(self, edit, site):
+    def publish(self, edit, site, *, on_create=None):
         from ..live import approved
         return approved._publish_payload(self.store, self._signer, self.profile, edit.kind, site,
-                                         edit.payload(site), edit.kind + "-v1")
+                                         edit.payload(site), edit.kind + "-v1", on_create=on_create)
 
     def enroll_native(self, directory):
         """Only the launch command can enroll an operator-controlled local build directory."""

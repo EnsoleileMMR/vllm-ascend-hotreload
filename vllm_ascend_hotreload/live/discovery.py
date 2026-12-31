@@ -291,6 +291,12 @@ class Inventory:
         warmup = jit_scope.warmup_base()
         self.driver_owner = driver.inventory_owner if driver is not None else None
         self.truncated = False
+        self.limit = None
+        depth_limit = int(os.getenv("ASCEND_HOTRELOAD_DISCOVERY_DEPTH", str(_MAX_DEPTH)))
+        object_limit = int(os.getenv("ASCEND_HOTRELOAD_DISCOVERY_OBJECTS", str(_MAX_OBJECTS)))
+        entry_limit = int(os.getenv("ASCEND_HOTRELOAD_DISCOVERY_ENTRIES", str(_MAX_ENTRIES)))
+        if not (1 <= depth_limit <= 64 and 1 <= object_limit <= 1_000_000 and 1 <= entry_limit <= 10_000_000):
+            raise ValueError("invalid discovery budget")
         queue = deque()
         seen = set()
         size = 0
@@ -298,8 +304,9 @@ class Inventory:
         def visit(path, obj, depth):
             if id(obj) in seen or obj is None:
                 return
-            if depth > _MAX_DEPTH or len(seen) >= _MAX_OBJECTS:
+            if depth > depth_limit or len(seen) >= object_limit:
                 self.truncated = True
+                self.limit = self.limit or ("depth" if depth > depth_limit else "objects")
                 return
             seen.add(id(obj))
             if type(obj) not in (tuple, list, dict):
@@ -314,8 +321,9 @@ class Inventory:
             path, obj, depth = queue.popleft()
             for key, value in _fields(obj):
                 size += 1
-                if size > _MAX_ENTRIES:
+                if size > entry_limit:
                     self.truncated = True
+                    self.limit = "entries"
                     return
                 field = _name(key)
                 if field is None or (path.startswith("model") and field in ("_parameters", "_buffers", "_modules")):
@@ -583,8 +591,8 @@ def process(role, identity, roots, *, resolved=None, index=None):
         info["module_function"] = True
         host = identity
         if (role in ("api", "engine") and not index.driver_owner and identity.get("parent")
-                and identity.get("host_before") and identity.get("file_hash")):
-            host = dict(identity, before=identity["host_before"])
+                and (identity.get("host_before") or identity.get("dispatch_base")) and identity.get("file_hash")):
+            host = dict(identity, before=identity.get("host_before") or identity["dispatch_base"])
             del host["parent"]
         if (role in ("api", "engine") and not sites and not refs
                 and matches(vars(mod)[name], host, file_hashes=index.file_hashes, compiled_files=index.compiled_files)):
@@ -621,7 +629,8 @@ def process(role, identity, roots, *, resolved=None, index=None):
                     info.update(forward_provider=provider, **_host_dispatch_state(index, None, name))
     if index.truncated or issues:
         info["incomplete"] = True
-        info["diagnostics"] = (issues + ([{"reason": "DISCOVERY_LIMIT"}] if index.truncated else []))[:4]
+        info["diagnostics"] = (issues + ([{"reason": "DISCOVERY_LIMIT", "limit": index.limit}]
+                                        if index.truncated else []))[:4]
     if role == "engine" and sites and not info.get("incomplete"):
         from .reachability import dependencies
         impact = dependencies(index, identity, sites, refs)
@@ -833,6 +842,7 @@ def _class_body(module, qualname):
 
 def discover_definition(runner, identity, checkout=None, *, worker=None, compiled=False, graphs=False, index=None):
     """Return the concrete local targets and a serializable explanation for the controller."""
+    from .lifecycle import check
     from .reachability import dependencies
     module, qualname = identity["module"], identity["qualname"]
     index = index or Inventory.worker(runner, module, worker)
@@ -858,7 +868,7 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
     if any(isinstance(t, ClassBody) for t in sites.values()):
         info["scope_basis"] = "class_body"
     if index.truncated:
-        issues.append({"reason": "DISCOVERY_LIMIT"})
+        issues.append({"reason": "DISCOVERY_LIMIT", "limit": index.limit})
     if not receiver_budget(references):
         issues.append({"reason": "REFERENCE_LIMIT", "references": len(references)})
     if "." not in qualname and mod is not None:
@@ -994,17 +1004,20 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
         elif (compiled or graphs) and not graph and "step" not in impact:
             issues.append({"reason": "UNKNOWN_GRAPH_SCOPE"})
         info.update(dependencies=impact, graph_sensitive=graph)
-        if not issues:
-            evidence = [*references, *(imports or ())]
-            if jit_guard:
-                evidence.append(jit_guard)
-            if local:
-                evidence.append(local)
-            if info.get("model_helper"):
-                evidence.append(helper)
-            if caller_guards:
-                evidence.append(caller_guards)
-            info.update(level="L2" if graph and graphs else "L0", guard=_evidence(sites, evidence))
+    # A transient startup receiver may already be gone. Its result still
+    # prevents us from declaring this a scheduler-only change.
+    issues.extend(check(worker, identity, graphs, info, bool(sites)))
+    if not issues:
+        evidence = [*references, *(imports or ())]
+        if jit_guard:
+            evidence.append(jit_guard)
+        if local:
+            evidence.append(local)
+        if info.get("model_helper"):
+            evidence.append(helper)
+        if caller_guards:
+            evidence.append(caller_guards)
+        info.update(level="L2" if graph and graphs else "L0", guard=_evidence(sites, evidence))
     if issues:
         info["receivers"] = sorted(sites) if receiver_budget(sites) else []
         if any(item["reason"] not in ("MODULE_NOT_LOADED", "NO_LIVE_RECEIVER") for item in issues):
@@ -1014,7 +1027,7 @@ def discover_definition(runner, identity, checkout=None, *, worker=None, compile
     return sites, {"matches": sorted(sites), "process": info}
 
 
-def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=None, thresholds=None):
+def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=None, thresholds=None, effects=None):
     """Read inert metadata from an authenticated grant, without executing the candidate."""
     engine = owner_lookup is not None
     local = local_targets(targets, engine)
@@ -1026,6 +1039,13 @@ def resolve_signed(grant, participant, targets, *, bundle=None, owner_lookup=Non
                and stmt.targets[0].id == "__rsi_bundle__"]
     if changes and engine and local == targets:
         raise ValueError("joint module declarations require Worker ownership")
+    if effects is not None:
+        records = [stmt for stmt in statements if isinstance(stmt, ast.Assign)
+                   and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                   and stmt.targets[0].id == "__rsi_trial_state__"]
+        if records:
+            record, = records
+            effects.extend(ast.literal_eval(record.value))
     active = getattr(participant, "active", None)
     if active is not None:
         from .definitions import Definitions

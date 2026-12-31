@@ -42,7 +42,7 @@ class _Probe:
     Its unique name and the instrumented bytecode are both retired before serving.
     """
 
-    def __init__(self, fn, bound, identity, node, code, *, device=True, branches=None, scratch=None, direct=None):
+    def __init__(self, fn, bound, identity, node, code, *, device=True, branches=None, scratch=None, direct=None, factory=None, budget=None):
         from .branch_calls import observe_selection, observe_workspace
         self.name = "_ascend_hr_hit_" + uuid4().hex
         self.globals = fn.__globals__
@@ -55,6 +55,8 @@ class _Probe:
         if device:
             import torch
             self.capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        if budget is not None:
+            node = self.instrument(fn, factory, node, budget)
         self.branch_reads = observe_selection(node, identity, self.name, branches) if branches else {}
         self.workspace_reads = Counter()
         if scratch:
@@ -96,6 +98,14 @@ class _Probe:
             cls = type(owner)
             self.receiver_type = (cls.__module__ + "." + cls.__qualname__)[:256]
         member.python_calls += 1
+        # Optional V3 fallback, only on the existing temporary entry probe.
+        observer = getattr(self, "argument_observer", None)
+        if observer is not None:
+            import sys
+            try:
+                observer(member.site, sys._getframe(1))
+            except Exception:
+                member.errors += 1
         if self.capture and self.capture():
             if member.target.in_model:
                 member.python_captures += 1
@@ -117,6 +127,36 @@ class _Probe:
         if self.globals.get(self.name) is not self:
             raise RuntimeError("entry probe ownership lost")
         del self.globals[self.name]
+
+
+class _DiffProbe(_Probe):
+    """One counter vector per definition, shared by all of its receivers."""
+
+    def instrument(self, fn, factory, node, budget):
+        from ..managed.planner import digest
+        from ..managed.source import _installed_node, _tree_hash
+        from .diff_coverage import Instrument, Limit
+        old = _installed_node(fn)
+        if _tree_hash(old) != factory.identity["before"]:
+            raise ValueError("coverage parent changed")
+        self.symbol = factory.identity["module"] + "." + factory.identity["qualname"]
+        try:
+            plan = Instrument(self.name, old, node, budget)
+            self.schema, self.counts = plan.schema, plan.counts
+        except (Limit, RecursionError):
+            # Discard the entire partially rewritten tree.
+            node = ast.parse(factory.source).body[0]
+            self.schema = dict(before=factory.identity["before"], after=_tree_hash(node), points=[], edit_id=digest([]),
+                               omitted=[dict(path="body", reason="LIMIT")])
+            self.counts = []
+        return node
+
+    def __call__(self, owner=None, slot=None, flag=True):
+        if slot is None:
+            return super().__call__(owner)
+        if not _inspecting.get():
+            self.counts[slot] += 1
+        return flag
 
 
 def _compiled_body(function, identity, compiled_files=None):
@@ -160,7 +200,10 @@ class Definitions:
     aot = None
     jit_observers = None
 
-    def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None, roots=()):
+    def __init__(self, plan, sites, factories, bundle=None, *, standby=None, prior=None, roots=(),
+                 diff_coverage=False, plain=False):
+        if plain and diff_coverage:
+            raise ValueError("plain installation cannot include coverage")
         from .branch_calls import direct_branches, peer_kernels
         from .packages import RevisionSources
         if bundle:
@@ -178,6 +221,11 @@ class Definitions:
         self.device_checks = {}
         self.probes = {}
         self.sources = RevisionSources(factories, bundle)
+        self.probe_specs = {}
+        self.diff = {}
+        if diff_coverage:
+            from .diff_coverage import MAX_SLOTS
+            budget = MAX_SLOTS
         self.sealed = self.installed = False
         owners, applied, compiled_files, file_hashes = {}, {}, {}, {}
         for key in plan.targets:
@@ -199,21 +247,33 @@ class Definitions:
                     raise ValueError("incompatible method closure")
                 applied[original] = factory
                 self.changes[original] = (original.__code__, code)
-                self.probes[original] = _Probe(original, inspect.ismethod(target.method), identity, node, code,
-                                               device=not key.startswith("engine."), branches=branches,
-                                               scratch=(bundle or {}).get("owned_state"),
-                                               direct=target if isinstance(target, ClassBody) else None)
+                bound, device = inspect.ismethod(target.method), not key.startswith("engine.")
+                if not plain:
+                    cls = _DiffProbe if diff_coverage else _Probe
+                    probe = cls(original, bound, identity, node, code, device=device, branches=branches,
+                                scratch=(bundle or {}).get("owned_state"),
+                                direct=target if isinstance(target, ClassBody) else None,
+                                factory=factory, budget=budget if diff_coverage else None)
+                    self.probes[original] = probe
+                    if diff_coverage:
+                        self.diff[probe.symbol] = probe
+                        budget -= len(probe.counts)
+                self.probe_specs[original] = (identity["module"], identity["qualname"], bound, device)
             elif applied[original] is not factory:
                 raise ValueError("conflicting edits to one definition")
             self.bodies.append(original)
             member = _Member(target, key)
-            self.probes[original].add(member)
+            if not plain:
+                self.probes[original].add(member)
             self.members.append(member)
         self.written = set()
         self.observed = set()
         from .graph_runtime import CAPTURE_DRIVER
         self.capture_driver = next((m for m in self.members if m.site == CAPTURE_DRIVER and m.target.in_model), None)
         self.driver_calls = 0
+        self.entry_window = None
+        self.monitored = False
+        self.monitor_errors = self.retired_calls = 0
         self.joint = None
         if bundle:
             from .joint import Joint
@@ -223,7 +283,7 @@ class Definitions:
                        if key == CAPTURE_DRIVER and self.capture_driver}
             self.joint = Joint(bundle, graph_roots, sources=self.sources, standby=None if plan.recapture else standby,
                                revision=plan.variant, prior=prior, sites=sites, roots=roots, drivers=drivers,
-                               compiled="recompile_aot" in plan.actions)
+                               compiled="recompile_aot" in plan.actions, plain=plain)
 
             # A stored program may permanently bypass the unchanged setup
             # method. Count an observed dispatch at its unique owner site.
@@ -279,22 +339,47 @@ class Definitions:
             if _receiver(member.target) is not original:
                 return False
         for fn, pair in self.changes.items():
-            probe = self.probes[fn]
-            if fn in self.observed and probe.globals.get(probe.name) is not probe:
-                return False
-            expected = probe.code if fn in self.observed and fn in self.written else pair[int(fn in self.written)]
+            expected = pair[int(fn in self.written)]
+            if fn in self.observed:
+                probe = self.probes[fn]
+                if probe.globals.get(probe.name) is not probe:
+                    return False
+                if fn in self.written:
+                    expected = probe.code
             if fn.__code__ is not expected:
                 return False
         return True
+
+    def use_local_events(self):
+        from .entry_window import EntryWindow
+        self.entry_window = window = EntryWindow()
+        self.monitored = window.claim()
+        if self.monitored:
+            for fn, (_, code) in self.changes.items():
+                probe = self.probes[fn]
+                window.add(fn, code, probe.bound, probe)
+                window.add(fn, self.changes[fn][0], probe.bound, self._retired)
+
+    def _retired(self, owner):
+        if not _inspecting.get():
+            self.retired_calls += 1
+
+    def _close_window(self):
+        if self.entry_window is not None:
+            self.entry_window.close()
+            self.monitor_errors += self.entry_window.errors
+            self.entry_window = None
 
     def install(self):
         if self.installed or not self._owned():
             raise RuntimeError("definition changed before install")
         if self.joint:
             self.joint.install(not self.sealed and not self.aot)
+            if self.sealed and not self.joint.sealed:
+                self.joint.seal()
         for fn, (_, updated) in self.changes.items():
             if fn not in self.written:
-                if not self.sealed and not self.aot:
+                if not self.sealed and not self.monitored and not self.aot:
                     self.probes[fn].install()
                     self.observed.add(fn)
                     updated = self.probes[fn].code
@@ -308,6 +393,17 @@ class Definitions:
             self.aot.rebind()
         self.installed = True
 
+    def install_plain(self):
+        """Bind the actual implementation directly. No entry window or observer code."""
+        if self.installed or self.sealed or self.diff or self.monitored or self.observed or not self._owned():
+            raise RuntimeError("not a fresh reversible definition")
+        self.probes.clear()
+        self._atomic_binding = True
+        self.sealed = True
+        self.install()
+        if not self._owned():
+            raise RuntimeError("definition ownership changed during installation")
+
     def seal(self):
         """Drop all entry probes before the final canary and reopening."""
         if not self.installed or self.sealed or not self._owned():
@@ -318,17 +414,96 @@ class Definitions:
             self.aot.seal()
         for member in reversed(self.members):
             member.restore()
+        self._close_window()
         for fn, (_, updated) in self.changes.items():
-            if self.aot:
-                continue
-            fn.__code__ = updated
-            self.probes[fn].remove()
-            self.observed.remove(fn)
+            if fn in self.observed:
+                fn.__code__ = updated
+                self.probes[fn].remove()
+                self.observed.remove(fn)
         if self.joint:
             self.joint.seal()
+        self.diff.clear()
         self.sealed = True
+        # Preserve scalars for the controller's independent checks. Keeping the
+        # probes would also retain the previous code and receiver objects.
+        self._sealed_reads = self._reads()
+        self.probes.clear()
         if not self._owned():
             raise RuntimeError("definition owner changed while removing probes")
+
+    def observe_restored(self, stack, active, *, reverting, only=None):
+        """Observe restored bodies on interpreters without a free PEP 669 slot.
+
+        An instance wrapper could bypass a saved bound method or shadow the
+        scheduler's own schedule binding. Preserve that descriptor identity,
+        and register each temporary body with its actual owner until close.
+        """
+        from ..managed.source import _installed_node
+
+        if active and (not isinstance(active, Definitions) or not active.sealed or active.observed
+                       or active.probes or not active._owned()):
+            raise RuntimeError("invalid owner for restored body")
+        pins = active.changes if active else {}
+        probes = {}
+        observations = []
+        selected = {fn for fn, member in zip(self.bodies, self.members)
+                    if only is None or member.site in only}
+        for fn, (prior, installed) in self.changes.items():
+            if fn not in selected:
+                continue
+            code = prior if reverting else installed
+            if fn.__code__ is not code:
+                raise RuntimeError("restored code identity changed")
+            module, name, bound, device = self.probe_specs[fn]
+            identity = {"module": module, "qualname": name}
+            if fn in pins:
+                if active.changes[fn][1] is not code or active.sources.filename != code.co_filename:
+                    raise RuntimeError("restored pin does not match installed body")
+                node = active.sources.node(module, name)
+            else:
+                _compiled_body(fn, identity)
+                node = _installed_node(fn)
+            probes[fn] = _Probe(fn, bound, identity, node, code, device=device)
+        for fn, member in zip(self.bodies, self.members):
+            if fn not in selected:
+                continue
+            if _receiver(member.target) is not fn:
+                raise RuntimeError("different restored receiver")
+            observed = _Member(member.target, member.site)
+            probes[fn].add(observed)
+            observations.append(observed)
+            observed.install()
+            stack.callback(observed.restore)
+        for fn, probe in probes.items():
+            probe.install()
+            stack.callback(self._close_restored, fn, probe, fn.__code__, active if fn in pins else None)
+            if fn in pins:
+                active.probes[fn] = probe
+                active.observed.add(fn)
+            fn.__code__ = probe.code
+        return observations
+
+    @staticmethod
+    def _close_restored(fn, probe, code, active):
+        if (fn.__code__ is not probe.code or active and active.probes.get(fn) is not probe):
+            raise RuntimeError("lost restored body observer")
+        fn.__code__ = code
+        probe.remove()
+        if active:
+            active.observed.remove(fn)
+            del active.probes[fn]
+
+    def _prepare_recovery_probes(self):
+        if self.probes or self.probe_specs.keys() != self.changes.keys():
+            raise RuntimeError("unexpected verification state")
+        for fn, (_, current) in self.changes.items():
+            module, name, bound, device = self.probe_specs[fn]
+            if self.sources.filename != current.co_filename:
+                raise RuntimeError("recovery source does not belong to the running code")
+            self.probes[fn] = _Probe(fn, bound, {"qualname": name}, self.sources.node(module, name),
+                                     current, device=device)
+        for fn, member in zip(self.bodies, self.members):
+            self.probes[fn].add(member)
 
     @contextmanager
     def observe_recovery(self):
@@ -336,6 +511,7 @@ class Definitions:
         if not self.installed or not self.sealed or not self._owned() or self.observed:
             raise RuntimeError("recovery requires an intact sealed publication")
         try:
+            self._prepare_recovery_probes()
             if self.joint:
                 self.joint.reprobe()
             for member in self.members:
@@ -364,12 +540,16 @@ class Definitions:
                 fn.__code__ = self.changes[fn][1]
                 self.probes[fn].remove()
                 self.observed.remove(fn)
+            self.probes.clear()
             if self.joint:
                 self.joint.seal()
             if not self._owned():
                 raise RuntimeError("definition drift during recovery")
 
     def restore(self):
+        if getattr(self, "anchored", False):
+            raise RuntimeError("stable parent cannot be undone")
+        self._close_window()
         if not self._owned():
             raise RuntimeError("definition ownership lost")
         # An escaped declaration without a predecessor must leave the sealed
@@ -394,12 +574,20 @@ class Definitions:
         if not self._owned():
             raise RuntimeError("failed to restore original code")
 
+    def _reads(self):
+        samples, reads, uses = {}, {}, Counter()
+        for probe in getattr(self, "probes", {}).values():
+            if probe.direct and probe.receiver_type and probe.members[None].python_calls:
+                samples[probe.members[None].site] = probe.receiver_type
+            reads.update(probe.branch_reads)
+            uses.update(probe.workspace_reads)
+        return samples, reads, uses
+
     def stats(self):
         joint = self.joint.stats() if self.joint else None
-        samples = {p.members[None].site: p.receiver_type for p in getattr(self, "probes", {}).values()
-                   if p.direct and p.receiver_type and p.members[None].python_calls}
+        samples, observed, uses = getattr(self, "_sealed_reads", None) or self._reads()
         if joint:
-            reads = {key: n for probe in self.probes.values() for key, n in probe.branch_reads.items()}
+            reads = observed.copy()
             # A missing peer is never evidence of a successful update. Leave
             # the original launch obligation in force when no peer ran.
             for key, group in getattr(self, "branch_peers", {}).items():
@@ -408,9 +596,6 @@ class Definitions:
             if reads:
                 joint["branch_reads"] = reads
             if joint.get("workspaces"):
-                uses = Counter()
-                for probe in self.probes.values():
-                    uses.update(probe.workspace_reads)
                 joint["workspaces"] = [
                     dict(row, reads=uses[row["symbol"], row["owner"]]) if row["operation"] == "add" else row
                     for row in joint["workspaces"]]
@@ -422,7 +607,9 @@ class Definitions:
             **({"joint": joint} if joint else {}),
             **({"jit_observers": self.jit_observers} if self.jit_observers else {}),
             "definitions": len(self.changes), "sealed": self.sealed,
-            "calls": self.calls, "errors": sum(m.errors for m in self.members),
+            "calls": self.calls, "errors": sum(m.errors for m in self.members) + self.monitor_errors,
+            "retired_calls": self.retired_calls,
+            "monitor": self.monitored, "probes": len(self.observed) + int(self.entry_window is not None),
             "installed": self.installed, "current": self.installed and self._owned(),
             "capture_calls": self.capture_calls,
             **({"member_recordings": self.member_recordings} if getattr(self, "member_recordings", None) else {}),

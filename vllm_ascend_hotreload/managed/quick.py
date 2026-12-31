@@ -15,15 +15,24 @@ from .planner import Rejected
 
 _ACTION = {"try": "trial", "reload": "apply", "rollback": "rollback"}
 _SUCCESS = {"TRIAL_RESTORED", "COMMITTED", "ROLLED_BACK", "NOOP", "PLANNED", "DEPLOYMENTS",
-            "EVALUATED_RESTORED"}
+            "EVALUATED_RESTORED", "PASS", "BASELINE_ESTABLISHED", "LAST_REPORT"}
 _TRANSPORT = (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError)
 
 
 def parse(argv):
     if not argv or argv == ["--json"]:
         return None
-    parser = _JsonParser(prog="hr", description=__doc__, allow_abbrev=False)
+    parser = _JsonParser(prog="hr", description=__doc__, allow_abbrev=False,
+                         epilog="Agent tools: diff, resolve, apply, commit, abort, status. "
+                                "Use hr --protocol 2 verify --help or hr --protocol 2 rollback --help.")
     subs = parser.add_subparsers(dest="action", required=True)
+    verify = subs.add_parser("verify", allow_abbrev=False, help="check the active service with LIGHT",
+                             epilog="Select observations with --binding --execution --kernel --graph "
+                                    "--ranks --resources --output. See hr --protocol 2 verify --help.")
+    verify.add_argument("--target", help="required if more than one local controller exists")
+    verify.add_argument("--last", action="store_true", help="read only the last completed verification report")
+    verify.add_argument("--full", action="store_true", help="include detailed evidence, still LIGHT")
+    verify.add_argument("--json", action="store_true", help="JSON is the default")
     start = subs.add_parser("serve", allow_abbrev=False, help="start native vLLM with an edit workspace",
                             usage="hr serve [--name NAME] [--workspace DIR] [options] -- vllm serve MODEL ...")
     serve_arguments(start, quick=True)
@@ -33,7 +42,7 @@ def parse(argv):
     inspect.add_argument("--prefix", default="")
     inspect.add_argument("--after", default="")
     inspect.add_argument("--resources", action="store_true", help="include Worker memory, programs and graphs")
-    for name, help_text in (("try", "validate edits, measure and restore the baseline"),
+    for name, help_text in (("try", "validate edits and restore the baseline, with optional timing"),
                             ("reload", "keep edits or apply a verified trial"),
                             ("rollback", "undo the last runtime update, leaving source files intact")):
         sub = subs.add_parser(name, allow_abbrev=False, help=help_text)
@@ -64,8 +73,11 @@ def parse(argv):
                              help="agent: recapture on rollback instead of retaining the baseline graph")
             sub.add_argument("--keep-on-success", action="store_true",
                              help="with -- COMMAND, keep the candidate only on exit code 0")
+            from ..live.coverage import MODES
+            sub.add_argument("--coverage", choices=MODES,
+                             help="L0 entry counts by phase, plus changed statements and branches for diff")
             sub.add_argument("--benchmark", type=int, choices=(0, *range(3, 16)),
-                             help="samples per phase (default 3, 0 for validation only or paired/cold trials)")
+                             default=0, help="optional benchmark samples per phase (default 0)")
         if name == "reload":
             inputs.add_argument("--worker-action", type=Path,
                                 help="agent: run trusted run(worker, tools) on drained Workers, without automatic undo")
@@ -106,6 +118,8 @@ def parse(argv):
                 or args.file or args.site or args.all_matches or args.runtime_spec):
             parser.error("--compare-only requires an isolated full-worktree trial without benchmark")
         args.benchmark = 0
+    if args.action == "try" and args.coverage and not args.workload:
+        parser.error("--coverage requires --workload")
     if args.action in ("try", "reload"):
         if getattr(args, "worker_action", None) and (
                 args.dry_run or args.workload or args.logprob_ref or args.site or args.all_matches or args.max_level):
@@ -350,6 +364,18 @@ def compact(reply):
     budget = engine.get("resource_budget")
     if budget and (budget["blocked"] or budget["pending"]):
         out["resource_budget"] = budget
+    state = engine.get("trial_buffers")
+    if state and state.get("events"):
+        fields = state["events"][0].get("fields", ())
+        out["trial_buffers"] = {"fields": [r["field"] for r in fields],
+                                "bytes": sum(r["bytes"] for r in fields),
+                                "verified": state.get("verified") is True}
+    if engine.get("verification"):
+        out["verification"] = {k: engine["verification"].get(k) for k in
+                               ("version", "mode", "scope", "status", "candidate", "recovery", "plan_id",
+                                "first_failure", "clean", "active_version")}
+    elif plan.get("verification") and reply["code"] == "PLANNED":
+        out["verification"] = plan["verification"]
     if engine.get("outcome"):
         out["outcome"] = engine["outcome"]
     if engine.get("native_observation"):
@@ -437,7 +463,7 @@ def compact(reply):
             delta = {key: value for key, value in delta.items() if value != 0}
         out["resource_delta"] = delta
     if engine.get("timings"):
-        fields = ("prepare", "install", "rebuild", "seal", "commit")
+        fields = ("prepare", "install", "rebuild", "seal", "collect", "commit")
         timings = engine["timings"]
         if any(field in timings for field in fields):
             out["update_s"] = round(sum(timings.get(k, 0) for k in fields), 5)
@@ -446,6 +472,9 @@ def compact(reply):
             if key in record:
                 out.setdefault(key, record[key])
     if reply["code"] == "RECOVERY_REQUIRED":
+        if out.get("verification"):
+            from ..verifier.session import unconfirmed
+            unconfirmed(out["verification"], "controller could not verify publication or recovery")
         out.pop("baseline_restored", None)
         out["next_action"] = ["hr"]
     elif reply["code"] in ("COMMITTED", "ROLLED_BACK"):
@@ -563,6 +592,13 @@ def compact(reply):
                 reused = [s.get("joint", {}).get("reused_jit", []) for s in stats]
                 if any(reused):
                     coverage["reused_jit"] = reused
+    if "phase_coverage" in engine:
+        from ..live.coverage import checked, summary
+        phases = checked(engine, plan)
+        out.setdefault("coverage", {})["by_phase"] = summary(phases)
+        if "diff_coverage" in engine:
+            from ..live.diff_coverage import summary as diff_summary
+            out["coverage"]["diff"] = diff_summary(engine, plan, phases)
     if isinstance(engine.get("benchmark"), dict) and "performance" in out:
         runs = engine["benchmark"]
         medians = {k: runs[k]["summary"]["tokens_s"]["median"]
@@ -585,7 +621,8 @@ def _actions(result, status):
         result["receipt"] = ["ascend-hotreload", *options, "receipt", "--request-id", result["request_id"], "--json"]
     if code in ("IN_PROGRESS", "RECOVERY_REQUIRED", "BUSY", "STARTING", "STALE_SESSION", "STALE_REVISION"):
         result["next_action"] = ["hr"]
-    elif code == "ACTIVE_REVISION" and type(status.get("revision")) is int:
+    elif (code == "ACTIVE_REVISION" and type(status.get("revision")) is int
+          and not any(m.get("rollback_depth") == 0 for m in status.get("frontends", ()))):
         result["undo"] = ["hr", "rollback", *options, "--expected-revision", str(status["revision"])]
     elif code in ("TRIAL_RESTORED", "COMMITTED") and type(result.get("revision")) is int:
         options.extend(["--expected-revision", str(result["revision"])])
@@ -674,20 +711,24 @@ async def execute(args):
             return {"code": "AMBIGUOUS_TARGET" if names else "NO_TARGET", "targets": names,
                     "hint": "use --target NAME" if names else "start hr serve"}
         target = names[0]
+    if args.action == "verify":
+        # No status, workspace, plan, request journal or routing via a write RPC.
+        action = "verify-last" if args.last else "verify-active"
+        return {"target": target, **await request(target, action, detail=args.full)}
     status = await request(target, "status")
     if not status.get("session"):
         return {"code": status.get("code", "UNAVAILABLE"), "target": target}
     session = args.session or status["session"]
     if session != status["session"]:
         return {"code": "STALE_SESSION", "target": target, "session": status["session"], "next_action": ["hr"]}
-    meta = {"target": target, "session": session, "request_id": args.request_id}
-    agent = status.get("policy") == "agent"
     if args.action == "inspect":
         selector = {"prefix": args.prefix, "after": args.after}
         if args.resources:
             selector["resources"] = True
         reply = await request(target, "sites", session=session, selector=selector)
         return {"target": target, "session": session, **reply}
+    meta = {"target": target, "session": session, "request_id": args.request_id}
+    agent = status.get("policy") == "agent"
     directed = any(getattr(args, key, None) for key in ("file", "site", "all_matches", "runtime_spec", "agent_action", "joint"))
     if directed and not agent:
         return {**meta, "code": "AGENT_POLICY_REQUIRED", "hint": "start hr serve --policy agent"}
@@ -784,11 +825,13 @@ async def execute(args):
 
         action = "evaluate"
     elif args.action == "try":
+        if args.coverage:
+            fields["coverage"] = args.coverage
         samples = args.benchmark
         if samples is None:
             cold = status.get("restart", {}).get("mode") in ("approved_cold_target", "cold_directory")
             paired = any(row.get("features", {}).get("kv_transfer") for row in status.get("frontends", []))
-            samples = 0 if cold or paired else 3
+            samples = 0 if cold or paired or args.coverage else 3
         fields["benchmark"] = samples
     try:
         if action == "evaluate":
@@ -875,7 +918,16 @@ async def execute(args):
 
 
 def main(argv=None):
-    args = parse(sys.argv[1:] if argv is None else argv)
+    argv = sys.argv[1:] if argv is None else argv
+    from vllm_ascend_hotreload.tools import cli as tools_cli
+    if tools_cli.selected(argv):
+        return tools_cli.main(argv)
+    # Keep the upstream explicitly configured, offline CLI disjoint from
+    # live observations. Never treat its arguments as an inference request.
+    if argv[:1] == ["verify"] and any(v.split("=", 1)[0] == "--config" for v in argv[1:]):
+        from ..verifier.full.runner import main as offline
+        return offline(argv[1:])
+    args = parse(argv)
     start = time.monotonic()
     try:
         if args is None:
@@ -883,13 +935,14 @@ def main(argv=None):
         elif args.action == "serve":
             return asyncio.run(launch(args, quick=True))
         else:
-            args.request_id = args.request_id or uuid.uuid4().hex
+            if args.action not in ("verify", "inspect"):
+                args.request_id = args.request_id or uuid.uuid4().hex
             result = asyncio.run(execute(args))
     except (OSError, ValueError, Rejected, asyncio.TimeoutError, asyncio.IncompleteReadError,
             asyncio.LimitOverrunError) as exc:
         code = "INVALID_INPUT" if isinstance(exc, ValueError) else "UNAVAILABLE"
         result = {"code": getattr(exc, "code", code), "reason": str(exc) or type(exc).__name__}
-        if args is not None and args.action != "serve" and not getattr(args, "dry_run", False):
+        if args is not None and args.action not in ("serve", "verify", "inspect") and not getattr(args, "dry_run", False):
             result["request_id"] = args.request_id
     result["seconds"] = round(time.monotonic() - start, 3)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

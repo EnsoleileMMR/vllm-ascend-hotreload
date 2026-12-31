@@ -57,9 +57,11 @@ def build(variant):
         return _rank[(rows,)](out, logits, stride, ids, width, triton.cdiv(width, block) * block,
                               tile, multibuffer=False)
 
+    launch.jit, launch.expected = _rank, {"TILE": tile}
     names = "output_ptr logits_ptr logits_stride token_ids_ptr vocab_size batch_size rows_per_core BLOCK_SIZE"
     target = Launch(
         owner, "_ranks_kernel", "compute_topk_scores", tuple(names.split()), launch, outputs=(0,),
+        parent_constants=("BLOCK_SIZE",),
     )
 
     def probe(launchers):
@@ -79,3 +81,39 @@ def build(variant):
 
     from . import capture_probe
     return [target], probe, capture_probe(torch), [owner, layout, sys.modules[__name__]]
+
+
+
+def log_softmax(variant):
+    """Source-only launcher for V2 logprobs. Top-k width depends on the request."""
+    if variant is not None:
+        raise ValueError("only source edits supported for sample.log_softmax")
+    init_device_properties_triton()
+    names = ("output_ptr logits_ptr logits_stride topk_ids_ptr topk_ids_stride topk "
+             "vocab_size BLOCK_SIZE TOPK_BLOCK_SIZE")
+
+    def unbound(*args, **kwargs):
+        raise ValueError("missing reviewed logprob binding")
+
+    target = Launch(
+        owner, "_topk_log_softmax_kernel", "compute_token_logprobs", tuple(names.split()),
+        unbound, outputs=(0,), parent_constants=("BLOCK_SIZE",),
+    )
+
+    def probe(launchers):
+        caller = private_caller(owner, launchers, target.caller)
+        # Ragged logits, non-contiguous rows and a partial second vocab tile.
+        for rows, width, count in ((1, 257, 2), (2, 15361, 5)):
+            scores, _ = _inputs(rows, width)
+            ids = torch.arange(rows * (count + 1), dtype=torch.int64, device="npu").reshape(rows, -1)
+            ids = (ids * (width - 1) % width)[:, :count]
+            before = scores.clone(), ids.clone()
+            expected = owner.compute_token_logprobs(scores, ids)
+            actual = caller(scores, ids)
+            torch.npu.synchronize()
+            if not scores.equal(before[0]) or not ids.equal(before[1]):
+                raise ValueError("logprob preflight mutated input")
+            if actual.dtype != expected.dtype or not actual.equal(expected) or not actual.isfinite().all().item():
+                raise NumericalMismatch("top-k logprob mismatch")
+
+    return [target], probe, lambda: False, [owner, sys.modules[__name__]]

@@ -58,7 +58,7 @@ class EnginePeer:
                 return {"code": "RECOVERY_REQUIRED"}
 
     async def read(self, operation, body):
-        from ..live.transaction import ranks, sched, Refused, Uncertain
+        from ..live.transaction import sched, Refused, Uncertain
         c = self.control
         if c.quarantined or c.lock.locked():
             return {"code": "RECOVERY_REQUIRED" if c.quarantined else "BUSY"}
@@ -101,6 +101,11 @@ class EnginePeer:
             return {"code": "RECOVERY_REQUIRED"}
         return {**result, "cores": c.group.identity()}
 
+    async def finalize(self, rid):
+        from ..live.transaction import finish_group
+        result = await finish_group(self.control, rid)
+        return {**result, "cores": self.control.group.identity()}
+
     async def write(self, operation, request):
         c = self.control
         if operation not in ("apply", "trial", "rollback"):
@@ -126,6 +131,10 @@ class EnginePeer:
             _, result = await c.handle(operation, local)
         finally:
             c.pair_probe = None
+        if (result.get("code") == "VERIFIED_PENDING" and c.pending_publication and operation == "apply"
+                and not c.gate.open and not c.quarantined and result.get("instance") == c.instance
+                and result["request_id"] == request["request_id"] and result["epoch"] == expected-1):
+            return {**result, "cores": c.group.identity()}
         if (c.quarantined or not c.gate.open or result.get("instance") != c.instance
                 or result.get("request_id") != local["request_id"]):
             return {"code": "RECOVERY_REQUIRED"}
@@ -210,13 +219,15 @@ async def execute(group, action, body, decide):
         await group.phase("cancel")
         return {**base, "code": result["code"], "reason": result.get("reason"), "engine": result}
     want = {"apply": "COMMITTED", "trial": "TRIAL_RESTORED", "rollback": "ROLLED_BACK"}[action]
-    if (result["code"] != want or result.get("request_id") != body["request_id"]
+    delayed = bool(action == "apply" and record and group.state.get("history_policy") == "single")
+    if (result["code"] != ("VERIFIED_PENDING" if delayed else want) or result.get("request_id") != body["request_id"]
             or (action == "trial" and not result.get("baseline_restored"))):
         return {**base, "code": "RECOVERY_REQUIRED"}
     trial = action == "trial"
     target = revision + int(not trial)
     verify = getattr(group, "verify_publication", None)
-    if verify and not verify(result):
+    validate = getattr(group, "verify_pending", verify) if delayed else verify
+    if validate and not validate(result):
         return {**base, "code": "RECOVERY_REQUIRED"}
     if "workload" in body:
         from .workload import confirmed
@@ -240,8 +251,16 @@ async def execute(group, action, body, decide):
     decide({**decision, "phase": "restored" if trial else "commit", "revision": target})
     try:
         members = await group.phase("engine_confirm", trial=trial, request_id=body["request_id"])
-        if any(m.get("epoch") != target for m in members):
+        if len(members) != len(group.members) or any(
+                m.get("epoch") != target or m.get("instance") != state["instance"] or m.get("tx") != group.tx
+                or m.get("request_id") != body["request_id"] or m.get("phase") != ("restored" if trial else "committed")
+                for m, (_, state) in zip(members, group.members)):
             return {**base, "code": "RECOVERY_REQUIRED"}
+        if delayed:
+            result = await lead(group, "engine_finalize", {"request_id": body["request_id"]}, write=True)
+            if (result.get("code") != want or result.get("epoch") != target
+                    or result.get("request_id") != body["request_id"] or verify and not verify(result)):
+                return {**base, "code": "RECOVERY_REQUIRED"}
         if companion:
             await companion.release(group)
         await group.phase("release")

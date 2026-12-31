@@ -310,6 +310,7 @@ class RestoreBindings(unittest.TestCase):
 @unittest.skipUnless(fixture.tensor_backend, "CPU torch unavailable")
 class RestoreCommands(unittest.IsolatedAsyncioTestCase):
     async def test_graph_trial_and_publication_recover_each_retained_level(self):
+        self.enterContext(patch.dict("os.environ", ASCEND_HOTRELOAD_HISTORY="multi"))
         from tests import test_layer_flow as flow
         from vllm_ascend_hotreload.managed import restart_reference
         h = flow.CommandFlow()

@@ -81,6 +81,11 @@ def check_active(before, applied, serving, spec):
                 "binding drift")
         require(w["graph"]["rebuilds"]-a["graph"]["rebuilds"] == int(recapture),
                 "wrong graph rebuild count")
+        if current["stats"].get("sealed") and applied.get("verification"):
+            from vllm_ascend_hotreload.verifier.session import confirm
+            require(confirm(applied) and not w["probe_active"] and current["stats"] == b["active"]["stats"],
+                    "invalid execution proof or persistent verification callback")
+            continue
         if recapture:
             require(w["capture_hits"] > 0, "capture did not visit new target")
             if w["graph"].get("kind") == "full":
