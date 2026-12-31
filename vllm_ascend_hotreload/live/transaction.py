@@ -1585,11 +1585,15 @@ async def handle(c, action, body):
                              "rollback_target": c.history[-1][0] if c.history else None,
                              "rejected_requests": c.gate.rejected}
             if action == "sites":
+                resources = body.get("resources", False)
+                _require(type(resources) is bool and (not resources or c.managed), "invalid resource selector")
+                body = {k: v for k, v in body.items() if k != "resources"}
                 _require(set(body) <= {"prefix", "after"} and all(
                     isinstance(s, str) and len(s) <= 512 and re.fullmatch(r"[A-Za-z0-9_.]*", s)
                     for s in body.values()), "invalid selector")
                 data = await ranks(c, "sites", {"prefix": body.get("prefix", ""),
-                                               "after": body.get("after", "")})
+                                               "after": body.get("after", ""),
+                                               **({"resources": True} if resources else {})})
                 sites = {k: v.describe() for k, v in host.discover(c.client).items()
                          if k.startswith(body.get("prefix", "")) and k > body.get("after", "")}
                 engine = {}
@@ -1599,6 +1603,23 @@ async def handle(c, action, body):
                     engine[key] = {"method": "schedule", "in_model": False,
                                    "contract": "single call, read-only output summary"}
                 return 200, {**info, "ranks": data, "api": sites, "engine": engine}
+            if action == "agent_worker":
+                from .agent_hook import ENV
+                session = os.getenv("ASCEND_HOTRELOAD_SESSION")
+                _require(c.managed and session and os.getenv(ENV) == session, "Agent deployment required")
+                _require(body.get("instance") == c.instance and body.get("expected_epoch") == c.epoch,
+                         "stale Agent action")
+                await _drain(c)
+                try:
+                    rows = await ranks(c, action, {"variant": body["variant"]})
+                    await _confirm_drain(c)
+                    await _release(c)
+                except Refused as exc:
+                    raise Uncertain("unconfirmed Worker action") from exc
+                c.golden = None
+                c.gate.open = True
+                return 200, {**info, "code": "WORKER_ACTION_RETURNED", "ranks": rows,
+                             "request_id": body["request_id"], "verified": False, "managed_transaction": False}
             if action == "audit":
                 _require(not body and c.audit, "full weight audit disabled or unexpected input")
                 await _drain(c)

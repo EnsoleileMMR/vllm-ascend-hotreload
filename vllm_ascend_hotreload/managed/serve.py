@@ -20,6 +20,8 @@ def invocation(native, session, environ):
     # A config file can contain its own extension. Do not silently override it.
     flags = {arg.split("=", 1)[0].replace("_", "-") for arg in native[2:]}
     env = dict(environ)
+    from ..live.agent_hook import ENV
+    env.pop(ENV, None)
     env.pop(WRAPPER_ENV, None)
     if flags.intersection({"--worker-extension-cls", "--config", "-c"}) or "--" in native:
         env[WRAPPER_ENV] = "1"
@@ -56,6 +58,10 @@ async def serve(name, native, workspace=None, enable_reconfigure=False, *, polic
         if len(os.fsencode(session / "api-2147483647.sock")) >= 108:
             raise ValueError("use a shorter ASCEND_HOTRELOAD_HOME or deployment name")
         cmd, env = invocation(native, session, os.environ)
+        if policy == "agent":
+            from ..live.agent_hook import ENV
+            (session / "hooks").mkdir(mode=0o700)
+            env[ENV] = str(session)
         if native_dir is not None and not (auto_workspace or workspace or boot_worktree):
             raise ValueError("--native-dir requires a private development workspace")
         if native_builder is not None and (not native_dir or not auto_workspace or boot_worktree):
